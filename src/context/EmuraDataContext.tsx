@@ -1,0 +1,5280 @@
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import {
+  DEMO_APP_USERS,
+  DEMO_CUSTOM_EXPENSE_CATEGORIES,
+  DEMO_PRODUCT_CATEGORIES,
+} from '../data/demoData';
+import { createEphemeralSupabaseClient, isSupabaseConfigured, supabaseClient } from '../lib/supabase';
+import type {
+  AppUserRecord,
+  AuditLogItem,
+  CashAccount,
+  CustomExpenseCategory,
+  CustomerDiscountRule,
+  CustomerLevel,
+  CustomerPaymentRecord,
+  CustomerRecord,
+  DepositAccount,
+  DepositTopupRecord,
+  DiscountCodeRecord,
+  DiscountType,
+  EmuraBackupPayload,
+  EmuraRole,
+  ExpenseCategoryType,
+  ExpenseRecord,
+  JournalEntryRecord,
+  JournalLineRecord,
+  ModuleId,
+  ProductCategoryRecord,
+  ProductItem,
+  ProductKindRecord,
+  ProductLifecycleType,
+  ProductType,
+  PromoScheduleScope,
+  PromoTargetScope,
+  PurchaseLineRecord,
+  PurchasePaymentMethod,
+  PurchaseRecord,
+  RewardRedemptionRecord,
+  RewardType,
+  SaleLineItemRecord,
+  SalesSummaryRecord,
+  SalesTransactionRecord,
+  StockLocation,
+  StockTransferItemRecord,
+  StockTransferRecord,
+  SupplierRecord,
+  UserPermissionOverride,
+} from '../types/emura';
+import { buildBackupPayload } from '../utils/backupSerializer';
+import {
+  calculateCartSummary,
+  calculateSplitPayment,
+  normalizePromoCode,
+  resolveCustomerDiscount,
+  resolvePromoCodeDiscount,
+  roundCurrency,
+} from '../utils/posCalculator';
+import {
+  buildApPaymentJournalLines,
+  buildCustomerPaymentJournalLines,
+  buildDepositTopupJournalLines,
+  buildExpenseOrCapitalJournalLines,
+  buildInternalTransferJournalLines,
+  buildPosSaleJournalLines,
+  buildPurchaseJournalLines,
+  buildRewardRedemptionJournalLines,
+  calculatePurchaseSummary,
+  computeWarrantyUntil,
+  findCanonicalCategory,
+  normalizeCategoryCode,
+  normalizeCategoryNameKey,
+  resolveProductLifecycleType,
+  resolveProductStocks,
+} from '../utils/purchaseAndAccounting';
+import {
+  canManageAppUsers,
+  canManageCatalogAndSuppliers,
+  canManageCustomersAndDiscounts,
+  canManageFinanceAccounts,
+  canResetMasterData,
+  resolveEffectiveModuleAccess,
+  resolveEffectiveSensitiveFinance,
+} from '../utils/rbac';
+import type { ParsedImportResult } from '../utils/spreadsheetImporter';
+import { useAuth } from './AuthContext';
+
+export interface MutationResult {
+  ok: boolean;
+  message: string;
+}
+
+export interface ProductKindInput {
+  name: string;
+  stockMode: ProductType;
+  isActive: boolean;
+}
+
+export interface ProductCategoryInput {
+  code: string;
+  name: string;
+  jenisProduk?: string;
+  productType: ProductType;
+  lifecycleType: ProductLifecycleType;
+  isActive: boolean;
+  description?: string;
+}
+
+export interface ProductInput {
+  sku: string;
+  barcode: string;
+  name: string;
+  jenisProduk?: string;
+  productType: 'FISIK' | 'SALDO_DIGITAL';
+  categoryCode: string;
+  categoryName: string;
+  depositAccountId?: string | null;
+  depositAccountName?: string;
+  brandName: string;
+  unitName: string;
+  supplierName: string;
+  purchasePrice: number;
+  sellingPrice: number;
+  stockQty: number;
+  stockGudang?: number;
+  stockToko?: number;
+  minimumStock: number;
+  rackLocation: string;
+  expiryDate?: string;
+  warrantyMonths?: number;
+  isActive: boolean;
+}
+
+export interface DepositAccountInput {
+  code: string;
+  provider: string;
+  accountName: string;
+  balance: number;
+  isActive: boolean;
+}
+
+export interface CashAccountInput {
+  code: string;
+  name: string;
+  type: 'TUNAI' | 'BANK' | 'EWALLET' | 'QRIS';
+  balance: number;
+  isActive: boolean;
+}
+
+export interface SupplierInput {
+  code: string;
+  name: string;
+  phone: string;
+  address: string;
+  paymentTermDays: number;
+  isActive: boolean;
+}
+
+export interface CustomerInput {
+  code: string;
+  name: string;
+  phone: string;
+  level: CustomerLevel;
+  customDiscountPercent: number;
+  consentGranted: boolean;
+  isActive: boolean;
+}
+
+export interface DiscountRuleInput {
+  level: CustomerLevel;
+  name: string;
+  discountType: 'PERCENT' | 'NOMINAL';
+  discountValue: number;
+  minSpend: number;
+  maxDiscountAmount: number | null;
+  description: string;
+  isActive: boolean;
+}
+
+export interface DiscountCodeInput {
+  code: string;
+  name: string;
+  discountType: DiscountType;
+  discountValue: number;
+  minSpend: number;
+  maxDiscountAmount: number | null;
+  targetScope: PromoTargetScope;
+  targetProductIds: string[];
+  scheduleScope: PromoScheduleScope;
+  allowedDays: number[];
+  startDate?: string;
+  endDate?: string;
+  description?: string;
+  isActive: boolean;
+}
+
+export interface AppUserInput {
+  email: string;
+  username: string;
+  fullName: string;
+  role: EmuraRole;
+  isActive: boolean;
+  initialPassword?: string;
+}
+
+export interface PosSaleLineInput {
+  productId: string;
+  qty: number;
+  discountPerUnit?: number;
+  depositAccountId?: string | null;
+  isDirectDeposit?: boolean;
+  customItemName?: string;
+  customPurchasePrice?: number;
+  customSellingPrice?: number;
+}
+
+export interface PosSaleInput {
+  customerId: string | null;
+  items: PosSaleLineInput[];
+  isUnpaidMode: boolean;
+  cashTendered: number;
+  qrisAmount: number;
+  transferAmount: number;
+  transferAccountId: string | null;
+  rewardRedemptionId?: string | null;
+  promoCode?: string | null;
+  idempotencyKey: string;
+}
+
+export interface PosSaleResult extends MutationResult {
+  transaction?: SalesTransactionRecord;
+}
+
+export interface PurchaseLineInput {
+  productId: string;
+  qty: number;
+  unitCost: number;
+  expiryDate?: string;
+  warrantyMonths?: number;
+}
+
+export interface PurchaseInput {
+  supplierId: string;
+  supplierInvoiceNo?: string;
+  purchaseDate: string;
+  targetLocation?: StockLocation;
+  paymentMethod: PurchasePaymentMethod;
+  cashAccountId: string | null;
+  otherCost?: number;
+  notes?: string;
+  items: PurchaseLineInput[];
+}
+
+export interface PurchaseResult extends MutationResult {
+  purchase?: PurchaseRecord;
+}
+
+export interface StockTransferInput {
+  transferDate: string;
+  notes?: string;
+  items: Array<{ productId: string; qty: number }>;
+}
+
+export interface CustomExpenseCategoryInput {
+  code: string;
+  name: string;
+  accountCode: string;
+}
+
+export interface CustomerPaymentInput {
+  customerId: string;
+  cashAccountId: string;
+  amount: number;
+  paymentDate: string;
+  notes?: string;
+}
+
+export interface RewardRedemptionInput {
+  customerId: string;
+  rewardType: RewardType;
+  pointsUsed: number;
+  discountAmount?: number;
+  productId?: string | null;
+  qty?: number;
+  notes?: string;
+}
+
+export interface DepositTopupInput {
+  depositAccountId: string;
+  cashAccountId: string;
+  nominal: number;
+  adminFee: number;
+  notes?: string;
+}
+
+export interface InternalTransferInput {
+  fromCashAccountId: string;
+  toCashAccountId: string;
+  amount: number;
+  notes?: string;
+}
+
+export interface ExpenseInput {
+  entryType: ExpenseCategoryType;
+  customCategoryId?: string | null;
+  description: string;
+  cashAccountId: string;
+  amount: number;
+  entryDate: string;
+}
+
+interface EmuraDataContextValue {
+  productKinds: ProductKindRecord[];
+  productCategories: ProductCategoryRecord[];
+  products: ProductItem[];
+  depositAccounts: DepositAccount[];
+  cashAccounts: CashAccount[];
+  suppliers: SupplierRecord[];
+  customers: CustomerRecord[];
+  discountRules: CustomerDiscountRule[];
+  discountCodes: DiscountCodeRecord[];
+  appUsers: AppUserRecord[];
+  auditLogs: AuditLogItem[];
+  salesRows: SalesSummaryRecord[];
+  salesTransactions: SalesTransactionRecord[];
+  purchases: PurchaseRecord[];
+  stockTransfers: StockTransferRecord[];
+  customExpenseCategories: CustomExpenseCategory[];
+  customerPayments: CustomerPaymentRecord[];
+  rewardRedemptions: RewardRedemptionRecord[];
+  permissionOverrides: UserPermissionOverride[];
+  currentUserOverride: UserPermissionOverride | null;
+  journalEntries: JournalEntryRecord[];
+  expenses: ExpenseRecord[];
+  depositTopups: DepositTopupRecord[];
+  isLoading: boolean;
+  syncNotice: string | null;
+  refreshAll: () => Promise<void>;
+
+  canAccessModule: (moduleId: ModuleId) => boolean;
+  canViewSensitiveFinance: () => boolean;
+  getUserEffectivePermissions: (userId: string) => {
+    moduleAccess: Record<ModuleId, boolean>;
+    sensitiveFinanceAllowed: boolean;
+    hasOverride: boolean;
+  };
+
+  addProductKind: (input: ProductKindInput) => Promise<MutationResult>;
+  deleteProductKind: (id: string) => Promise<MutationResult>;
+
+  addProductCategory: (input: ProductCategoryInput) => Promise<MutationResult>;
+  updateProductCategory: (id: string, input: ProductCategoryInput) => Promise<MutationResult>;
+  deleteProductCategory: (id: string) => Promise<MutationResult>;
+
+  addProduct: (input: ProductInput) => Promise<MutationResult>;
+  updateProduct: (id: string, input: ProductInput) => Promise<MutationResult>;
+  deleteProduct: (id: string) => Promise<MutationResult>;
+
+  addDepositAccount: (input: DepositAccountInput) => Promise<MutationResult>;
+  updateDepositAccount: (id: string, input: DepositAccountInput) => Promise<MutationResult>;
+  deleteDepositAccount: (id: string) => Promise<MutationResult>;
+
+  addCashAccount: (input: CashAccountInput) => Promise<MutationResult>;
+  updateCashAccount: (id: string, input: CashAccountInput) => Promise<MutationResult>;
+  deleteCashAccount: (id: string) => Promise<MutationResult>;
+
+  addSupplier: (input: SupplierInput) => Promise<MutationResult>;
+  updateSupplier: (id: string, input: SupplierInput) => Promise<MutationResult>;
+  deleteSupplier: (id: string) => Promise<MutationResult>;
+
+  addCustomer: (input: CustomerInput) => Promise<MutationResult>;
+  updateCustomer: (id: string, input: CustomerInput) => Promise<MutationResult>;
+  deleteCustomer: (id: string) => Promise<MutationResult>;
+
+  addDiscountRule: (input: DiscountRuleInput) => Promise<MutationResult>;
+  updateDiscountRule: (id: string, input: DiscountRuleInput) => Promise<MutationResult>;
+  deleteDiscountRule: (id: string) => Promise<MutationResult>;
+
+  addDiscountCode: (input: DiscountCodeInput) => Promise<MutationResult>;
+  updateDiscountCode: (id: string, input: DiscountCodeInput) => Promise<MutationResult>;
+  deleteDiscountCode: (id: string) => Promise<MutationResult>;
+
+  addAppUser: (input: AppUserInput) => Promise<MutationResult>;
+  updateAppUser: (id: string, input: Omit<AppUserInput, 'initialPassword'>) => Promise<MutationResult>;
+  deleteAppUser: (id: string) => Promise<MutationResult>;
+
+  resetTransactionsOnly: () => Promise<MutationResult>;
+  resetAllMasterData: () => Promise<MutationResult>;
+  submitPosSale: (input: PosSaleInput) => Promise<PosSaleResult>;
+  submitPurchase: (input: PurchaseInput) => Promise<PurchaseResult>;
+  submitStockTransfer: (input: StockTransferInput) => Promise<MutationResult>;
+  payPurchaseDebt: (purchaseId: string, cashAccountId: string) => Promise<MutationResult>;
+  submitDepositTopup: (input: DepositTopupInput) => Promise<MutationResult>;
+  submitInternalTransfer: (input: InternalTransferInput) => Promise<MutationResult>;
+  addCustomExpenseCategory: (input: CustomExpenseCategoryInput) => Promise<MutationResult>;
+  submitExpense: (input: ExpenseInput) => Promise<MutationResult>;
+  submitCustomerPayment: (input: CustomerPaymentInput) => Promise<MutationResult>;
+  redeemCustomerReward: (input: RewardRedemptionInput) => Promise<MutationResult>;
+  importMasterBatch: (result: ParsedImportResult) => Promise<MutationResult>;
+  saveUserPermissionOverride: (
+    userId: string,
+    moduleAccess: Partial<Record<ModuleId, boolean>>,
+    sensitiveFinanceAllowed: boolean | null,
+    resetToDefault?: boolean
+  ) => Promise<MutationResult>;
+  exportFullBackup: () => EmuraBackupPayload;
+  restoreFullBackupJson: (payload: EmuraBackupPayload) => Promise<MutationResult>;
+}
+
+const EmuraDataContext = createContext<EmuraDataContextValue | null>(null);
+
+function makeId(prefix: string): string {
+  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+}
+
+function makeCode(raw: string, fallbackPrefix: string): string {
+  const cleaned = raw.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '');
+  return cleaned || `${fallbackPrefix}-${Date.now().toString().slice(-4)}`;
+}
+
+const ALL_MODULE_IDS: ModuleId[] = [
+  'dashboard',
+  'pos',
+  'pembelian',
+  'master',
+  'akuntansi',
+  'laporan',
+  'pelanggan',
+  'pengaturan',
+];
+
+export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
+  const { user, isDemoMode } = useAuth();
+
+  const [productKinds, setProductKinds] = useState<ProductKindRecord[]>([]);
+  const [productCategories, setProductCategories] = useState<ProductCategoryRecord[]>(() =>
+    isSupabaseConfigured ? [] : DEMO_PRODUCT_CATEGORIES
+  );
+  const [products, setProducts] = useState<ProductItem[]>([]);
+  const [depositAccounts, setDepositAccounts] = useState<DepositAccount[]>([]);
+  const [cashAccounts, setCashAccounts] = useState<CashAccount[]>([]);
+  const [suppliers, setSuppliers] = useState<SupplierRecord[]>([]);
+  const [customers, setCustomers] = useState<CustomerRecord[]>([]);
+  const [discountRules, setDiscountRules] = useState<CustomerDiscountRule[]>([]);
+  const [discountCodes, setDiscountCodes] = useState<DiscountCodeRecord[]>([]);
+  const [appUsers, setAppUsers] = useState<AppUserRecord[]>(() =>
+    isSupabaseConfigured ? [] : DEMO_APP_USERS
+  );
+  const [auditLogs, setAuditLogs] = useState<AuditLogItem[]>([]);
+  const [salesRows, setSalesRows] = useState<SalesSummaryRecord[]>([]);
+  const [salesTransactions, setSalesTransactions] = useState<SalesTransactionRecord[]>([]);
+  const [purchases, setPurchases] = useState<PurchaseRecord[]>([]);
+  const [stockTransfers, setStockTransfers] = useState<StockTransferRecord[]>([]);
+  const [customExpenseCategories, setCustomExpenseCategories] = useState<CustomExpenseCategory[]>(() =>
+    isSupabaseConfigured ? [] : DEMO_CUSTOM_EXPENSE_CATEGORIES
+  );
+  const [customerPayments, setCustomerPayments] = useState<CustomerPaymentRecord[]>([]);
+  const [rewardRedemptions, setRewardRedemptions] = useState<RewardRedemptionRecord[]>([]);
+  const [permissionOverrides, setPermissionOverrides] = useState<UserPermissionOverride[]>([]);
+  const [journalEntries, setJournalEntries] = useState<JournalEntryRecord[]>([]);
+  const [expenses, setExpenses] = useState<ExpenseRecord[]>([]);
+  const [depositTopups, setDepositTopups] = useState<DepositTopupRecord[]>([]);
+  const [isLoading, setIsLoading] = useState(false);
+  const [syncNotice, setSyncNotice] = useState<string | null>(null);
+
+  const registerLocalProductKind = useCallback((rawName?: string, stockMode: ProductType = 'FISIK') => {
+    const clean = (rawName ?? '').trim().replace(/\s+/g, ' ');
+    if (!clean) return;
+    setProductKinds((prev) => {
+      if (prev.some((k) => k.name.trim().toLowerCase() === clean.toLowerCase())) return prev;
+      return [
+        ...prev,
+        {
+          id: makeId('jns'),
+          name: clean,
+          stockMode,
+          isActive: true,
+        },
+      ];
+    });
+  }, []);
+
+  const currentUserOverride = useMemo(
+    () => (user ? permissionOverrides.find((o) => o.userId === user.id) ?? null : null),
+    [permissionOverrides, user]
+  );
+
+  const canAccessModule = useCallback(
+    (moduleId: ModuleId): boolean => {
+      if (!user) return false;
+      return resolveEffectiveModuleAccess(user.role, moduleId, currentUserOverride);
+    },
+    [user, currentUserOverride]
+  );
+
+  const canViewSensitiveFinance = useCallback((): boolean => {
+    if (!user) return false;
+    return resolveEffectiveSensitiveFinance(user.role, currentUserOverride);
+  }, [user, currentUserOverride]);
+
+  const getUserEffectivePermissions = useCallback(
+    (userId: string) => {
+      const targetUser = appUsers.find((u) => u.id === userId);
+      const override = permissionOverrides.find((o) => o.userId === userId) ?? null;
+      const role: EmuraRole = targetUser?.role ?? 'KASIR';
+      const moduleAccess = ALL_MODULE_IDS.reduce((acc, modId) => {
+        acc[modId] = resolveEffectiveModuleAccess(role, modId, override);
+        return acc;
+      }, {} as Record<ModuleId, boolean>);
+      return {
+        moduleAccess,
+        sensitiveFinanceAllowed: resolveEffectiveSensitiveFinance(role, override),
+        hasOverride: Boolean(override),
+      };
+    },
+    [appUsers, permissionOverrides]
+  );
+
+  const appendLocalAudit = useCallback(
+    (module: string, action: string, summary: string) => {
+      if (!user) return;
+      setAuditLogs((prev) => [
+        {
+          id: makeId('aud'),
+          timestamp: new Date().toISOString(),
+          actorName: user.fullName,
+          actorRole: user.role,
+          module,
+          action,
+          summary,
+        },
+        ...prev,
+      ]);
+    },
+    [user]
+  );
+
+  const recordSupabaseAudit = useCallback(
+    async (moduleCode: string, action: string, entityName: string, entityId: string, reason: string, afterData: unknown) => {
+      if (!supabaseClient || !user?.tenantId) return;
+      await supabaseClient.from('audit_events').insert({
+        tenant_id: user.tenantId,
+        actor_id: user.id,
+        module_code: moduleCode,
+        action,
+        entity_name: entityName,
+        entity_id: entityId,
+        reason,
+        after_data: afterData,
+      });
+    },
+    [user]
+  );
+
+  const resolveDefaultStoreId = useCallback(async (): Promise<string | null> => {
+    if (user?.storeId) return user.storeId;
+    if (!supabaseClient || !user?.tenantId) return null;
+    const { data } = await supabaseClient
+      .from('stores')
+      .select('id')
+      .eq('tenant_id', user.tenantId)
+      .limit(1)
+      .maybeSingle();
+    return data?.id ?? null;
+  }, [user]);
+
+  const ensureCategoryId = useCallback(
+    async (
+      tenantId: string,
+      code: string,
+      name: string,
+      productType: ProductType = 'FISIK',
+      jenisProduk?: string
+    ): Promise<string | null> => {
+      if (!supabaseClient) return null;
+      const safeCode = normalizeCategoryCode(code) || makeCode(code, 'CAT').slice(0, 24);
+      const cleanName = name.trim().replace(/\s+/g, ' ') || safeCode;
+      const cleanJenis = jenisProduk?.trim() || undefined;
+
+      const { data: allCats } = await supabaseClient
+        .from('categories')
+        .select('id, code, name')
+        .eq('tenant_id', tenantId);
+
+      const normName = normalizeCategoryNameKey(cleanName);
+      const matched = (allCats ?? []).find(
+        (c) =>
+          normalizeCategoryCode(c.code) === safeCode ||
+          normalizeCategoryNameKey(c.name) === normName
+      );
+      if (matched?.id) return matched.id;
+
+      const lifecycleType = resolveProductLifecycleType(safeCode, cleanName, productType);
+      let { data: created, error } = await supabaseClient
+        .from('categories')
+        .insert({
+          tenant_id: tenantId,
+          code: safeCode,
+          name: cleanName,
+          ...(cleanJenis ? { jenis_produk: cleanJenis } : {}),
+          product_type: productType,
+          lifecycle_type: productType === 'SALDO_DIGITAL' ? 'NONE' : lifecycleType,
+          is_active: true,
+        })
+        .select('id')
+        .single();
+
+      if (error && error.message.includes('jenis_produk')) {
+        ({ data: created, error } = await supabaseClient
+          .from('categories')
+          .insert({
+            tenant_id: tenantId,
+            code: safeCode,
+            name: cleanName,
+            product_type: productType,
+            lifecycle_type: productType === 'SALDO_DIGITAL' ? 'NONE' : lifecycleType,
+            is_active: true,
+          })
+          .select('id')
+          .single());
+      }
+
+      if (error && (error.message.includes('product_type') || error.message.includes('lifecycle_type'))) {
+        const { data: fallback } = await supabaseClient
+          .from('categories')
+          .insert({ tenant_id: tenantId, code: safeCode, name: cleanName, is_active: true })
+          .select('id')
+          .single();
+        return fallback?.id ?? null;
+      }
+
+      return created?.id ?? null;
+    },
+    []
+  );
+
+  const ensureUnitId = useCallback(async (tenantId: string, unitName: string): Promise<string | null> => {
+    if (!supabaseClient) return null;
+    const safeCode = makeCode(unitName, 'PCS').slice(0, 24);
+    const { data: existing } = await supabaseClient
+      .from('units')
+      .select('id')
+      .eq('tenant_id', tenantId)
+      .eq('code', safeCode)
+      .maybeSingle();
+    if (existing?.id) return existing.id;
+
+    const { data: created } = await supabaseClient
+      .from('units')
+      .insert({ tenant_id: tenantId, code: safeCode, name: unitName.trim() || safeCode, is_active: true })
+      .select('id')
+      .single();
+    return created?.id ?? null;
+  }, []);
+
+  const ensureBrandId = useCallback(async (tenantId: string, brandName: string): Promise<string | null> => {
+    if (!supabaseClient || !brandName.trim()) return null;
+    const safeCode = makeCode(brandName, 'BRD').slice(0, 24);
+    const { data: existing } = await supabaseClient
+      .from('brands')
+      .select('id')
+      .eq('tenant_id', tenantId)
+      .eq('code', safeCode)
+      .maybeSingle();
+    if (existing?.id) return existing.id;
+
+    const { data: created } = await supabaseClient
+      .from('brands')
+      .insert({ tenant_id: tenantId, code: safeCode, name: brandName.trim(), is_active: true })
+      .select('id')
+      .single();
+    return created?.id ?? null;
+  }, []);
+
+  const ensureSupplierId = useCallback(async (tenantId: string, supplierName: string): Promise<string | null> => {
+    if (!supabaseClient || !supplierName.trim()) return null;
+    const { data: existing } = await supabaseClient
+      .from('suppliers')
+      .select('id')
+      .eq('tenant_id', tenantId)
+      .ilike('name', supplierName.trim())
+      .limit(1)
+      .maybeSingle();
+    if (existing?.id) return existing.id;
+
+    const safeCode = makeCode(supplierName, 'SUP').slice(0, 32);
+    const { data: created } = await supabaseClient
+      .from('suppliers')
+      .insert({
+        tenant_id: tenantId,
+        code: safeCode,
+        name: supplierName.trim(),
+        is_active: true,
+      })
+      .select('id')
+      .single();
+    return created?.id ?? null;
+  }, []);
+
+  const refreshAll = useCallback(async () => {
+    if (!user) return;
+    if (isDemoMode || !isSupabaseConfigured || !supabaseClient) {
+      setSyncNotice(null);
+      return;
+    }
+
+    setIsLoading(true);
+    setSyncNotice(null);
+
+    try {
+      const [
+        prodRes,
+        catRes,
+        brandRes,
+        unitRes,
+        supRes,
+        depRes,
+        cashRes,
+        custRes,
+        ruleRes,
+        salesRes,
+        saleItemsRes,
+        auditRes,
+        purchRes,
+        purchItemsRes,
+        journalRes,
+        journalLinesRes,
+        expenseRes,
+        topupRes,
+        transferRes,
+        transferItemsRes,
+        customCatRes,
+        custPayRes,
+        rewardRes,
+        overrideRes,
+        kindRes,
+        promoRes,
+      ] = await Promise.all([
+        supabaseClient.from('products').select('*').order('created_at', { ascending: false }),
+        supabaseClient.from('categories').select('*').order('code'),
+        supabaseClient.from('brands').select('id, code, name'),
+        supabaseClient.from('units').select('id, code, name'),
+        supabaseClient.from('suppliers').select('*').order('name'),
+        supabaseClient.from('deposit_accounts').select('*').order('code'),
+        supabaseClient.from('cash_accounts').select('*').order('code'),
+        supabaseClient.from('customers').select('*').order('name'),
+        supabaseClient.from('customer_discount_rules').select('*').order('customer_level'),
+        supabaseClient.from('sales').select('*').order('created_at', { ascending: false }),
+        supabaseClient.from('sale_items').select('*').order('created_at', { ascending: true }),
+        supabaseClient.from('audit_events').select('*').order('created_at', { ascending: false }).limit(25),
+        supabaseClient.from('purchases').select('*').order('created_at', { ascending: false }),
+        supabaseClient.from('purchase_items').select('*').order('created_at', { ascending: true }),
+        supabaseClient.from('journal_entries').select('*').order('created_at', { ascending: false }),
+        supabaseClient.from('journal_lines').select('*').order('created_at', { ascending: true }),
+        supabaseClient.from('expenses').select('*').order('created_at', { ascending: false }),
+        supabaseClient.from('deposit_topups').select('*').order('created_at', { ascending: false }),
+        supabaseClient.from('stock_transfers').select('*').order('created_at', { ascending: false }),
+        supabaseClient.from('stock_transfer_items').select('*').order('created_at', { ascending: true }),
+        supabaseClient.from('custom_expense_categories').select('*').order('code'),
+        supabaseClient.from('customer_payments').select('*').order('created_at', { ascending: false }),
+        supabaseClient.from('reward_redemptions').select('*').order('created_at', { ascending: false }),
+        supabaseClient.from('user_permission_overrides').select('*'),
+        supabaseClient.from('product_kinds').select('*').order('name'),
+        supabaseClient.from('discount_codes').select('*').order('created_at', { ascending: false }),
+      ]);
+
+      const loadedDepositList: DepositAccount[] = (depRes.data ?? []).map((d) => ({
+        id: d.id,
+        code: d.code,
+        provider: d.provider_name,
+        accountName: d.account_name,
+        balance: Number(d.current_balance ?? 0),
+        isActive: Boolean(d.is_active),
+      }));
+      if (depRes.data) {
+        setDepositAccounts(loadedDepositList);
+      }
+      const depShortNameMap = new Map<string, string>(
+        loadedDepositList.map((d) => [d.id, d.accountName])
+      );
+      const depNameMap = new Map<string, string>(
+        loadedDepositList.map((d) => [d.id, `${d.provider} — ${d.accountName}`])
+      );
+
+      const loadedCategories: ProductCategoryRecord[] = [];
+      const seenCatCodes = new Set<string>();
+      const seenCatNames = new Set<string>();
+      for (const c of catRes.data ?? []) {
+        const code = normalizeCategoryCode(String(c.code ?? 'UMM')) || 'UMM';
+        const name = String(c.name ?? code).trim() || code;
+        const nameKey = normalizeCategoryNameKey(name);
+        if (seenCatCodes.has(code) || seenCatNames.has(nameKey)) continue;
+        seenCatCodes.add(code);
+        seenCatNames.add(nameKey);
+        const inferredType: ProductType =
+          c.product_type === 'SALDO_DIGITAL' || code === 'SLD' || nameKey.includes('saldo digital')
+            ? 'SALDO_DIGITAL'
+            : 'FISIK';
+        const inferredLife: ProductLifecycleType =
+          inferredType === 'SALDO_DIGITAL'
+            ? 'NONE'
+            : c.lifecycle_type === 'EXPIRY' || c.lifecycle_type === 'WARRANTY' || c.lifecycle_type === 'NONE'
+            ? c.lifecycle_type
+            : resolveProductLifecycleType(code, name, inferredType);
+        loadedCategories.push({
+          id: String(c.id),
+          code,
+          name,
+          jenisProduk: c.jenis_produk ? String(c.jenis_produk) : undefined,
+          productType: inferredType,
+          lifecycleType: inferredLife,
+          isActive: c.is_active !== false,
+          description: c.description ? String(c.description) : undefined,
+        });
+      }
+      if (!catRes.error) {
+        setProductCategories(loadedCategories);
+      }
+
+      if (!kindRes.error && kindRes.data) {
+        setProductKinds(
+          kindRes.data.map((k) => ({
+            id: String(k.id),
+            name: String(k.name),
+            stockMode: k.stock_mode === 'SALDO_DIGITAL' ? 'SALDO_DIGITAL' : 'FISIK',
+            isActive: k.is_active !== false,
+          }))
+        );
+      }
+
+      const catMap = new Map<string, { code: string; name: string; jenisProduk?: string }>(
+        (catRes.data ?? []).map((c) => [
+          c.id,
+          { code: c.code, name: c.name, jenisProduk: c.jenis_produk ? String(c.jenis_produk) : undefined },
+        ])
+      );
+      const brandMap = new Map<string, string>(
+        (brandRes.data ?? []).map((b) => [b.id, b.name])
+      );
+      const unitMap = new Map<string, string>(
+        (unitRes.data ?? []).map((u) => [u.id, u.name])
+      );
+      const supMap = new Map<string, string>(
+        (supRes.data ?? []).map((s) => [s.id, s.name])
+      );
+
+      const itemsBySaleId = new Map<string, SaleLineItemRecord[]>();
+      const soldStatsByProductId = new Map<string, { qty: number; rev: number }>();
+
+      if (!saleItemsRes.error && saleItemsRes.data) {
+        for (const si of saleItemsRes.data) {
+          const depId = si.deposit_account_id ? String(si.deposit_account_id) : null;
+          const unitPriceNum = Number(si.unit_price ?? 0);
+          const purchasePriceNum = Number(si.purchase_price ?? 0);
+          const lineTotalNum = Number(si.line_total ?? 0);
+          const qtyNum = Number(si.qty ?? 0);
+          const item: SaleLineItemRecord = {
+            id: si.id,
+            productId: si.product_id ? String(si.product_id) : null,
+            sku: si.sku,
+            itemName: si.item_name,
+            jenisProduk: si.jenis_produk ? String(si.jenis_produk) : undefined,
+            productType: si.product_type,
+            depositAccountId: depId,
+            depositAccountName:
+              (si.deposit_account_name ? String(si.deposit_account_name) : undefined) ??
+              (depId ? depShortNameMap.get(depId) : undefined),
+            depositOpeningBalance:
+              si.deposit_opening_balance !== null && si.deposit_opening_balance !== undefined
+                ? Number(si.deposit_opening_balance)
+                : undefined,
+            depositClosingBalance:
+              si.deposit_closing_balance !== null && si.deposit_closing_balance !== undefined
+                ? Number(si.deposit_closing_balance)
+                : undefined,
+            qty: qtyNum,
+            unitPrice: unitPriceNum,
+            purchasePrice: purchasePriceNum,
+            lineTotal: lineTotalNum,
+            profitAmount:
+              si.profit_amount !== null && si.profit_amount !== undefined
+                ? Number(si.profit_amount)
+                : roundCurrency(lineTotalNum - purchasePriceNum * qtyNum),
+          };
+          const arr = itemsBySaleId.get(si.sale_id) ?? [];
+          arr.push(item);
+          itemsBySaleId.set(si.sale_id, arr);
+
+          if (si.product_id) {
+            const prevStat = soldStatsByProductId.get(si.product_id) ?? { qty: 0, rev: 0 };
+            soldStatsByProductId.set(si.product_id, {
+              qty: prevStat.qty + item.qty,
+              rev: prevStat.rev + item.lineTotal,
+            });
+          }
+        }
+      }
+
+      if (prodRes.data) {
+        setProducts(
+          prodRes.data.map((p) => {
+            const cat = catMap.get(p.category_id);
+            const stat = soldStatsByProductId.get(p.item_id);
+            const rawQty = Number(p.stock_qty ?? 0);
+            const hasDual = p.stock_gudang !== undefined && p.stock_toko !== undefined;
+            const stockGudang = p.product_type === 'SALDO_DIGITAL' ? 0 : Number(p.stock_gudang ?? 0);
+            const stockToko =
+              p.product_type === 'SALDO_DIGITAL'
+                ? rawQty
+                : hasDual
+                ? Number(p.stock_toko ?? 0)
+                : rawQty;
+            const depId = p.deposit_account_id ? String(p.deposit_account_id) : null;
+            return {
+              id: p.item_id,
+              sku: p.sku,
+              barcode: p.barcode ?? '',
+              name: p.item_name,
+              jenisProduk: p.jenis_produk ? String(p.jenis_produk) : cat?.jenisProduk,
+              productType: p.product_type,
+              categoryCode: cat?.code ?? 'UMM',
+              categoryName: cat?.name ?? 'Umum',
+              depositAccountId: depId,
+              depositAccountName: depId ? depShortNameMap.get(depId) : undefined,
+              brandName: p.brand_id ? brandMap.get(p.brand_id) ?? 'GENERIC' : 'GENERIC',
+              unitName: unitMap.get(p.uom_id) ?? 'PCS',
+              supplierName: p.supplier_id ? supMap.get(p.supplier_id) ?? '-' : '-',
+              purchasePrice: Number(p.purchase_price ?? 0),
+              sellingPrice: Number(p.selling_price ?? 0),
+              stockQty: p.product_type === 'SALDO_DIGITAL' ? stockToko : hasDual ? stockGudang + stockToko : rawQty,
+              stockGudang,
+              stockToko,
+              minimumStock: Number(p.minimum_stock ?? 0),
+              rackLocation: p.rack_location ?? '-',
+              expiryDate: p.expiry_date ?? undefined,
+              warrantyMonths: Number(p.warranty_months ?? 0) || undefined,
+              soldQty: stat?.qty ?? 0,
+              soldRevenue: stat?.rev ?? 0,
+              isActive: Boolean(p.is_active),
+            };
+          })
+        );
+      }
+
+      if (supRes.data) {
+        setSuppliers(
+          supRes.data.map((s) => ({
+            id: s.id,
+            code: s.code,
+            name: s.name,
+            phone: s.phone ?? '-',
+            address: s.address ?? '-',
+            paymentTermDays: Number(s.payment_term_days ?? 0),
+            isActive: Boolean(s.is_active),
+          }))
+        );
+      }
+
+      const loadedCashList: CashAccount[] = (cashRes.data ?? []).map((c) => ({
+        id: c.id,
+        code: c.code,
+        name: c.name,
+        type: c.account_type,
+        balance: Number(c.current_balance ?? 0),
+        isActive: Boolean(c.is_active),
+      }));
+      if (cashRes.data) {
+        setCashAccounts(loadedCashList);
+      }
+      const cashNameMap = new Map<string, string>(loadedCashList.map((c) => [c.id, c.name]));
+
+      const loadedCustomers: CustomerRecord[] = (custRes.data ?? []).map((c) => ({
+        id: c.id,
+        code: c.code,
+        name: c.name,
+        phone: c.phone ?? '-',
+        level: (c.customer_level ?? 'BARU') as CustomerLevel,
+        customDiscountPercent: Number(c.custom_discount_percent ?? 0),
+        invoiceCount: 0,
+        totalBilled: 0,
+        totalPaid: Number(c.total_paid ?? 0),
+        receivableBalance: Number(c.receivable_balance ?? 0),
+        pointsBalance: Number(c.points_balance ?? 0),
+        consentGranted: Boolean(c.consent_granted),
+        isActive: Boolean(c.is_active),
+      }));
+      if (custRes.data) {
+        setCustomers(loadedCustomers);
+      }
+      const custMap = new Map<string, CustomerRecord>(loadedCustomers.map((c) => [c.id, c]));
+
+      if (!ruleRes.error && ruleRes.data) {
+        setDiscountRules(
+          ruleRes.data.map((r) => ({
+            id: r.id,
+            level: r.customer_level as CustomerLevel,
+            name: r.rule_name,
+            discountType: r.discount_type,
+            discountValue: Number(r.discount_value ?? 0),
+            minSpend: Number(r.min_spend ?? 0),
+            maxDiscountAmount: r.max_discount_amount !== null ? Number(r.max_discount_amount) : null,
+            description: r.description ?? '',
+            isActive: Boolean(r.is_active),
+          }))
+        );
+      }
+
+      if (!promoRes.error && promoRes.data) {
+        setDiscountCodes(
+          promoRes.data.map((dc) => ({
+            id: String(dc.id),
+            code: String(dc.code),
+            name: String(dc.name),
+            discountType: dc.discount_type === 'NOMINAL' ? 'NOMINAL' : 'PERCENT',
+            discountValue: Number(dc.discount_value ?? 0),
+            minSpend: Number(dc.min_spend ?? 0),
+            maxDiscountAmount: dc.max_discount_amount !== null ? Number(dc.max_discount_amount) : null,
+            targetScope: dc.target_scope === 'SPECIFIC_PRODUCTS' ? 'SPECIFIC_PRODUCTS' : 'ALL_ITEMS',
+            targetProductIds: Array.isArray(dc.target_product_ids)
+              ? dc.target_product_ids.map((x: unknown) => String(x))
+              : [],
+            scheduleScope:
+              dc.schedule_scope === 'SPECIFIC_DAYS' || dc.schedule_scope === 'DATE_RANGE'
+                ? dc.schedule_scope
+                : 'ANY_DAY',
+            allowedDays: Array.isArray(dc.allowed_days)
+              ? dc.allowed_days.map((d: unknown) => Number(d)).filter((n: number) => Number.isInteger(n))
+              : [],
+            startDate: dc.start_date ? String(dc.start_date) : undefined,
+            endDate: dc.end_date ? String(dc.end_date) : undefined,
+            description: dc.description ? String(dc.description) : undefined,
+            isActive: dc.is_active !== false,
+            createdAt: String(dc.created_at ?? new Date().toISOString()),
+          }))
+        );
+      }
+
+      if (
+        ruleRes.error ||
+        saleItemsRes.error ||
+        purchRes.error ||
+        journalLinesRes.error ||
+        topupRes.error ||
+        transferRes.error ||
+        customCatRes.error ||
+        custPayRes.error ||
+        rewardRes.error ||
+        overrideRes.error ||
+        kindRes.error ||
+        promoRes.error
+      ) {
+        setSyncNotice(
+          kindRes.error || promoRes.error
+            ? 'Sebagian fitur terbaru (Jenis Produk Custom & Kode Diskon Promo) belum dimigrasi. Jalankan SQL Migrasi 0010_custom_jenis_deposit_pos_and_promo_codes.sql di Pengaturan.'
+            : 'Sebagian tabel/RPC terbaru belum dimigrasi di Supabase. Jalankan migrasi SQL terbaru melalui tab SQL Migrasi di Pengaturan.'
+        );
+      }
+
+      let loadedUsers: AppUserRecord[] = [];
+      if (user.role === 'MASTER' || user.role === 'OWNER') {
+        const rpcRes = await supabaseClient.rpc('emura_master_list_users');
+        if (!rpcRes.error && Array.isArray(rpcRes.data)) {
+          loadedUsers = rpcRes.data.map((u: Record<string, unknown>) => ({
+            id: String(u.id),
+            email: String(u.email ?? '-'),
+            username: String(u.username ?? '-'),
+            fullName: String(u.full_name ?? '-'),
+            role: String(u.role ?? 'KASIR') as EmuraRole,
+            storeName: String(u.store_name ?? 'EMURA Pusat Jakarta'),
+            isActive: Boolean(u.is_active),
+            createdAt: String(u.created_at ?? new Date().toISOString()),
+          }));
+        }
+      }
+      if (loadedUsers.length === 0) {
+        const { data: profData } = await supabaseClient
+          .from('profiles')
+          .select('id, username, full_name, role, is_active, created_at')
+          .order('created_at');
+        if (profData) {
+          loadedUsers = profData.map((p) => ({
+            id: p.id,
+            email: p.id === user.id ? user.email : `${p.username}@emura.id`,
+            username: p.username,
+            fullName: p.full_name,
+            role: p.role as EmuraRole,
+            storeName: user.storeName,
+            isActive: Boolean(p.is_active),
+            createdAt: p.created_at,
+          }));
+        }
+      }
+      if (loadedUsers.length > 0) {
+        setAppUsers(loadedUsers);
+      }
+      const userMap = new Map<string, AppUserRecord>(loadedUsers.map((u) => [u.id, u]));
+
+      if (salesRes.data) {
+        const activeSales = salesRes.data.filter((s) => s.payment_status !== 'VOID');
+        const txList: SalesTransactionRecord[] = activeSales.map((s) => {
+          const items = itemsBySaleId.get(s.id) ?? [];
+          const cashierProf = userMap.get(s.created_by);
+          const cust = s.customer_id ? custMap.get(s.customer_id) : undefined;
+          return {
+            id: s.id,
+            invoiceNumber: s.invoice_number,
+            createdAt: s.created_at,
+            cashierId: s.created_by,
+            cashierName: s.cashier_name ?? cashierProf?.fullName ?? (s.created_by === user.id ? user.fullName : 'Kasir'),
+            cashierUsername: cashierProf?.username ?? 'kasir',
+            cashierRole: cashierProf?.role ?? 'KASIR',
+            customerId: s.customer_id ?? null,
+            customerCode: cust?.code ?? 'UMUM',
+            customerName: cust?.name ?? 'UMUM / CASH',
+            customerLevel: cust?.level ?? 'BARU',
+            paymentStatus: s.payment_status,
+            subtotal: Number(s.subtotal ?? 0),
+            discountTotal: Number(s.discount_total ?? 0),
+            grandTotal: Number(s.grand_total ?? 0),
+            cogsTotal: Number(s.cogs_total ?? 0),
+            cashAllocated: Number(s.cash_allocated ?? 0),
+            qrisAllocated: Number(s.qris_allocated ?? 0),
+            transferAllocated: Number(s.transfer_allocated ?? 0),
+            receivableAmount: Number(s.receivable_amount ?? 0),
+            changeDue: Number(s.change_due ?? 0),
+            transferAccountName: s.transfer_account_id ? cashNameMap.get(s.transfer_account_id) ?? '' : '',
+            rewardRedemptionId: s.reward_redemption_id ?? null,
+            rewardDiscountAmount: Number(s.reward_discount_amount ?? 0),
+            promoCode: s.promo_code ? String(s.promo_code) : undefined,
+            promoDiscountAmount: Number(s.promo_discount_amount ?? 0) || undefined,
+            items,
+          };
+        });
+        setSalesTransactions(txList);
+
+        setSalesRows(
+          txList.map((tx) => {
+            const digitalAmount = tx.items
+              .filter((i) => i.productType === 'SALDO_DIGITAL')
+              .reduce((sum, i) => sum + i.lineTotal, 0);
+            const physicalAmount = tx.items
+              .filter((i) => i.productType === 'FISIK')
+              .reduce((sum, i) => sum + i.lineTotal, 0);
+            return {
+              id: tx.id,
+              createdAt: tx.createdAt,
+              grandTotal: tx.grandTotal,
+              cogsTotal: tx.cogsTotal,
+              hasDigitalItem: tx.items.some((i) => i.productType === 'SALDO_DIGITAL'),
+              digitalAmount: tx.items.length > 0 ? digitalAmount : undefined,
+              physicalAmount: tx.items.length > 0 ? physicalAmount : undefined,
+              cashierId: tx.cashierId,
+              cashierName: tx.cashierName,
+            };
+          })
+        );
+      }
+
+      if (!purchRes.error && purchRes.data) {
+        const itemsByPurchaseId = new Map<string, PurchaseLineRecord[]>();
+        for (const pi of purchItemsRes.data ?? []) {
+          const line: PurchaseLineRecord = {
+            id: pi.id,
+            productId: pi.product_id,
+            sku: pi.sku,
+            itemName: pi.item_name,
+            categoryCode: pi.category_code ?? 'UMM',
+            qty: Number(pi.qty ?? 0),
+            unitCost: Number(pi.unit_cost ?? 0),
+            lineTotal: Number(pi.line_total ?? 0),
+            expiryDate: pi.expiry_date ?? undefined,
+            warrantyMonths: Number(pi.warranty_months ?? 0) || undefined,
+            warrantyUntil: pi.warranty_until ?? undefined,
+          };
+          const arr = itemsByPurchaseId.get(pi.purchase_id) ?? [];
+          arr.push(line);
+          itemsByPurchaseId.set(pi.purchase_id, arr);
+        }
+        setPurchases(
+          purchRes.data.map((pr) => ({
+            id: pr.id,
+            invoiceNumber: pr.invoice_number,
+            supplierInvoiceNo: pr.supplier_invoice_no ?? '-',
+            purchaseDate: pr.purchase_date ?? String(pr.created_at).slice(0, 10),
+            supplierId: pr.supplier_id,
+            supplierName: pr.supplier_name ?? supMap.get(pr.supplier_id) ?? '-',
+            targetLocation: (pr.target_location ?? 'GUDANG') as StockLocation,
+            paymentMethod: pr.payment_method,
+            cashAccountId: pr.cash_account_id ?? null,
+            cashAccountName: pr.cash_account_id ? cashNameMap.get(pr.cash_account_id) ?? 'Rekening KAS' : 'Kredit (AP)',
+            paymentStatus: pr.payment_status,
+            subtotal: Number(pr.subtotal ?? 0),
+            otherCost: Number(pr.other_cost ?? 0),
+            grandTotal: Number(pr.grand_total ?? 0),
+            paidAmount: Number(pr.paid_amount ?? 0),
+            remainingDebt: Number(pr.remaining_debt ?? 0),
+            notes: pr.notes ?? '',
+            createdBy: userMap.get(pr.created_by)?.fullName ?? 'Pengguna',
+            createdAt: pr.created_at,
+            items: itemsByPurchaseId.get(pr.id) ?? [],
+          }))
+        );
+      }
+
+      if (!transferRes.error && transferRes.data) {
+        const itemsByTransferId = new Map<string, StockTransferItemRecord[]>();
+        for (const ti of transferItemsRes.data ?? []) {
+          const item: StockTransferItemRecord = {
+            id: ti.id,
+            productId: ti.product_id,
+            sku: ti.sku,
+            itemName: ti.item_name,
+            qty: Number(ti.qty ?? 0),
+          };
+          const arr = itemsByTransferId.get(ti.transfer_id) ?? [];
+          arr.push(item);
+          itemsByTransferId.set(ti.transfer_id, arr);
+        }
+        setStockTransfers(
+          transferRes.data.map((tr) => ({
+            id: tr.id,
+            transferNumber: tr.transfer_number,
+            transferDate: tr.transfer_date ?? String(tr.created_at).slice(0, 10),
+            fromLocation: (tr.from_location ?? 'GUDANG') as StockLocation,
+            toLocation: (tr.to_location ?? 'TOKO') as StockLocation,
+            notes: tr.notes ?? '',
+            createdBy: userMap.get(tr.created_by)?.fullName ?? 'Pengguna',
+            createdAt: tr.created_at,
+            items: itemsByTransferId.get(tr.id) ?? [],
+          }))
+        );
+      }
+
+      if (!customCatRes.error && customCatRes.data) {
+        setCustomExpenseCategories(
+          customCatRes.data.map((cc) => ({
+            id: cc.id,
+            code: cc.code,
+            name: cc.name,
+            accountCode: cc.account_code ?? '6109',
+            isActive: Boolean(cc.is_active),
+            createdAt: cc.created_at,
+          }))
+        );
+      }
+
+      if (!custPayRes.error && custPayRes.data) {
+        setCustomerPayments(
+          custPayRes.data.map((cp) => ({
+            id: cp.id,
+            paymentNumber: cp.payment_number,
+            paymentDate: cp.payment_date ?? String(cp.created_at).slice(0, 10),
+            customerId: cp.customer_id,
+            customerName: cp.customer_name,
+            cashAccountId: cp.cash_account_id,
+            cashAccountName: cp.cash_account_name ?? cashNameMap.get(cp.cash_account_id) ?? 'Rekening KAS',
+            amount: Number(cp.amount ?? 0),
+            pointsEarned: Number(cp.points_earned ?? 0),
+            notes: cp.notes ?? '',
+            createdBy: userMap.get(cp.created_by)?.fullName ?? 'Pengguna',
+            createdAt: cp.created_at,
+          }))
+        );
+      }
+
+      if (!rewardRes.error && rewardRes.data) {
+        setRewardRedemptions(
+          rewardRes.data.map((rw) => ({
+            id: rw.id,
+            redemptionNumber: rw.redemption_number,
+            redemptionDate: rw.redemption_date ?? String(rw.created_at).slice(0, 10),
+            customerId: rw.customer_id,
+            customerName: rw.customer_name,
+            rewardType: rw.reward_type as RewardType,
+            pointsUsed: Number(rw.points_used ?? 0),
+            discountAmount: Number(rw.discount_amount ?? 0),
+            voucherCode: rw.voucher_code ?? undefined,
+            productId: rw.product_id ?? null,
+            productSku: rw.product_sku ?? undefined,
+            productName: rw.product_name ?? undefined,
+            qty: Number(rw.qty ?? 0),
+            isUsed: Boolean(rw.is_used),
+            notes: rw.notes ?? '',
+            createdBy: userMap.get(rw.created_by)?.fullName ?? 'Pengguna',
+            createdAt: rw.created_at,
+          }))
+        );
+      }
+
+      if (!overrideRes.error && overrideRes.data) {
+        setPermissionOverrides(
+          overrideRes.data.map((ov) => ({
+            userId: ov.user_id,
+            moduleAccess: (ov.module_access ?? {}) as Partial<Record<ModuleId, boolean>>,
+            sensitiveFinanceAllowed:
+              typeof ov.sensitive_finance_allowed === 'boolean'
+                ? ov.sensitive_finance_allowed
+                : null,
+            updatedAt: ov.updated_at,
+            updatedBy: userMap.get(ov.updated_by)?.fullName ?? 'Master',
+          }))
+        );
+      }
+
+      if (!journalRes.error && journalRes.data) {
+        const linesByJournalId = new Map<string, JournalLineRecord[]>();
+        for (const jl of journalLinesRes.data ?? []) {
+          const line: JournalLineRecord = {
+            id: jl.id,
+            accountCode: jl.account_code,
+            accountName: jl.account_name,
+            debit: Number(jl.debit ?? 0),
+            credit: Number(jl.credit ?? 0),
+          };
+          const arr = linesByJournalId.get(jl.journal_entry_id) ?? [];
+          arr.push(line);
+          linesByJournalId.set(jl.journal_entry_id, arr);
+        }
+        setJournalEntries(
+          journalRes.data.map((je) => {
+            const lines = linesByJournalId.get(je.id) ?? [];
+            const totalDebit = roundCurrency(lines.reduce((s, l) => s + l.debit, 0));
+            const totalCredit = roundCurrency(lines.reduce((s, l) => s + l.credit, 0));
+            return {
+              id: je.id,
+              entryDate: je.entry_date ?? String(je.created_at).slice(0, 10),
+              referenceType: je.reference_type,
+              referenceId: je.reference_id,
+              referenceNumber: je.reference_number ?? '-',
+              description: je.description,
+              totalDebit,
+              totalCredit,
+              lines,
+              createdBy: userMap.get(je.created_by)?.fullName ?? 'Sistem',
+              createdAt: je.created_at,
+            };
+          })
+        );
+      }
+
+      if (!expenseRes.error && expenseRes.data) {
+        setExpenses(
+          expenseRes.data.map((ex) => ({
+            id: ex.id,
+            expenseCode: ex.expense_code,
+            entryType: (ex.entry_type ?? 'OPERASIONAL') as ExpenseCategoryType,
+            customCategoryId: ex.custom_category_id ?? null,
+            customCategoryName: ex.custom_category_name ?? undefined,
+            accountCode: ex.account_code ?? undefined,
+            description: ex.description,
+            cashAccountId: ex.cash_account_id,
+            cashAccountName: cashNameMap.get(ex.cash_account_id) ?? 'Rekening KAS',
+            amount: Number(ex.amount ?? 0),
+            entryDate: ex.entry_date ?? String(ex.created_at).slice(0, 10),
+            createdBy: userMap.get(ex.created_by)?.fullName ?? 'Keuangan',
+            createdAt: ex.created_at,
+          }))
+        );
+      }
+
+      if (!topupRes.error && topupRes.data) {
+        setDepositTopups(
+          topupRes.data.map((tp) => ({
+            id: tp.id,
+            topupNumber: tp.topup_number,
+            depositAccountId: tp.deposit_account_id,
+            depositAccountName: depNameMap.get(tp.deposit_account_id) ?? 'Akun Deposit',
+            cashAccountId: tp.cash_account_id,
+            cashAccountName: cashNameMap.get(tp.cash_account_id) ?? 'Rekening KAS',
+            nominal: Number(tp.nominal ?? 0),
+            adminFee: Number(tp.admin_fee ?? 0),
+            totalKasOut: Number(tp.nominal ?? 0) + Number(tp.admin_fee ?? 0),
+            notes: tp.notes ?? '',
+            createdBy: userMap.get(tp.created_by)?.fullName ?? 'Pengguna',
+            createdAt: tp.created_at,
+          }))
+        );
+      }
+
+      if (auditRes.data && auditRes.data.length > 0) {
+        setAuditLogs(
+          auditRes.data.map((a) => ({
+            id: a.id,
+            timestamp: a.created_at,
+            actorName:
+              userMap.get(a.actor_id)?.fullName ??
+              (a.actor_id === user.id ? user.fullName : String(a.actor_id ?? 'Sistem').slice(0, 8)),
+            actorRole: userMap.get(a.actor_id)?.role ?? user.role,
+            module: a.module_code,
+            action: a.action,
+            summary: a.reason ?? a.entity_name,
+          }))
+        );
+      }
+    } catch (err) {
+      setSyncNotice(
+        err instanceof Error ? `Gagal sinkronisasi data Supabase: ${err.message}` : 'Gagal sinkronisasi data.'
+      );
+    } finally {
+      setIsLoading(false);
+    }
+  }, [isDemoMode, user]);
+
+  useEffect(() => {
+    if (!user) return;
+    if (isDemoMode) {
+      setAppUsers((prev) => (prev.length > 0 ? prev : DEMO_APP_USERS));
+      setSyncNotice(null);
+      return;
+    }
+    void refreshAll();
+  }, [isDemoMode, user?.id, refreshAll]);
+
+  // --- CRUD JENIS PRODUK CUSTOM (BEBAS ISI, TANPA PRESET MENGUNCI) ---
+  const addProductKind = async (input: ProductKindInput): Promise<MutationResult> => {
+    if (!user || (!canManageCatalogAndSuppliers(user.role) && !canAccessModule('master'))) {
+      return { ok: false, message: 'Peran Anda tidak memiliki izin menambah jenis produk.' };
+    }
+    const cleanName = input.name.trim().replace(/\s+/g, ' ');
+    if (!cleanName) {
+      return { ok: false, message: 'Nama Jenis Produk wajib diisi.' };
+    }
+    const duplicate = productKinds.find(
+      (k) => k.name.trim().toLowerCase() === cleanName.toLowerCase()
+    );
+    if (duplicate) {
+      return {
+        ok: false,
+        message: `Jenis Produk "${duplicate.name}" sudah tersedia.`,
+      };
+    }
+
+    if (isDemoMode || !supabaseClient || !user.tenantId) {
+      const created: ProductKindRecord = {
+        id: makeId('jns'),
+        name: cleanName,
+        stockMode: input.stockMode,
+        isActive: input.isActive,
+      };
+      setProductKinds((prev) => [...prev, created]);
+      appendLocalAudit('Master Data', 'CREATE_PRODUCT_KIND', `Tambah jenis produk custom: ${cleanName}`);
+      return { ok: true, message: `Jenis Produk "${cleanName}" berhasil ditambahkan.` };
+    }
+
+    const { error } = await supabaseClient.from('product_kinds').insert({
+      tenant_id: user.tenantId,
+      name: cleanName,
+      stock_mode: input.stockMode,
+      is_active: input.isActive,
+      created_by: user.id,
+    });
+    if (error) {
+      return { ok: false, message: error.message };
+    }
+    await refreshAll();
+    return { ok: true, message: `Jenis Produk "${cleanName}" berhasil disimpan ke database.` };
+  };
+
+  const deleteProductKind = async (id: string): Promise<MutationResult> => {
+    if (!user || (!canManageCatalogAndSuppliers(user.role) && !canAccessModule('master'))) {
+      return { ok: false, message: 'Peran Anda tidak memiliki izin menghapus jenis produk.' };
+    }
+    const target = productKinds.find((k) => k.id === id);
+    if (!target) return { ok: false, message: 'Jenis produk tidak ditemukan.' };
+
+    if (isDemoMode || !supabaseClient || !user.tenantId) {
+      setProductKinds((prev) => prev.filter((k) => k.id !== id));
+      appendLocalAudit('Master Data', 'DELETE_PRODUCT_KIND', `Hapus jenis produk: ${target.name}`);
+      return { ok: true, message: `Jenis Produk "${target.name}" berhasil dihapus.` };
+    }
+
+    const { error } = await supabaseClient.from('product_kinds').delete().eq('id', id);
+    if (error) return { ok: false, message: error.message };
+    await refreshAll();
+    return { ok: true, message: `Jenis Produk "${target.name}" berhasil dihapus.` };
+  };
+
+  // --- CRUD KATEGORI PRODUK CUSTOM (ANTI-DUPLIKASI) ---
+  const addProductCategory = async (input: ProductCategoryInput): Promise<MutationResult> => {
+    if (!user || (!canManageCatalogAndSuppliers(user.role) && !canAccessModule('master'))) {
+      return { ok: false, message: 'Peran Anda tidak memiliki izin mengelola kategori produk.' };
+    }
+    const cleanCode = normalizeCategoryCode(input.code);
+    const cleanName = input.name.trim().replace(/\s+/g, ' ');
+    const cleanJenis = input.jenisProduk?.trim().replace(/\s+/g, ' ') || undefined;
+    if (!cleanCode || !cleanName) {
+      return { ok: false, message: 'Kode dan Nama Kategori wajib diisi.' };
+    }
+
+    const normName = normalizeCategoryNameKey(cleanName);
+    const duplicate =
+      productCategories.find(
+        (c) => normalizeCategoryCode(c.code) === cleanCode || normalizeCategoryNameKey(c.name) === normName
+      ) ?? findCanonicalCategory(productCategories, cleanCode, cleanName);
+    if (duplicate) {
+      return {
+        ok: false,
+        message: `Kategori "${duplicate.name} (${duplicate.code})" sudah tersedia. Gunakan kategori tersebut agar tidak terjadi duplikasi.`,
+      };
+    }
+
+    const safeLifecycle: ProductLifecycleType =
+      input.productType === 'SALDO_DIGITAL' ? 'NONE' : input.lifecycleType;
+
+    if (isDemoMode || !supabaseClient || !user.tenantId) {
+      const created: ProductCategoryRecord = {
+        id: makeId('cat'),
+        code: cleanCode,
+        name: cleanName,
+        jenisProduk: cleanJenis,
+        productType: input.productType,
+        lifecycleType: safeLifecycle,
+        isActive: input.isActive,
+        description: input.description?.trim() || undefined,
+      };
+      setProductCategories((prev) => [...prev, created]);
+      if (cleanJenis) registerLocalProductKind(cleanJenis, input.productType);
+      appendLocalAudit('Master Data', 'CREATE_CATEGORY', `Tambah kategori ${cleanCode} (${cleanName})`);
+      return { ok: true, message: `Kategori ${cleanName} (${cleanCode}) berhasil ditambahkan.` };
+    }
+
+    let { error } = await supabaseClient.rpc('emura_upsert_product_category', {
+      p_id: null,
+      p_code: cleanCode,
+      p_name: cleanName,
+      p_product_type: input.productType,
+      p_lifecycle_type: safeLifecycle,
+      p_is_active: input.isActive,
+      p_description: input.description?.trim() || null,
+      p_jenis_produk: cleanJenis || null,
+    });
+
+    if (error && error.message.includes('p_jenis_produk')) {
+      ({ error } = await supabaseClient.rpc('emura_upsert_product_category', {
+        p_id: null,
+        p_code: cleanCode,
+        p_name: cleanName,
+        p_product_type: input.productType,
+        p_lifecycle_type: safeLifecycle,
+        p_is_active: input.isActive,
+        p_description: input.description?.trim() || null,
+      }));
+    }
+
+    if (error) {
+      return { ok: false, message: error.message };
+    }
+    await refreshAll();
+    return { ok: true, message: `Kategori ${cleanName} (${cleanCode}) berhasil disimpan ke database.` };
+  };
+
+  const updateProductCategory = async (
+    id: string,
+    input: ProductCategoryInput
+  ): Promise<MutationResult> => {
+    if (!user || (!canManageCatalogAndSuppliers(user.role) && !canAccessModule('master'))) {
+      return { ok: false, message: 'Peran Anda tidak memiliki izin mengubah kategori produk.' };
+    }
+    const existing = productCategories.find((c) => c.id === id);
+    if (!existing) {
+      return { ok: false, message: 'Kategori tidak ditemukan.' };
+    }
+    const cleanCode = normalizeCategoryCode(input.code);
+    const cleanName = input.name.trim().replace(/\s+/g, ' ');
+    if (!cleanCode || !cleanName) {
+      return { ok: false, message: 'Kode dan Nama Kategori wajib diisi.' };
+    }
+
+    const normName = normalizeCategoryNameKey(cleanName);
+    const otherCategories = productCategories.filter((c) => c.id !== id);
+    const duplicate =
+      otherCategories.find(
+        (c) =>
+          normalizeCategoryCode(c.code) === cleanCode ||
+          normalizeCategoryNameKey(c.name) === normName
+      ) ?? findCanonicalCategory(otherCategories, cleanCode, cleanName);
+    if (duplicate) {
+      return {
+        ok: false,
+        message: `Kategori lain dengan kode "${duplicate.code}" atau nama "${duplicate.name}" sudah ada.`,
+      };
+    }
+
+    const cleanJenis = input.jenisProduk?.trim().replace(/\s+/g, ' ') || undefined;
+    const safeLifecycle: ProductLifecycleType =
+      input.productType === 'SALDO_DIGITAL' ? 'NONE' : input.lifecycleType;
+
+    if (isDemoMode || !supabaseClient || !user.tenantId) {
+      const oldCode = normalizeCategoryCode(existing.code);
+      setProductCategories((prev) =>
+        prev.map((c) =>
+          c.id === id
+            ? {
+                ...c,
+                code: cleanCode,
+                name: cleanName,
+                jenisProduk: cleanJenis,
+                productType: input.productType,
+                lifecycleType: safeLifecycle,
+                isActive: input.isActive,
+                description: input.description?.trim() || undefined,
+              }
+            : c
+        )
+      );
+      setProducts((prev) =>
+        prev.map((p) =>
+          normalizeCategoryCode(p.categoryCode) === oldCode
+            ? {
+                ...p,
+                categoryCode: cleanCode,
+                categoryName: cleanName,
+                ...(cleanJenis && !p.jenisProduk ? { jenisProduk: cleanJenis } : {}),
+              }
+            : p
+        )
+      );
+      if (cleanJenis) registerLocalProductKind(cleanJenis, input.productType);
+      appendLocalAudit('Master Data', 'UPDATE_CATEGORY', `Edit kategori ${cleanCode} (${cleanName})`);
+      return { ok: true, message: `Kategori ${cleanName} (${cleanCode}) berhasil diperbarui.` };
+    }
+
+    let { error } = await supabaseClient.rpc('emura_upsert_product_category', {
+      p_id: id,
+      p_code: cleanCode,
+      p_name: cleanName,
+      p_product_type: input.productType,
+      p_lifecycle_type: safeLifecycle,
+      p_is_active: input.isActive,
+      p_description: input.description?.trim() || null,
+      p_jenis_produk: cleanJenis || null,
+    });
+
+    if (error && error.message.includes('p_jenis_produk')) {
+      ({ error } = await supabaseClient.rpc('emura_upsert_product_category', {
+        p_id: id,
+        p_code: cleanCode,
+        p_name: cleanName,
+        p_product_type: input.productType,
+        p_lifecycle_type: safeLifecycle,
+        p_is_active: input.isActive,
+        p_description: input.description?.trim() || null,
+      }));
+    }
+
+    if (error) {
+      return { ok: false, message: error.message };
+    }
+    await refreshAll();
+    return { ok: true, message: `Kategori ${cleanName} (${cleanCode}) berhasil diperbarui.` };
+  };
+
+  const deleteProductCategory = async (id: string): Promise<MutationResult> => {
+    if (!user || (!canManageCatalogAndSuppliers(user.role) && !canAccessModule('master'))) {
+      return { ok: false, message: 'Peran Anda tidak memiliki izin menghapus kategori produk.' };
+    }
+    const target = productCategories.find((c) => c.id === id);
+    if (!target) {
+      return { ok: false, message: 'Kategori tidak ditemukan.' };
+    }
+    const usedCount = products.filter(
+      (p) =>
+        normalizeCategoryCode(p.categoryCode) === normalizeCategoryCode(target.code) ||
+        normalizeCategoryNameKey(p.categoryName) === normalizeCategoryNameKey(target.name)
+    ).length;
+    if (usedCount > 0) {
+      return {
+        ok: false,
+        message: `Kategori "${target.name}" masih digunakan oleh ${usedCount} produk. Ubah kategori produk tersebut terlebih dahulu.`,
+      };
+    }
+
+    if (isDemoMode || !supabaseClient || !user.tenantId) {
+      setProductCategories((prev) => prev.filter((c) => c.id !== id));
+      appendLocalAudit('Master Data', 'DELETE_CATEGORY', `Hapus kategori ${target.code} (${target.name})`);
+      return { ok: true, message: `Kategori ${target.name} berhasil dihapus.` };
+    }
+
+    const { error } = await supabaseClient.rpc('emura_delete_product_category', {
+      p_category_id: id,
+    });
+    if (error) return { ok: false, message: error.message };
+    await refreshAll();
+    return { ok: true, message: `Kategori ${target.name} berhasil dihapus.` };
+  };
+
+  // --- CRUD SKU BARANG ---
+  const addProduct = async (input: ProductInput): Promise<MutationResult> => {
+    if (!user || (!canManageCatalogAndSuppliers(user.role) && !canAccessModule('master'))) {
+      return { ok: false, message: 'Peran Anda tidak memiliki izin menambah SKU barang.' };
+    }
+    const cleanSku = input.sku.trim().toUpperCase();
+    const cleanName = input.name.trim();
+    if (!cleanSku || !cleanName) {
+      return { ok: false, message: 'SKU dan nama barang wajib diisi.' };
+    }
+    if (products.some((p) => p.sku.toUpperCase() === cleanSku)) {
+      return { ok: false, message: `SKU ${cleanSku} sudah terdaftar.` };
+    }
+
+    const matchedCat = findCanonicalCategory(
+      productCategories,
+      input.categoryCode,
+      input.categoryName,
+      input.productType
+    );
+    const cleanJenis = input.jenisProduk?.trim().replace(/\s+/g, ' ') || undefined;
+    const resolvedCategoryCode = matchedCat?.code ?? (normalizeCategoryCode(input.categoryCode) || (input.productType === 'SALDO_DIGITAL' ? 'SLD' : 'UMM'));
+    const resolvedCategoryName = matchedCat?.name ?? (input.categoryName.trim() || resolvedCategoryCode);
+
+    const linkedDeposit =
+      input.productType === 'SALDO_DIGITAL' && input.depositAccountId
+        ? depositAccounts.find((d) => d.id === input.depositAccountId)
+        : undefined;
+
+    const cleanExpiry = input.productType === 'SALDO_DIGITAL' ? undefined : input.expiryDate?.trim() || undefined;
+    const cleanWarranty =
+      input.productType === 'SALDO_DIGITAL'
+        ? undefined
+        : input.warrantyMonths && input.warrantyMonths > 0
+        ? Math.floor(input.warrantyMonths)
+        : undefined;
+
+    const computedStocks = resolveProductStocks({
+      productType: input.productType,
+      stockQty: input.stockQty,
+      stockGudang: input.stockGudang,
+      stockToko: input.stockToko,
+    });
+
+    if (isDemoMode || !supabaseClient || !user.tenantId) {
+      if (!matchedCat) {
+        setProductCategories((prev) => {
+          const exists = findCanonicalCategory(prev, resolvedCategoryCode, resolvedCategoryName, input.productType);
+          if (exists) return prev;
+          return [
+            ...prev,
+            {
+              id: makeId('cat'),
+              code: resolvedCategoryCode,
+              name: resolvedCategoryName,
+              jenisProduk: cleanJenis,
+              productType: input.productType,
+              lifecycleType: resolveProductLifecycleType(resolvedCategoryCode, resolvedCategoryName, input.productType),
+              isActive: true,
+            },
+          ];
+        });
+      }
+      if (cleanJenis) registerLocalProductKind(cleanJenis, input.productType);
+
+      const created: ProductItem = {
+        id: makeId('prd'),
+        ...input,
+        sku: cleanSku,
+        name: cleanName,
+        jenisProduk: cleanJenis,
+        categoryCode: resolvedCategoryCode,
+        categoryName: resolvedCategoryName,
+        depositAccountId: input.productType === 'SALDO_DIGITAL' ? linkedDeposit?.id ?? input.depositAccountId ?? null : null,
+        depositAccountName:
+          input.productType === 'SALDO_DIGITAL'
+            ? linkedDeposit?.accountName ?? input.depositAccountName
+            : undefined,
+        stockGudang: computedStocks.stockGudang,
+        stockToko: computedStocks.stockToko,
+        stockQty: computedStocks.stockTotal,
+        expiryDate: cleanExpiry,
+        warrantyMonths: cleanWarranty,
+        soldQty: 0,
+        soldRevenue: 0,
+      };
+      setProducts((prev) => [created, ...prev]);
+      appendLocalAudit('Master Data', 'CREATE_PRODUCT', `Tambah SKU ${created.sku} (${created.name})`);
+      return { ok: true, message: `SKU ${created.sku} berhasil ditambahkan.` };
+    }
+
+    const storeId = await resolveDefaultStoreId();
+    if (!storeId) return { ok: false, message: 'Toko aktif tidak ditemukan.' };
+    const [categoryId, uomId, brandId, supplierId] = await Promise.all([
+      ensureCategoryId(user.tenantId, resolvedCategoryCode, resolvedCategoryName, input.productType, cleanJenis),
+      ensureUnitId(user.tenantId, input.unitName || 'PCS'),
+      ensureBrandId(user.tenantId, input.brandName),
+      ensureSupplierId(user.tenantId, input.supplierName),
+    ]);
+    if (!categoryId || !uomId) {
+      return { ok: false, message: 'Gagal menyiapkan referensi kategori atau satuan di database.' };
+    }
+
+    if (cleanJenis) {
+      await supabaseClient
+        .from('product_kinds')
+        .upsert(
+          {
+            tenant_id: user.tenantId,
+            name: cleanJenis,
+            stock_mode: input.productType,
+            is_active: true,
+            created_by: user.id,
+          },
+          { onConflict: 'tenant_id,name', ignoreDuplicates: true }
+        )
+        .then(() => undefined, () => undefined);
+    }
+
+    const insertPayload = {
+      tenant_id: user.tenantId,
+      store_id: storeId,
+      sku: cleanSku,
+      barcode: input.barcode.trim() || null,
+      item_name: cleanName,
+      jenis_produk: cleanJenis ?? null,
+      product_type: input.productType,
+      category_id: categoryId,
+      deposit_account_id: input.productType === 'SALDO_DIGITAL' ? input.depositAccountId || null : null,
+      brand_id: brandId,
+      supplier_id: supplierId,
+      uom_id: uomId,
+      purchase_price: input.purchasePrice,
+      selling_price: input.sellingPrice,
+      stock_gudang: computedStocks.stockGudang,
+      stock_toko: computedStocks.stockToko,
+      stock_qty: computedStocks.stockTotal,
+      minimum_stock: input.minimumStock,
+      rack_location: input.rackLocation.trim() || null,
+      expiry_date: cleanExpiry ?? null,
+      warranty_months: cleanWarranty ?? 0,
+      is_active: input.isActive,
+      updated_by: user.id,
+    };
+
+    let { data, error } = await supabaseClient
+      .from('products')
+      .insert(insertPayload)
+      .select('item_id')
+      .single();
+
+    if (
+      error &&
+      (error.message.includes('expiry_date') ||
+        error.message.includes('warranty_months') ||
+        error.message.includes('stock_gudang') ||
+        error.message.includes('stock_toko') ||
+        error.message.includes('deposit_account_id') ||
+        error.message.includes('jenis_produk'))
+    ) {
+      const {
+        expiry_date: _e,
+        warranty_months: _w,
+        stock_gudang: _sg,
+        stock_toko: _st,
+        deposit_account_id: _da,
+        jenis_produk: _jp,
+        ...legacyPayload
+      } = insertPayload;
+      ({ data, error } = await supabaseClient
+        .from('products')
+        .insert(legacyPayload)
+        .select('item_id')
+        .single());
+    }
+
+    if (error || !data) {
+      return { ok: false, message: error?.message ?? 'Gagal menyimpan SKU ke database.' };
+    }
+    await recordSupabaseAudit('Master Data', 'CREATE_PRODUCT', 'products', data.item_id, `Tambah SKU ${cleanSku}`, input);
+    await refreshAll();
+    return { ok: true, message: `SKU ${cleanSku} berhasil disimpan ke database.` };
+  };
+
+  const updateProduct = async (id: string, input: ProductInput): Promise<MutationResult> => {
+    if (!user || (!canManageCatalogAndSuppliers(user.role) && !canAccessModule('master'))) {
+      return { ok: false, message: 'Peran Anda tidak memiliki izin mengubah SKU barang.' };
+    }
+    const cleanSku = input.sku.trim().toUpperCase();
+    const cleanName = input.name.trim();
+    if (!cleanSku || !cleanName) {
+      return { ok: false, message: 'SKU dan nama barang wajib diisi.' };
+    }
+    if (products.some((p) => p.id !== id && p.sku.toUpperCase() === cleanSku)) {
+      return { ok: false, message: `SKU ${cleanSku} sudah dipakai item lain.` };
+    }
+
+    const matchedCat = findCanonicalCategory(
+      productCategories,
+      input.categoryCode,
+      input.categoryName,
+      input.productType
+    );
+    const cleanJenis = input.jenisProduk?.trim().replace(/\s+/g, ' ') || undefined;
+    const resolvedCategoryCode = matchedCat?.code ?? (normalizeCategoryCode(input.categoryCode) || (input.productType === 'SALDO_DIGITAL' ? 'SLD' : 'UMM'));
+    const resolvedCategoryName = matchedCat?.name ?? (input.categoryName.trim() || resolvedCategoryCode);
+
+    const linkedDeposit =
+      input.productType === 'SALDO_DIGITAL' && input.depositAccountId
+        ? depositAccounts.find((d) => d.id === input.depositAccountId)
+        : undefined;
+
+    const cleanExpiry = input.productType === 'SALDO_DIGITAL' ? undefined : input.expiryDate?.trim() || undefined;
+    const cleanWarranty =
+      input.productType === 'SALDO_DIGITAL'
+        ? undefined
+        : input.warrantyMonths && input.warrantyMonths > 0
+        ? Math.floor(input.warrantyMonths)
+        : undefined;
+
+    const computedStocks = resolveProductStocks({
+      productType: input.productType,
+      stockQty: input.stockQty,
+      stockGudang: input.stockGudang,
+      stockToko: input.stockToko,
+    });
+
+    if (isDemoMode || !supabaseClient || !user.tenantId) {
+      if (cleanJenis) registerLocalProductKind(cleanJenis, input.productType);
+      setProducts((prev) =>
+        prev.map((p) =>
+          p.id === id
+            ? {
+                ...p,
+                ...input,
+                sku: cleanSku,
+                name: cleanName,
+                jenisProduk: cleanJenis,
+                categoryCode: resolvedCategoryCode,
+                categoryName: resolvedCategoryName,
+                depositAccountId:
+                  input.productType === 'SALDO_DIGITAL'
+                    ? linkedDeposit?.id ?? input.depositAccountId ?? null
+                    : null,
+                depositAccountName:
+                  input.productType === 'SALDO_DIGITAL'
+                    ? linkedDeposit?.accountName ?? input.depositAccountName
+                    : undefined,
+                stockGudang: computedStocks.stockGudang,
+                stockToko: computedStocks.stockToko,
+                stockQty: computedStocks.stockTotal,
+                expiryDate: cleanExpiry,
+                warrantyMonths: cleanWarranty,
+              }
+            : p
+        )
+      );
+      appendLocalAudit('Master Data', 'UPDATE_PRODUCT', `Edit SKU ${cleanSku} (${cleanName})`);
+      return { ok: true, message: `SKU ${cleanSku} berhasil diperbarui.` };
+    }
+
+    const [categoryId, uomId, brandId, supplierId] = await Promise.all([
+      ensureCategoryId(user.tenantId, resolvedCategoryCode, resolvedCategoryName, input.productType, cleanJenis),
+      ensureUnitId(user.tenantId, input.unitName || 'PCS'),
+      ensureBrandId(user.tenantId, input.brandName),
+      ensureSupplierId(user.tenantId, input.supplierName),
+    ]);
+
+    const updatePayload = {
+      sku: cleanSku,
+      barcode: input.barcode.trim() || null,
+      item_name: cleanName,
+      jenis_produk: cleanJenis ?? null,
+      product_type: input.productType,
+      ...(categoryId ? { category_id: categoryId } : {}),
+      ...(uomId ? { uom_id: uomId } : {}),
+      deposit_account_id: input.productType === 'SALDO_DIGITAL' ? input.depositAccountId || null : null,
+      brand_id: brandId,
+      supplier_id: supplierId,
+      purchase_price: input.purchasePrice,
+      selling_price: input.sellingPrice,
+      stock_gudang: computedStocks.stockGudang,
+      stock_toko: computedStocks.stockToko,
+      stock_qty: computedStocks.stockTotal,
+      minimum_stock: input.minimumStock,
+      rack_location: input.rackLocation.trim() || null,
+      expiry_date: cleanExpiry ?? null,
+      warranty_months: cleanWarranty ?? 0,
+      is_active: input.isActive,
+      updated_by: user.id,
+      updated_at: new Date().toISOString(),
+    };
+
+    let { error } = await supabaseClient
+      .from('products')
+      .update(updatePayload)
+      .eq('item_id', id);
+
+    if (
+      error &&
+      (error.message.includes('expiry_date') ||
+        error.message.includes('warranty_months') ||
+        error.message.includes('stock_gudang') ||
+        error.message.includes('stock_toko') ||
+        error.message.includes('deposit_account_id') ||
+        error.message.includes('jenis_produk'))
+    ) {
+      const {
+        expiry_date: _e,
+        warranty_months: _w,
+        stock_gudang: _sg,
+        stock_toko: _st,
+        deposit_account_id: _da,
+        jenis_produk: _jp,
+        ...legacyPayload
+      } = updatePayload;
+      ({ error } = await supabaseClient
+        .from('products')
+        .update(legacyPayload)
+        .eq('item_id', id));
+    }
+
+    if (error) return { ok: false, message: error.message };
+    await recordSupabaseAudit('Master Data', 'UPDATE_PRODUCT', 'products', id, `Edit SKU ${cleanSku}`, input);
+    await refreshAll();
+    return { ok: true, message: `SKU ${cleanSku} berhasil diperbarui di database.` };
+  };
+
+  const deleteProduct = async (id: string): Promise<MutationResult> => {
+    if (!user || !canManageCatalogAndSuppliers(user.role)) {
+      return { ok: false, message: 'Peran Anda tidak memiliki izin menghapus barang.' };
+    }
+    const target = products.find((p) => p.id === id);
+
+    if (isDemoMode || !supabaseClient || !user.tenantId) {
+      setProducts((prev) => prev.filter((p) => p.id !== id));
+      appendLocalAudit('Master Data', 'DELETE_PRODUCT', `Hapus SKU ${target?.sku ?? id}`);
+      return { ok: true, message: `SKU ${target?.sku ?? ''} berhasil dihapus.` };
+    }
+
+    const { error } = await supabaseClient.from('products').delete().eq('item_id', id);
+    if (error) return { ok: false, message: error.message };
+    await recordSupabaseAudit('Master Data', 'DELETE_PRODUCT', 'products', id, `Hapus SKU ${target?.sku ?? id}`, null);
+    await refreshAll();
+    return { ok: true, message: `SKU ${target?.sku ?? ''} berhasil dihapus dari database.` };
+  };
+
+  // --- CRUD AKUN DEPOSIT ---
+  const addDepositAccount = async (input: DepositAccountInput): Promise<MutationResult> => {
+    if (!user || !canManageFinanceAccounts(user.role)) {
+      return { ok: false, message: 'Hanya MASTER, OWNER, atau KEUANGAN yang dapat mengelola akun deposit.' };
+    }
+    const cleanCode = makeCode(input.code, 'DEP');
+    if (!input.provider.trim() || !input.accountName.trim()) {
+      return { ok: false, message: 'Nama provider dan nama akun deposit wajib diisi.' };
+    }
+    if (depositAccounts.some((d) => d.code.toUpperCase() === cleanCode)) {
+      return { ok: false, message: `Kode akun deposit ${cleanCode} sudah ada.` };
+    }
+
+    if (isDemoMode || !supabaseClient || !user.tenantId) {
+      const created: DepositAccount = { id: makeId('dep'), ...input, code: cleanCode };
+      setDepositAccounts((prev) => [created, ...prev]);
+      appendLocalAudit('Master Data', 'CREATE_DEPOSIT', `Tambah akun deposit ${cleanCode}`);
+      return { ok: true, message: `Akun deposit ${cleanCode} berhasil ditambahkan.` };
+    }
+
+    const storeId = await resolveDefaultStoreId();
+    if (!storeId) return { ok: false, message: 'Toko aktif tidak ditemukan.' };
+    const { data, error } = await supabaseClient
+      .from('deposit_accounts')
+      .insert({
+        tenant_id: user.tenantId,
+        store_id: storeId,
+        code: cleanCode,
+        provider_name: input.provider.trim(),
+        account_name: input.accountName.trim(),
+        current_balance: input.balance,
+        is_active: input.isActive,
+      })
+      .select('id')
+      .single();
+
+    if (error || !data) return { ok: false, message: error?.message ?? 'Gagal menambah akun deposit.' };
+    await recordSupabaseAudit('Master Data', 'CREATE_DEPOSIT', 'deposit_accounts', data.id, `Tambah deposit ${cleanCode}`, input);
+    await refreshAll();
+    return { ok: true, message: `Akun deposit ${cleanCode} berhasil disimpan.` };
+  };
+
+  const updateDepositAccount = async (id: string, input: DepositAccountInput): Promise<MutationResult> => {
+    if (!user || !canManageFinanceAccounts(user.role)) {
+      return { ok: false, message: 'Hanya MASTER, OWNER, atau KEUANGAN yang dapat mengubah akun deposit.' };
+    }
+    const cleanCode = makeCode(input.code, 'DEP');
+
+    if (isDemoMode || !supabaseClient || !user.tenantId) {
+      setDepositAccounts((prev) =>
+        prev.map((d) => (d.id === id ? { ...d, ...input, code: cleanCode } : d))
+      );
+      appendLocalAudit('Master Data', 'UPDATE_DEPOSIT', `Edit akun deposit ${cleanCode}`);
+      return { ok: true, message: `Akun deposit ${cleanCode} berhasil diperbarui.` };
+    }
+
+    const { error } = await supabaseClient
+      .from('deposit_accounts')
+      .update({
+        code: cleanCode,
+        provider_name: input.provider.trim(),
+        account_name: input.accountName.trim(),
+        current_balance: input.balance,
+        is_active: input.isActive,
+      })
+      .eq('id', id);
+
+    if (error) return { ok: false, message: error.message };
+    await recordSupabaseAudit('Master Data', 'UPDATE_DEPOSIT', 'deposit_accounts', id, `Edit deposit ${cleanCode}`, input);
+    await refreshAll();
+    return { ok: true, message: `Akun deposit ${cleanCode} berhasil diperbarui.` };
+  };
+
+  const deleteDepositAccount = async (id: string): Promise<MutationResult> => {
+    if (!user || !canManageFinanceAccounts(user.role)) {
+      return { ok: false, message: 'Hanya MASTER, OWNER, atau KEUANGAN yang dapat menghapus akun deposit.' };
+    }
+    const target = depositAccounts.find((d) => d.id === id);
+
+    if (isDemoMode || !supabaseClient || !user.tenantId) {
+      setDepositAccounts((prev) => prev.filter((d) => d.id !== id));
+      appendLocalAudit('Master Data', 'DELETE_DEPOSIT', `Hapus akun deposit ${target?.code ?? id}`);
+      return { ok: true, message: `Akun deposit ${target?.code ?? ''} berhasil dihapus.` };
+    }
+
+    const { error } = await supabaseClient.from('deposit_accounts').delete().eq('id', id);
+    if (error) return { ok: false, message: error.message };
+    await recordSupabaseAudit('Master Data', 'DELETE_DEPOSIT', 'deposit_accounts', id, `Hapus deposit ${target?.code ?? id}`, null);
+    await refreshAll();
+    return { ok: true, message: `Akun deposit ${target?.code ?? ''} berhasil dihapus.` };
+  };
+
+  // --- CRUD REKENING KAS ---
+  const addCashAccount = async (input: CashAccountInput): Promise<MutationResult> => {
+    if (!user || !canManageFinanceAccounts(user.role)) {
+      return { ok: false, message: 'Hanya MASTER, OWNER, atau KEUANGAN yang dapat mengelola rekening KAS.' };
+    }
+    const cleanCode = makeCode(input.code, 'KAS');
+    if (!input.name.trim()) {
+      return { ok: false, message: 'Nama rekening KAS wajib diisi.' };
+    }
+    if (cashAccounts.some((c) => c.code.toUpperCase() === cleanCode)) {
+      return { ok: false, message: `Kode rekening ${cleanCode} sudah ada.` };
+    }
+
+    if (isDemoMode || !supabaseClient || !user.tenantId) {
+      const created: CashAccount = { id: makeId('kas'), ...input, code: cleanCode };
+      setCashAccounts((prev) => [created, ...prev]);
+      appendLocalAudit('Master Data', 'CREATE_CASH_ACCOUNT', `Tambah rekening KAS ${cleanCode}`);
+      return { ok: true, message: `Rekening ${cleanCode} berhasil ditambahkan.` };
+    }
+
+    const storeId = await resolveDefaultStoreId();
+    if (!storeId) return { ok: false, message: 'Toko aktif tidak ditemukan.' };
+    const { data, error } = await supabaseClient
+      .from('cash_accounts')
+      .insert({
+        tenant_id: user.tenantId,
+        store_id: storeId,
+        code: cleanCode,
+        name: input.name.trim(),
+        account_type: input.type,
+        current_balance: input.balance,
+        is_active: input.isActive,
+      })
+      .select('id')
+      .single();
+
+    if (error || !data) return { ok: false, message: error?.message ?? 'Gagal menambah rekening KAS.' };
+    await recordSupabaseAudit('Master Data', 'CREATE_CASH_ACCOUNT', 'cash_accounts', data.id, `Tambah kas ${cleanCode}`, input);
+    await refreshAll();
+    return { ok: true, message: `Rekening ${cleanCode} berhasil disimpan.` };
+  };
+
+  const updateCashAccount = async (id: string, input: CashAccountInput): Promise<MutationResult> => {
+    if (!user || !canManageFinanceAccounts(user.role)) {
+      return { ok: false, message: 'Hanya MASTER, OWNER, atau KEUANGAN yang dapat mengubah rekening KAS.' };
+    }
+    const cleanCode = makeCode(input.code, 'KAS');
+
+    if (isDemoMode || !supabaseClient || !user.tenantId) {
+      setCashAccounts((prev) =>
+        prev.map((c) => (c.id === id ? { ...c, ...input, code: cleanCode } : c))
+      );
+      appendLocalAudit('Master Data', 'UPDATE_CASH_ACCOUNT', `Edit rekening KAS ${cleanCode}`);
+      return { ok: true, message: `Rekening ${cleanCode} berhasil diperbarui.` };
+    }
+
+    const { error } = await supabaseClient
+      .from('cash_accounts')
+      .update({
+        code: cleanCode,
+        name: input.name.trim(),
+        account_type: input.type,
+        current_balance: input.balance,
+        is_active: input.isActive,
+      })
+      .eq('id', id);
+
+    if (error) return { ok: false, message: error.message };
+    await recordSupabaseAudit('Master Data', 'UPDATE_CASH_ACCOUNT', 'cash_accounts', id, `Edit kas ${cleanCode}`, input);
+    await refreshAll();
+    return { ok: true, message: `Rekening ${cleanCode} berhasil diperbarui.` };
+  };
+
+  const deleteCashAccount = async (id: string): Promise<MutationResult> => {
+    if (!user || !canManageFinanceAccounts(user.role)) {
+      return { ok: false, message: 'Hanya MASTER, OWNER, atau KEUANGAN yang dapat menghapus rekening KAS.' };
+    }
+    const target = cashAccounts.find((c) => c.id === id);
+
+    if (isDemoMode || !supabaseClient || !user.tenantId) {
+      setCashAccounts((prev) => prev.filter((c) => c.id !== id));
+      appendLocalAudit('Master Data', 'DELETE_CASH_ACCOUNT', `Hapus rekening KAS ${target?.code ?? id}`);
+      return { ok: true, message: `Rekening ${target?.code ?? ''} berhasil dihapus.` };
+    }
+
+    const { error } = await supabaseClient.from('cash_accounts').delete().eq('id', id);
+    if (error) return { ok: false, message: error.message };
+    await recordSupabaseAudit('Master Data', 'DELETE_CASH_ACCOUNT', 'cash_accounts', id, `Hapus kas ${target?.code ?? id}`, null);
+    await refreshAll();
+    return { ok: true, message: `Rekening ${target?.code ?? ''} berhasil dihapus.` };
+  };
+
+  // --- CRUD SUPPLIER ---
+  const addSupplier = async (input: SupplierInput): Promise<MutationResult> => {
+    if (!user || !canManageCatalogAndSuppliers(user.role)) {
+      return { ok: false, message: 'Peran Anda tidak memiliki izin mengelola supplier.' };
+    }
+    const cleanCode = makeCode(input.code, 'SUP');
+    if (!input.name.trim()) {
+      return { ok: false, message: 'Nama supplier wajib diisi.' };
+    }
+    if (suppliers.some((s) => s.code.toUpperCase() === cleanCode)) {
+      return { ok: false, message: `Kode supplier ${cleanCode} sudah terdaftar.` };
+    }
+
+    if (isDemoMode || !supabaseClient || !user.tenantId) {
+      const created: SupplierRecord = { id: makeId('sup'), ...input, code: cleanCode };
+      setSuppliers((prev) => [created, ...prev]);
+      appendLocalAudit('Master Data', 'CREATE_SUPPLIER', `Tambah supplier ${cleanCode} (${input.name})`);
+      return { ok: true, message: `Supplier ${input.name} berhasil ditambahkan.` };
+    }
+
+    const { data, error } = await supabaseClient
+      .from('suppliers')
+      .insert({
+        tenant_id: user.tenantId,
+        code: cleanCode,
+        name: input.name.trim(),
+        phone: input.phone.trim() || null,
+        address: input.address.trim() || null,
+        payment_term_days: input.paymentTermDays,
+        is_active: input.isActive,
+        created_by: user.id,
+      })
+      .select('id')
+      .single();
+
+    if (error || !data) return { ok: false, message: error?.message ?? 'Gagal menambah supplier.' };
+    await recordSupabaseAudit('Master Data', 'CREATE_SUPPLIER', 'suppliers', data.id, `Tambah supplier ${cleanCode}`, input);
+    await refreshAll();
+    return { ok: true, message: `Supplier ${input.name} berhasil disimpan.` };
+  };
+
+  const updateSupplier = async (id: string, input: SupplierInput): Promise<MutationResult> => {
+    if (!user || !canManageCatalogAndSuppliers(user.role)) {
+      return { ok: false, message: 'Peran Anda tidak memiliki izin mengubah supplier.' };
+    }
+    const cleanCode = makeCode(input.code, 'SUP');
+
+    if (isDemoMode || !supabaseClient || !user.tenantId) {
+      setSuppliers((prev) =>
+        prev.map((s) => (s.id === id ? { ...s, ...input, code: cleanCode } : s))
+      );
+      appendLocalAudit('Master Data', 'UPDATE_SUPPLIER', `Edit supplier ${cleanCode}`);
+      return { ok: true, message: `Supplier ${input.name} berhasil diperbarui.` };
+    }
+
+    const { error } = await supabaseClient
+      .from('suppliers')
+      .update({
+        code: cleanCode,
+        name: input.name.trim(),
+        phone: input.phone.trim() || null,
+        address: input.address.trim() || null,
+        payment_term_days: input.paymentTermDays,
+        is_active: input.isActive,
+      })
+      .eq('id', id);
+
+    if (error) return { ok: false, message: error.message };
+    await recordSupabaseAudit('Master Data', 'UPDATE_SUPPLIER', 'suppliers', id, `Edit supplier ${cleanCode}`, input);
+    await refreshAll();
+    return { ok: true, message: `Supplier ${input.name} berhasil diperbarui.` };
+  };
+
+  const deleteSupplier = async (id: string): Promise<MutationResult> => {
+    if (!user || !canManageCatalogAndSuppliers(user.role)) {
+      return { ok: false, message: 'Peran Anda tidak memiliki izin menghapus supplier.' };
+    }
+    const target = suppliers.find((s) => s.id === id);
+
+    if (isDemoMode || !supabaseClient || !user.tenantId) {
+      setSuppliers((prev) => prev.filter((s) => s.id !== id));
+      appendLocalAudit('Master Data', 'DELETE_SUPPLIER', `Hapus supplier ${target?.name ?? id}`);
+      return { ok: true, message: `Supplier ${target?.name ?? ''} berhasil dihapus.` };
+    }
+
+    const { error } = await supabaseClient.from('suppliers').delete().eq('id', id);
+    if (error) return { ok: false, message: error.message };
+    await recordSupabaseAudit('Master Data', 'DELETE_SUPPLIER', 'suppliers', id, `Hapus supplier ${target?.name ?? id}`, null);
+    await refreshAll();
+    return { ok: true, message: `Supplier ${target?.name ?? ''} berhasil dihapus.` };
+  };
+
+  // --- CRUD PELANGGAN (3 LEVEL: BARU, LOYAL, VIP) ---
+  const addCustomer = async (input: CustomerInput): Promise<MutationResult> => {
+    if (!user || !canManageCustomersAndDiscounts(user.role)) {
+      return { ok: false, message: 'Peran Anda tidak memiliki izin mengelola pelanggan.' };
+    }
+    const cleanCode = makeCode(input.code, 'PLG');
+    if (!input.name.trim()) {
+      return { ok: false, message: 'Nama pelanggan wajib diisi.' };
+    }
+    if (customers.some((c) => c.code.toUpperCase() === cleanCode)) {
+      return { ok: false, message: `Kode pelanggan ${cleanCode} sudah terdaftar.` };
+    }
+
+    if (isDemoMode || !supabaseClient || !user.tenantId) {
+      const created: CustomerRecord = {
+        id: makeId('cust'),
+        code: cleanCode,
+        name: input.name.trim(),
+        phone: input.phone.trim() || '-',
+        level: input.level,
+        customDiscountPercent: Math.max(0, Math.min(100, input.customDiscountPercent)),
+        invoiceCount: 0,
+        totalBilled: 0,
+        totalPaid: 0,
+        receivableBalance: 0,
+        pointsBalance: 0,
+        consentGranted: input.consentGranted,
+        isActive: input.isActive,
+      };
+      setCustomers((prev) => [created, ...prev]);
+      appendLocalAudit('Master Data', 'CREATE_CUSTOMER', `Tambah pelanggan ${cleanCode} (${input.level})`);
+      return { ok: true, message: `Pelanggan ${input.name} (${input.level}) berhasil ditambahkan.` };
+    }
+
+    const { data, error } = await supabaseClient
+      .from('customers')
+      .insert({
+        tenant_id: user.tenantId,
+        code: cleanCode,
+        name: input.name.trim(),
+        phone: input.phone.trim() || null,
+        customer_level: input.level,
+        custom_discount_percent: Math.max(0, Math.min(100, input.customDiscountPercent)),
+        consent_granted: input.consentGranted,
+        is_active: input.isActive,
+      })
+      .select('id')
+      .single();
+
+    if (error || !data) return { ok: false, message: error?.message ?? 'Gagal menambah pelanggan.' };
+    await recordSupabaseAudit('Master Data', 'CREATE_CUSTOMER', 'customers', data.id, `Tambah pelanggan ${cleanCode}`, input);
+    await refreshAll();
+    return { ok: true, message: `Pelanggan ${input.name} berhasil disimpan.` };
+  };
+
+  const updateCustomer = async (id: string, input: CustomerInput): Promise<MutationResult> => {
+    if (!user || !canManageCustomersAndDiscounts(user.role)) {
+      return { ok: false, message: 'Peran Anda tidak memiliki izin mengubah pelanggan.' };
+    }
+    const cleanCode = makeCode(input.code, 'PLG');
+
+    if (isDemoMode || !supabaseClient || !user.tenantId) {
+      setCustomers((prev) =>
+        prev.map((c) =>
+          c.id === id
+            ? {
+                ...c,
+                code: cleanCode,
+                name: input.name.trim(),
+                phone: input.phone.trim() || '-',
+                level: input.level,
+                customDiscountPercent: Math.max(0, Math.min(100, input.customDiscountPercent)),
+                consentGranted: input.consentGranted,
+                isActive: input.isActive,
+              }
+            : c
+        )
+      );
+      appendLocalAudit('Master Data', 'UPDATE_CUSTOMER', `Edit pelanggan ${cleanCode} -> ${input.level}`);
+      return { ok: true, message: `Pelanggan ${input.name} berhasil diperbarui.` };
+    }
+
+    const { error } = await supabaseClient
+      .from('customers')
+      .update({
+        code: cleanCode,
+        name: input.name.trim(),
+        phone: input.phone.trim() || null,
+        customer_level: input.level,
+        custom_discount_percent: Math.max(0, Math.min(100, input.customDiscountPercent)),
+        consent_granted: input.consentGranted,
+        is_active: input.isActive,
+      })
+      .eq('id', id);
+
+    if (error) return { ok: false, message: error.message };
+    await recordSupabaseAudit('Master Data', 'UPDATE_CUSTOMER', 'customers', id, `Edit pelanggan ${cleanCode}`, input);
+    await refreshAll();
+    return { ok: true, message: `Pelanggan ${input.name} berhasil diperbarui.` };
+  };
+
+  const deleteCustomer = async (id: string): Promise<MutationResult> => {
+    if (!user || !canManageCustomersAndDiscounts(user.role)) {
+      return { ok: false, message: 'Peran Anda tidak memiliki izin menghapus pelanggan.' };
+    }
+    const target = customers.find((c) => c.id === id);
+    if (target?.code === 'UMUM') {
+      return { ok: false, message: 'Pelanggan sistem UMUM / CASH tidak dapat dihapus.' };
+    }
+
+    if (isDemoMode || !supabaseClient || !user.tenantId) {
+      setCustomers((prev) => prev.filter((c) => c.id !== id));
+      appendLocalAudit('Master Data', 'DELETE_CUSTOMER', `Hapus pelanggan ${target?.name ?? id}`);
+      return { ok: true, message: `Pelanggan ${target?.name ?? ''} berhasil dihapus.` };
+    }
+
+    const { error } = await supabaseClient.from('customers').delete().eq('id', id);
+    if (error) return { ok: false, message: error.message };
+    await recordSupabaseAudit('Master Data', 'DELETE_CUSTOMER', 'customers', id, `Hapus pelanggan ${target?.name ?? id}`, null);
+    await refreshAll();
+    return { ok: true, message: `Pelanggan ${target?.name ?? ''} berhasil dihapus.` };
+  };
+
+  // --- CRUD ATURAN DISKON PELANGGAN ---
+  const addDiscountRule = async (input: DiscountRuleInput): Promise<MutationResult> => {
+    if (!user || !canManageCustomersAndDiscounts(user.role)) {
+      return { ok: false, message: 'Peran Anda tidak memiliki izin mengelola aturan diskon.' };
+    }
+    if (!input.name.trim()) {
+      return { ok: false, message: 'Nama aturan diskon wajib diisi.' };
+    }
+
+    if (isDemoMode || !supabaseClient || !user.tenantId) {
+      const created: CustomerDiscountRule = { id: makeId('disc'), ...input, name: input.name.trim() };
+      setDiscountRules((prev) => [created, ...prev]);
+      appendLocalAudit('Master Data', 'CREATE_DISCOUNT_RULE', `Tambah aturan diskon ${input.level}: ${input.name}`);
+      return { ok: true, message: `Aturan diskon ${input.name} berhasil ditambahkan.` };
+    }
+
+    const { data, error } = await supabaseClient
+      .from('customer_discount_rules')
+      .insert({
+        tenant_id: user.tenantId,
+        customer_level: input.level,
+        rule_name: input.name.trim(),
+        discount_type: input.discountType,
+        discount_value: input.discountValue,
+        min_spend: input.minSpend,
+        max_discount_amount: input.maxDiscountAmount,
+        description: input.description.trim(),
+        is_active: input.isActive,
+      })
+      .select('id')
+      .single();
+
+    if (error || !data) return { ok: false, message: error?.message ?? 'Gagal menyimpan aturan diskon.' };
+    await recordSupabaseAudit('Master Data', 'CREATE_DISCOUNT_RULE', 'customer_discount_rules', data.id, `Tambah diskon ${input.name}`, input);
+    await refreshAll();
+    return { ok: true, message: `Aturan diskon ${input.name} berhasil disimpan.` };
+  };
+
+  const updateDiscountRule = async (id: string, input: DiscountRuleInput): Promise<MutationResult> => {
+    if (!user || !canManageCustomersAndDiscounts(user.role)) {
+      return { ok: false, message: 'Peran Anda tidak memiliki izin mengubah aturan diskon.' };
+    }
+
+    if (isDemoMode || !supabaseClient || !user.tenantId) {
+      setDiscountRules((prev) =>
+        prev.map((r) => (r.id === id ? { ...r, ...input, name: input.name.trim() } : r))
+      );
+      appendLocalAudit('Master Data', 'UPDATE_DISCOUNT_RULE', `Edit aturan diskon ${input.name}`);
+      return { ok: true, message: `Aturan diskon ${input.name} berhasil diperbarui.` };
+    }
+
+    const { error } = await supabaseClient
+      .from('customer_discount_rules')
+      .update({
+        customer_level: input.level,
+        rule_name: input.name.trim(),
+        discount_type: input.discountType,
+        discount_value: input.discountValue,
+        min_spend: input.minSpend,
+        max_discount_amount: input.maxDiscountAmount,
+        description: input.description.trim(),
+        is_active: input.isActive,
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', id);
+
+    if (error) return { ok: false, message: error.message };
+    await recordSupabaseAudit('Master Data', 'UPDATE_DISCOUNT_RULE', 'customer_discount_rules', id, `Edit diskon ${input.name}`, input);
+    await refreshAll();
+    return { ok: true, message: `Aturan diskon ${input.name} berhasil diperbarui.` };
+  };
+
+  const deleteDiscountRule = async (id: string): Promise<MutationResult> => {
+    if (!user || !canManageCustomersAndDiscounts(user.role)) {
+      return { ok: false, message: 'Peran Anda tidak memiliki izin menghapus aturan diskon.' };
+    }
+    const target = discountRules.find((r) => r.id === id);
+
+    if (isDemoMode || !supabaseClient || !user.tenantId) {
+      setDiscountRules((prev) => prev.filter((r) => r.id !== id));
+      appendLocalAudit('Master Data', 'DELETE_DISCOUNT_RULE', `Hapus aturan diskon ${target?.name ?? id}`);
+      return { ok: true, message: `Aturan diskon ${target?.name ?? ''} berhasil dihapus.` };
+    }
+
+    const { error } = await supabaseClient.from('customer_discount_rules').delete().eq('id', id);
+    if (error) return { ok: false, message: error.message };
+    await recordSupabaseAudit('Master Data', 'DELETE_DISCOUNT_RULE', 'customer_discount_rules', id, `Hapus diskon ${target?.name ?? id}`, null);
+    await refreshAll();
+    return { ok: true, message: `Aturan diskon ${target?.name ?? ''} berhasil dihapus.` };
+  };
+
+  // --- CRUD KODE DISKON PROMO (BARANG TERTENTU / HARI TERTENTU) ---
+  const addDiscountCode = async (input: DiscountCodeInput): Promise<MutationResult> => {
+    if (
+      !user ||
+      (!canManageCustomersAndDiscounts(user.role) &&
+        !canAccessModule('pelanggan') &&
+        !canAccessModule('master'))
+    ) {
+      return { ok: false, message: 'Peran Anda tidak memiliki izin mengelola kode diskon promo.' };
+    }
+    const cleanCode = normalizePromoCode(input.code);
+    const cleanName = input.name.trim();
+    if (!cleanCode || !cleanName) {
+      return { ok: false, message: 'Kode Promo dan Nama Promo wajib diisi.' };
+    }
+    if (discountCodes.some((d) => normalizePromoCode(d.code) === cleanCode)) {
+      return { ok: false, message: `Kode promo "${cleanCode}" sudah terdaftar.` };
+    }
+    if (input.discountValue <= 0 || !Number.isFinite(input.discountValue)) {
+      return { ok: false, message: 'Nilai potongan diskon harus lebih dari 0.' };
+    }
+    if (input.discountType === 'PERCENT' && input.discountValue > 100) {
+      return { ok: false, message: 'Diskon persentase maksimal 100%.' };
+    }
+    if (input.targetScope === 'SPECIFIC_PRODUCTS' && input.targetProductIds.length === 0) {
+      return { ok: false, message: 'Pilih minimal 1 barang untuk promo khusus barang tertentu.' };
+    }
+    if (input.scheduleScope === 'SPECIFIC_DAYS' && input.allowedDays.length === 0) {
+      return { ok: false, message: 'Pilih minimal 1 hari berlaku untuk promo hari tertentu.' };
+    }
+    if (
+      input.scheduleScope === 'DATE_RANGE' &&
+      input.startDate &&
+      input.endDate &&
+      input.startDate > input.endDate
+    ) {
+      return { ok: false, message: 'Tanggal mulai promo tidak boleh lebih akhir dari tanggal selesai.' };
+    }
+
+    if (isDemoMode || !supabaseClient || !user.tenantId) {
+      const created: DiscountCodeRecord = {
+        id: makeId('promo'),
+        code: cleanCode,
+        name: cleanName,
+        discountType: input.discountType,
+        discountValue: input.discountValue,
+        minSpend: Math.max(0, input.minSpend || 0),
+        maxDiscountAmount: input.maxDiscountAmount && input.maxDiscountAmount > 0 ? input.maxDiscountAmount : null,
+        targetScope: input.targetScope,
+        targetProductIds: input.targetScope === 'SPECIFIC_PRODUCTS' ? [...input.targetProductIds] : [],
+        scheduleScope: input.scheduleScope,
+        allowedDays: input.scheduleScope === 'SPECIFIC_DAYS' ? [...input.allowedDays] : [],
+        startDate: input.scheduleScope === 'DATE_RANGE' ? input.startDate || undefined : undefined,
+        endDate: input.scheduleScope === 'DATE_RANGE' ? input.endDate || undefined : undefined,
+        description: input.description?.trim() || undefined,
+        isActive: input.isActive,
+      };
+      setDiscountCodes((prev) => [created, ...prev]);
+      appendLocalAudit('Master Data', 'CREATE_DISCOUNT_CODE', `Tambah kode promo ${cleanCode} (${cleanName})`);
+      return { ok: true, message: `Kode promo "${cleanCode}" berhasil ditambahkan.` };
+    }
+
+    const { data, error } = await supabaseClient
+      .from('discount_codes')
+      .insert({
+        tenant_id: user.tenantId,
+        code: cleanCode,
+        name: cleanName,
+        discount_type: input.discountType,
+        discount_value: input.discountValue,
+        min_spend: Math.max(0, input.minSpend || 0),
+        max_discount_amount: input.maxDiscountAmount && input.maxDiscountAmount > 0 ? input.maxDiscountAmount : null,
+        target_scope: input.targetScope,
+        target_product_ids: input.targetScope === 'SPECIFIC_PRODUCTS' ? input.targetProductIds : [],
+        schedule_scope: input.scheduleScope,
+        allowed_days: input.scheduleScope === 'SPECIFIC_DAYS' ? input.allowedDays : [],
+        start_date: input.scheduleScope === 'DATE_RANGE' ? input.startDate || null : null,
+        end_date: input.scheduleScope === 'DATE_RANGE' ? input.endDate || null : null,
+        description: input.description?.trim() || null,
+        is_active: input.isActive,
+        created_by: user.id,
+      })
+      .select('id')
+      .single();
+
+    if (error || !data) {
+      return { ok: false, message: error?.message ?? 'Gagal menyimpan kode diskon promo.' };
+    }
+    await recordSupabaseAudit('Master Data', 'CREATE_DISCOUNT_CODE', 'discount_codes', data.id, `Tambah kode promo ${cleanCode}`, input);
+    await refreshAll();
+    return { ok: true, message: `Kode promo "${cleanCode}" berhasil disimpan ke database.` };
+  };
+
+  const updateDiscountCode = async (id: string, input: DiscountCodeInput): Promise<MutationResult> => {
+    if (
+      !user ||
+      (!canManageCustomersAndDiscounts(user.role) &&
+        !canAccessModule('pelanggan') &&
+        !canAccessModule('master'))
+    ) {
+      return { ok: false, message: 'Peran Anda tidak memiliki izin mengubah kode diskon promo.' };
+    }
+    const cleanCode = normalizePromoCode(input.code);
+    const cleanName = input.name.trim();
+    if (!cleanCode || !cleanName) {
+      return { ok: false, message: 'Kode Promo dan Nama Promo wajib diisi.' };
+    }
+    if (discountCodes.some((d) => d.id !== id && normalizePromoCode(d.code) === cleanCode)) {
+      return { ok: false, message: `Kode promo "${cleanCode}" sudah dipakai aturan lain.` };
+    }
+    if (input.discountValue <= 0 || !Number.isFinite(input.discountValue)) {
+      return { ok: false, message: 'Nilai potongan diskon harus lebih dari 0.' };
+    }
+    if (input.discountType === 'PERCENT' && input.discountValue > 100) {
+      return { ok: false, message: 'Diskon persentase maksimal 100%.' };
+    }
+    if (input.targetScope === 'SPECIFIC_PRODUCTS' && input.targetProductIds.length === 0) {
+      return { ok: false, message: 'Pilih minimal 1 barang untuk promo khusus barang tertentu.' };
+    }
+    if (input.scheduleScope === 'SPECIFIC_DAYS' && input.allowedDays.length === 0) {
+      return { ok: false, message: 'Pilih minimal 1 hari berlaku untuk promo hari tertentu.' };
+    }
+
+    if (isDemoMode || !supabaseClient || !user.tenantId) {
+      setDiscountCodes((prev) =>
+        prev.map((d) =>
+          d.id === id
+            ? {
+                ...d,
+                code: cleanCode,
+                name: cleanName,
+                discountType: input.discountType,
+                discountValue: input.discountValue,
+                minSpend: Math.max(0, input.minSpend || 0),
+                maxDiscountAmount: input.maxDiscountAmount && input.maxDiscountAmount > 0 ? input.maxDiscountAmount : null,
+                targetScope: input.targetScope,
+                targetProductIds: input.targetScope === 'SPECIFIC_PRODUCTS' ? [...input.targetProductIds] : [],
+                scheduleScope: input.scheduleScope,
+                allowedDays: input.scheduleScope === 'SPECIFIC_DAYS' ? [...input.allowedDays] : [],
+                startDate: input.scheduleScope === 'DATE_RANGE' ? input.startDate || undefined : undefined,
+                endDate: input.scheduleScope === 'DATE_RANGE' ? input.endDate || undefined : undefined,
+                description: input.description?.trim() || undefined,
+                isActive: input.isActive,
+              }
+            : d
+        )
+      );
+      appendLocalAudit('Master Data', 'UPDATE_DISCOUNT_CODE', `Edit kode promo ${cleanCode}`);
+      return { ok: true, message: `Kode promo "${cleanCode}" berhasil diperbarui.` };
+    }
+
+    const { error } = await supabaseClient
+      .from('discount_codes')
+      .update({
+        code: cleanCode,
+        name: cleanName,
+        discount_type: input.discountType,
+        discount_value: input.discountValue,
+        min_spend: Math.max(0, input.minSpend || 0),
+        max_discount_amount: input.maxDiscountAmount && input.maxDiscountAmount > 0 ? input.maxDiscountAmount : null,
+        target_scope: input.targetScope,
+        target_product_ids: input.targetScope === 'SPECIFIC_PRODUCTS' ? input.targetProductIds : [],
+        schedule_scope: input.scheduleScope,
+        allowed_days: input.scheduleScope === 'SPECIFIC_DAYS' ? input.allowedDays : [],
+        start_date: input.scheduleScope === 'DATE_RANGE' ? input.startDate || null : null,
+        end_date: input.scheduleScope === 'DATE_RANGE' ? input.endDate || null : null,
+        description: input.description?.trim() || null,
+        is_active: input.isActive,
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', id);
+
+    if (error) return { ok: false, message: error.message };
+    await recordSupabaseAudit('Master Data', 'UPDATE_DISCOUNT_CODE', 'discount_codes', id, `Edit kode promo ${cleanCode}`, input);
+    await refreshAll();
+    return { ok: true, message: `Kode promo "${cleanCode}" berhasil diperbarui.` };
+  };
+
+  const deleteDiscountCode = async (id: string): Promise<MutationResult> => {
+    if (
+      !user ||
+      (!canManageCustomersAndDiscounts(user.role) &&
+        !canAccessModule('pelanggan') &&
+        !canAccessModule('master'))
+    ) {
+      return { ok: false, message: 'Peran Anda tidak memiliki izin menghapus kode diskon promo.' };
+    }
+    const target = discountCodes.find((d) => d.id === id);
+
+    if (isDemoMode || !supabaseClient || !user.tenantId) {
+      setDiscountCodes((prev) => prev.filter((d) => d.id !== id));
+      appendLocalAudit('Master Data', 'DELETE_DISCOUNT_CODE', `Hapus kode promo ${target?.code ?? id}`);
+      return { ok: true, message: `Kode promo ${target?.code ?? ''} berhasil dihapus.` };
+    }
+
+    const { error } = await supabaseClient.from('discount_codes').delete().eq('id', id);
+    if (error) return { ok: false, message: error.message };
+    await recordSupabaseAudit('Master Data', 'DELETE_DISCOUNT_CODE', 'discount_codes', id, `Hapus kode promo ${target?.code ?? id}`, null);
+    await refreshAll();
+    return { ok: true, message: `Kode promo ${target?.code ?? ''} berhasil dihapus.` };
+  };
+
+  // --- CRUD AKUN PENGGUNA APLIKASI (MASTER ONLY) ---
+  const addAppUser = async (input: AppUserInput): Promise<MutationResult> => {
+    if (!user || !canManageAppUsers(user.role)) {
+      return { ok: false, message: 'Pelanggaran keamanan: hanya akun MASTER yang dapat menambah atau menetapkan level pengguna.' };
+    }
+    const cleanEmail = input.email.trim().toLowerCase();
+    const cleanUsername = input.username.trim().toLowerCase().replace(/[^a-z0-9._-]/g, '');
+    if (!cleanEmail || !cleanUsername || !input.fullName.trim()) {
+      return { ok: false, message: 'Email, username, dan nama lengkap wajib diisi.' };
+    }
+    if (appUsers.some((u) => u.email.toLowerCase() === cleanEmail || u.username.toLowerCase() === cleanUsername)) {
+      return { ok: false, message: 'Email atau username sudah terdaftar.' };
+    }
+
+    if (isDemoMode || !supabaseClient) {
+      const created: AppUserRecord = {
+        id: makeId('usr'),
+        email: cleanEmail,
+        username: cleanUsername,
+        fullName: input.fullName.trim(),
+        role: input.role,
+        storeName: user.storeName,
+        isActive: input.isActive,
+        createdAt: new Date().toISOString(),
+      };
+      setAppUsers((prev) => [created, ...prev]);
+      appendLocalAudit('Pengaturan', 'CREATE_USER', `Tambah akun ${cleanEmail} dengan level ${input.role}`);
+      return { ok: true, message: `Akun ${cleanEmail} (${input.role}) berhasil ditambahkan pada sesi pratinjau.` };
+    }
+
+    // Mode Live Supabase:
+    // Jika password awal diberikan oleh MASTER secara eksplisit (tanpa default password), buat user di Auth via isolated client
+    if (input.initialPassword && input.initialPassword.length > 0) {
+      if (input.initialPassword.length < 8) {
+        return { ok: false, message: 'Kata sandi awal minimal 8 karakter.' };
+      }
+      const ephemeral = createEphemeralSupabaseClient();
+      if (ephemeral) {
+        const { error: signUpErr } = await ephemeral.auth.signUp({
+          email: cleanEmail,
+          password: input.initialPassword,
+        });
+        if (signUpErr && !signUpErr.message.toLowerCase().includes('already registered')) {
+          return { ok: false, message: `Gagal mendaftarkan Auth: ${signUpErr.message}` };
+        }
+      }
+    }
+
+    const { error: rpcErr } = await supabaseClient.rpc('emura_master_upsert_user', {
+      p_email: cleanEmail,
+      p_full_name: input.fullName.trim(),
+      p_username: cleanUsername,
+      p_role: input.role,
+      p_is_active: input.isActive,
+    });
+
+    if (rpcErr) {
+      return {
+        ok: false,
+        message:
+          rpcErr.message.includes('auth.users')
+            ? rpcErr.message
+            : `Gagal menyimpan akun pengguna: ${rpcErr.message}. Pastikan migrasi 0005 sudah dijalankan dan email tersedia di Supabase Auth.`,
+      };
+    }
+
+    await refreshAll();
+    return { ok: true, message: `Akun ${cleanEmail} berhasil dihubungkan dengan level ${input.role}.` };
+  };
+
+  const updateAppUser = async (
+    id: string,
+    input: Omit<AppUserInput, 'initialPassword'>
+  ): Promise<MutationResult> => {
+    if (!user || !canManageAppUsers(user.role)) {
+      return { ok: false, message: 'Pelanggaran keamanan: hanya MASTER yang dapat mengubah level pengguna.' };
+    }
+    if (id === user.id && input.role !== 'MASTER') {
+      return { ok: false, message: 'Akun MASTER yang sedang login tidak dapat menurunkan level dirinya sendiri.' };
+    }
+    const cleanUsername = input.username.trim().toLowerCase().replace(/[^a-z0-9._-]/g, '');
+
+    if (isDemoMode || !supabaseClient) {
+      setAppUsers((prev) =>
+        prev.map((u) =>
+          u.id === id
+            ? {
+                ...u,
+                username: cleanUsername || u.username,
+                fullName: input.fullName.trim(),
+                role: input.role,
+                isActive: input.isActive,
+              }
+            : u
+        )
+      );
+      appendLocalAudit('Pengaturan', 'UPDATE_USER', `Ubah level ${input.email} menjadi ${input.role}`);
+      return { ok: true, message: `Akun ${input.fullName} berhasil diperbarui (${input.role}).` };
+    }
+
+    const { error } = await supabaseClient.rpc('emura_master_upsert_user', {
+      p_email: input.email.trim().toLowerCase(),
+      p_full_name: input.fullName.trim(),
+      p_username: cleanUsername,
+      p_role: input.role,
+      p_is_active: input.isActive,
+    });
+
+    if (error) return { ok: false, message: error.message };
+    await refreshAll();
+    return { ok: true, message: `Akun ${input.fullName} berhasil diperbarui (${input.role}).` };
+  };
+
+  const deleteAppUser = async (id: string): Promise<MutationResult> => {
+    if (!user || !canManageAppUsers(user.role)) {
+      return { ok: false, message: 'Pelanggaran keamanan: hanya MASTER yang dapat menghapus akun pengguna.' };
+    }
+    if (id === user.id) {
+      return { ok: false, message: 'Tidak dapat menghapus akun Anda sendiri yang sedang aktif.' };
+    }
+    const target = appUsers.find((u) => u.id === id);
+
+    if (isDemoMode || !supabaseClient) {
+      setAppUsers((prev) => prev.filter((u) => u.id !== id));
+      appendLocalAudit('Pengaturan', 'DELETE_USER', `Hapus akun ${target?.email ?? id}`);
+      return { ok: true, message: `Akun ${target?.email ?? ''} berhasil dihapus.` };
+    }
+
+    const { error } = await supabaseClient.rpc('emura_master_delete_user', {
+      p_user_id: id,
+    });
+    if (error) return { ok: false, message: error.message };
+    await refreshAll();
+    return { ok: true, message: `Akun ${target?.email ?? ''} berhasil dihapus dari profil sistem.` };
+  };
+
+  // --- RESET DATA 2 MODE: TRANSAKSI SAJA vs RESET SEMUA DARI 0 ---
+  const resetTransactionsOnly = async (): Promise<MutationResult> => {
+    if (!user || !canResetMasterData(user.role)) {
+      return {
+        ok: false,
+        message: 'Akses ditolak: hanya MASTER atau OWNER yang dapat menghapus data transaksi.',
+      };
+    }
+
+    if (isDemoMode || !supabaseClient) {
+      setSalesTransactions([]);
+      setSalesRows([]);
+      setPurchases([]);
+      setStockTransfers([]);
+      setCustomerPayments([]);
+      setRewardRedemptions([]);
+      setDepositTopups([]);
+      setExpenses([]);
+      setJournalEntries([]);
+      setCustomers((prev) =>
+        prev.map((c) => ({
+          ...c,
+          invoiceCount: 0,
+          totalBilled: 0,
+          totalPaid: 0,
+          receivableBalance: 0,
+        }))
+      );
+      setProducts((prev) =>
+        prev.map((p) => ({
+          ...p,
+          soldQty: 0,
+          soldRevenue: 0,
+        }))
+      );
+      appendLocalAudit(
+        'Pengaturan',
+        'RESET_TRANSACTIONS_ONLY',
+        'Menghapus seluruh riwayat transaksi, mutasi, biaya, dan jurnal dengan mempertahankan Master Data'
+      );
+      return {
+        ok: true,
+        message: 'Seluruh data transaksi & jurnal telah dihapus. Master Data tetap dipertahankan.',
+      };
+    }
+
+    const { error } = await supabaseClient.rpc('emura_reset_transactions_only');
+    if (error) {
+      return {
+        ok: false,
+        message: `Gagal menghapus data transaksi: ${error.message}. Pastikan migrasi 0008 sudah dijalankan.`,
+      };
+    }
+    await refreshAll();
+    return {
+      ok: true,
+      message: 'Seluruh data transaksi di Supabase berhasil dihapus. Master Data tetap utuh.',
+    };
+  };
+
+  // --- HAPUS MASTER DATA & TRANSAKSI KESELURUHAN DARI 0 ---
+  const resetAllMasterData = async (): Promise<MutationResult> => {
+    if (!user || !canResetMasterData(user.role)) {
+      return {
+        ok: false,
+        message: 'Akses ditolak: hanya MASTER atau OWNER yang dapat menghapus keseluruhan data dari 0.',
+      };
+    }
+
+    if (isDemoMode || !supabaseClient) {
+      setProductKinds([]);
+      setProductCategories([]);
+      setProducts([]);
+      setDepositAccounts([]);
+      setCashAccounts([]);
+      setSuppliers([]);
+      setCustomers([]);
+      setDiscountRules([]);
+      setDiscountCodes([]);
+      setCustomExpenseCategories([]);
+      setSalesTransactions([]);
+      setSalesRows([]);
+      setPurchases([]);
+      setStockTransfers([]);
+      setCustomerPayments([]);
+      setRewardRedemptions([]);
+      setJournalEntries([]);
+      setExpenses([]);
+      setDepositTopups([]);
+      appendLocalAudit(
+        'Master Data',
+        'RESET_ALL_FROM_ZERO',
+        'Menghapus seluruh master data dan seluruh riwayat transaksi untuk memulai dari 0'
+      );
+      return {
+        ok: true,
+        message: 'Seluruh Master Data & transaksi telah dihapus dari 0. Anda dapat mulai entri dari awal.',
+      };
+    }
+
+    const { error } = await supabaseClient.rpc('emura_master_reset_all');
+    if (error) {
+      return {
+        ok: false,
+        message: `Gagal mengosongkan keseluruhan data: ${error.message}. Pastikan migrasi 0010 sudah dijalankan di Supabase.`,
+      };
+    }
+
+    setProductKinds([]);
+    setProductCategories([]);
+    setProducts([]);
+    setDepositAccounts([]);
+    setCashAccounts([]);
+    setSuppliers([]);
+    setCustomers([]);
+    setDiscountRules([]);
+    setDiscountCodes([]);
+    setCustomExpenseCategories([]);
+    setSalesTransactions([]);
+    setSalesRows([]);
+    setPurchases([]);
+    setStockTransfers([]);
+    setCustomerPayments([]);
+    setRewardRedemptions([]);
+    setJournalEntries([]);
+    setExpenses([]);
+    setDepositTopups([]);
+    await refreshAll();
+    return {
+      ok: true,
+      message: 'Seluruh data Master & Transaksi di Supabase telah dihapus bersih dari 0.',
+    };
+  };
+
+  // --- TRANSAKSI PENJUALAN KASIR POS (POTONG STOK TOKO SAJA + JUAL AKUN DEPOSIT + KODE PROMO) ---
+  const submitPosSale = async (input: PosSaleInput): Promise<PosSaleResult> => {
+    if (!user || !canAccessModule('pos')) {
+      return {
+        ok: false,
+        message: 'Akses ditolak: akun Anda tidak memiliki izin melakukan transaksi di Kasir POS.',
+      };
+    }
+    if (!input.items || input.items.length === 0) {
+      return { ok: false, message: 'Keranjang belanja masih kosong.' };
+    }
+
+    const activeDepositAccounts = depositAccounts.filter((d) => d.isActive !== false);
+    const depositModalNeededById = new Map<string, number>();
+
+    const resolvedLines: {
+      product: ProductItem;
+      qty: number;
+      discountPerUnit: number;
+      depositAccountId: string | null;
+      depositAccountName?: string;
+      isDirectDeposit: boolean;
+      customItemName?: string;
+      customPurchasePrice?: number;
+      customSellingPrice?: number;
+    }[] = [];
+
+    for (const line of input.items) {
+      if (line.qty <= 0 || !Number.isFinite(line.qty)) {
+        return { ok: false, message: 'Qty item harus lebih dari 0.' };
+      }
+
+      if (line.isDirectDeposit || line.productId === '__DIRECT_DEPOSIT__') {
+        const depAcc = line.depositAccountId
+          ? activeDepositAccounts.find((d) => d.id === line.depositAccountId)
+          : undefined;
+        if (!depAcc) {
+          return {
+            ok: false,
+            message: 'Pilih Akun Deposit aktif untuk transaksi penjualan saldo deposit langsung.',
+          };
+        }
+        const modal = roundCurrency(Math.max(0, Number(line.customPurchasePrice ?? 0)));
+        const jual = roundCurrency(Math.max(0, Number(line.customSellingPrice ?? 0)));
+        if (modal <= 0 && jual <= 0) {
+          return {
+            ok: false,
+            message: 'Harga Modal dan Harga Jual penjualan deposit tidak boleh keduanya Rp0.',
+          };
+        }
+        const itemLabel = line.customItemName?.trim() || `Penjualan Saldo ${depAcc.accountName}`;
+        const syntheticProduct: ProductItem = {
+          id: '__DIRECT_DEPOSIT__',
+          sku: 'DEP-DIRECT',
+          barcode: '',
+          name: itemLabel,
+          jenisProduk: 'Penjualan Deposit',
+          productType: 'SALDO_DIGITAL',
+          categoryCode: 'SLD',
+          categoryName: 'Saldo Digital',
+          depositAccountId: depAcc.id,
+          depositAccountName: depAcc.accountName,
+          brandName: depAcc.provider,
+          unitName: 'TRX',
+          supplierName: depAcc.provider,
+          purchasePrice: modal,
+          sellingPrice: jual,
+          stockQty: 0,
+          stockGudang: 0,
+          stockToko: 0,
+          minimumStock: 0,
+          rackLocation: 'DEPOSIT',
+          soldQty: 0,
+          soldRevenue: 0,
+          isActive: true,
+        };
+        const lineModal = roundCurrency(modal * line.qty);
+        depositModalNeededById.set(
+          depAcc.id,
+          roundCurrency((depositModalNeededById.get(depAcc.id) ?? 0) + lineModal)
+        );
+        resolvedLines.push({
+          product: syntheticProduct,
+          qty: line.qty,
+          discountPerUnit: Math.max(0, line.discountPerUnit ?? 0),
+          depositAccountId: depAcc.id,
+          depositAccountName: depAcc.accountName,
+          isDirectDeposit: true,
+          customItemName: itemLabel,
+          customPurchasePrice: modal,
+          customSellingPrice: jual,
+        });
+        continue;
+      }
+
+      const product = products.find((p) => p.id === line.productId && p.isActive);
+      if (!product) {
+        return { ok: false, message: 'Salah satu item tidak ditemukan atau nonaktif di Master Data.' };
+      }
+      if (product.productType === 'FISIK') {
+        const { stockToko, stockGudang } = resolveProductStocks(product);
+        if (stockToko < line.qty) {
+          return {
+            ok: false,
+            message: `Stok Toko ${product.name} tidak mencukupi (Stok Toko ${stockToko}, Gudang ${stockGudang}, diminta ${line.qty}). Mutasikan stok Gudang → Toko terlebih dahulu.`,
+          };
+        }
+        resolvedLines.push({
+          product,
+          qty: line.qty,
+          discountPerUnit: Math.max(0, line.discountPerUnit ?? 0),
+          depositAccountId: null,
+          isDirectDeposit: false,
+        });
+      } else {
+        const preferredDepId =
+          line.depositAccountId ?? product.depositAccountId ?? activeDepositAccounts[0]?.id ?? null;
+        const depAcc = preferredDepId
+          ? activeDepositAccounts.find((d) => d.id === preferredDepId)
+          : undefined;
+        if (!depAcc) {
+          return {
+            ok: false,
+            message: `Produk Saldo Digital "${product.name}" membutuhkan Akun Deposit aktif. Tambah Akun Deposit di Master Data terlebih dahulu.`,
+          };
+        }
+        const lineModal = roundCurrency(product.purchasePrice * line.qty);
+        depositModalNeededById.set(
+          depAcc.id,
+          roundCurrency((depositModalNeededById.get(depAcc.id) ?? 0) + lineModal)
+        );
+        resolvedLines.push({
+          product,
+          qty: line.qty,
+          discountPerUnit: Math.max(0, line.discountPerUnit ?? 0),
+          depositAccountId: depAcc.id,
+          depositAccountName: depAcc.accountName,
+          isDirectDeposit: false,
+        });
+      }
+    }
+
+    for (const [depId, neededModal] of depositModalNeededById.entries()) {
+      const depAcc = activeDepositAccounts.find((d) => d.id === depId);
+      if (!depAcc) {
+        return { ok: false, message: 'Akun Deposit sumber tidak ditemukan atau nonaktif.' };
+      }
+      if (depAcc.balance + 0.01 < neededModal) {
+        return {
+          ok: false,
+          message: `Saldo Deposit "${depAcc.accountName}" tidak mencukupi (Saldo Awal Rp${depAcc.balance.toLocaleString(
+            'id-ID'
+          )}, dibutuhkan Harga Modal Rp${neededModal.toLocaleString('id-ID')}). Silakan beli / top up saldo terlebih dahulu.`,
+        };
+      }
+    }
+
+    const customer = input.customerId ? customers.find((c) => c.id === input.customerId) : undefined;
+    if (input.isUnpaidMode && (!customer || customer.code === 'UMUM')) {
+      return {
+        ok: false,
+        message: 'Transaksi Belum Dibayar (Piutang) wajib memilih pelanggan terdaftar selain UMUM.',
+      };
+    }
+
+    const rewardVoucher = input.rewardRedemptionId
+      ? rewardRedemptions.find(
+          (r) =>
+            r.id === input.rewardRedemptionId &&
+            !r.isUsed &&
+            r.rewardType === 'DISKON_TAGIHAN' &&
+            (!customer || r.customerId === customer.id)
+        )
+      : undefined;
+
+    if (input.rewardRedemptionId && !rewardVoucher) {
+      return {
+        ok: false,
+        message: 'Voucher poin reward tidak valid, sudah digunakan, atau bukan milik pelanggan dipilih.',
+      };
+    }
+
+    const rawPromoInput = input.promoCode?.trim() ?? '';
+    const promoEval = resolvePromoCodeDiscount({
+      codeInput: rawPromoInput,
+      promoCodes: discountCodes,
+      items: resolvedLines,
+    });
+    if (rawPromoInput && !promoEval.valid) {
+      return {
+        ok: false,
+        message: promoEval.reason || `Kode diskon "${rawPromoInput}" tidak dapat digunakan.`,
+      };
+    }
+
+    const cartSummary = calculateCartSummary(resolvedLines);
+    const customerDisc = resolveCustomerDiscount({
+      customer,
+      rules: discountRules,
+      subtotalAfterItemDiscount: cartSummary.grandTotal,
+    });
+    const subtotalAfterLevel = Math.max(0, cartSummary.grandTotal - customerDisc.totalCustomerDiscount);
+    const promoDiscount = promoEval.valid
+      ? roundCurrency(Math.min(promoEval.discountAmount, subtotalAfterLevel))
+      : 0;
+    const subtotalAfterPromo = Math.max(0, subtotalAfterLevel - promoDiscount);
+    const voucherDiscount = rewardVoucher
+      ? roundCurrency(Math.min(rewardVoucher.discountAmount, subtotalAfterPromo))
+      : 0;
+    const netGrandTotal = roundCurrency(Math.max(0, subtotalAfterPromo - voucherDiscount));
+
+    const paymentBreakdown = calculateSplitPayment({
+      grandTotal: netGrandTotal,
+      cashTendered: Math.max(0, input.cashTendered || 0),
+      qrisAmount: Math.max(0, input.qrisAmount || 0),
+      transferAmount: Math.max(0, input.transferAmount || 0),
+      isUnpaidMode: input.isUnpaidMode,
+    });
+
+    if (!input.isUnpaidMode && paymentBreakdown.shortfallAmount > 0) {
+      return {
+        ok: false,
+        message: `Nominal pembayaran masih kurang sebesar Rp${paymentBreakdown.shortfallAmount.toLocaleString('id-ID')}.`,
+      };
+    }
+
+    const baseDiscount = roundCurrency(cartSummary.discountTotal + customerDisc.totalCustomerDiscount);
+    const totalDiscount = roundCurrency(baseDiscount + promoDiscount + voucherDiscount);
+    const cogsTotal = roundCurrency(
+      resolvedLines.reduce((sum, l) => sum + l.product.purchasePrice * l.qty, 0)
+    );
+    const transferAccount = input.transferAccountId
+      ? cashAccounts.find((a) => a.id === input.transferAccountId)
+      : undefined;
+
+    const runningDepBalance = new Map<string, number>(
+      activeDepositAccounts.map((d) => [d.id, d.balance])
+    );
+
+    const buildSaleLineSnapshots = (prefix: string): SaleLineItemRecord[] =>
+      resolvedLines.map((l, idx) => {
+        const netUnit = Math.max(0, l.product.sellingPrice - l.discountPerUnit);
+        const lineTotal = roundCurrency(netUnit * l.qty);
+        const lineModal = roundCurrency(l.product.purchasePrice * l.qty);
+        let depositOpeningBalance: number | undefined;
+        let depositClosingBalance: number | undefined;
+
+        if (l.product.productType === 'SALDO_DIGITAL' && l.depositAccountId) {
+          depositOpeningBalance = runningDepBalance.get(l.depositAccountId) ?? 0;
+          depositClosingBalance = roundCurrency(depositOpeningBalance - lineModal);
+          runningDepBalance.set(l.depositAccountId, depositClosingBalance);
+        }
+
+        return {
+          id: `${prefix}-${idx + 1}`,
+          productId: l.isDirectDeposit ? null : l.product.id,
+          sku: l.product.sku,
+          itemName: l.product.name,
+          jenisProduk: l.product.jenisProduk?.trim() || l.product.categoryName,
+          productType: l.product.productType,
+          depositAccountId: l.depositAccountId,
+          depositAccountName: l.depositAccountName,
+          depositOpeningBalance,
+          depositClosingBalance,
+          qty: l.qty,
+          unitPrice: netUnit,
+          purchasePrice: l.product.purchasePrice,
+          lineTotal,
+          profitAmount: roundCurrency(lineTotal - lineModal),
+        };
+      });
+
+    if (isDemoMode || !supabaseClient) {
+      const now = new Date();
+      const ymdCompact = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(
+        now.getDate()
+      ).padStart(2, '0')}`;
+      const seq = String(salesTransactions.length + 1).padStart(4, '0');
+      const invoiceNumber = `INV-${ymdCompact}-${seq}`;
+      const saleId = makeId('sale');
+
+      const saleItems = buildSaleLineSnapshots(`${saleId}-item`);
+
+      const txRecord: SalesTransactionRecord = {
+        id: saleId,
+        invoiceNumber,
+        createdAt: now.toISOString(),
+        cashierId: user.id,
+        cashierName: user.fullName,
+        cashierUsername: user.username,
+        cashierRole: user.role,
+        customerId: customer?.id ?? null,
+        customerCode: customer?.code ?? 'UMUM',
+        customerName: customer?.name ?? 'UMUM / CASH',
+        customerLevel: customer?.level ?? 'BARU',
+        paymentStatus: input.isUnpaidMode ? 'BELUM_DIBAYAR' : 'LUNAS',
+        subtotal: cartSummary.subtotal,
+        discountTotal: totalDiscount,
+        grandTotal: netGrandTotal,
+        cogsTotal,
+        cashAllocated: paymentBreakdown.cashAllocated,
+        qrisAllocated: paymentBreakdown.qrisAllocated,
+        transferAllocated: paymentBreakdown.transferAllocated,
+        receivableAmount: paymentBreakdown.receivableAmount,
+        changeDue: paymentBreakdown.changeDue,
+        transferAccountName: transferAccount?.name ?? '',
+        rewardRedemptionId: rewardVoucher?.id ?? null,
+        rewardDiscountAmount: voucherDiscount,
+        promoCode: promoEval.promo?.code,
+        promoDiscountAmount: promoDiscount > 0 ? promoDiscount : undefined,
+        items: saleItems,
+      };
+
+      setSalesTransactions((prev) => [txRecord, ...prev]);
+
+      const digitalAmount = saleItems
+        .filter((i) => i.productType === 'SALDO_DIGITAL')
+        .reduce((s, i) => s + i.lineTotal, 0);
+      const physicalAmount = saleItems
+        .filter((i) => i.productType === 'FISIK')
+        .reduce((s, i) => s + i.lineTotal, 0);
+
+      setSalesRows((prev) => [
+        {
+          id: saleId,
+          createdAt: txRecord.createdAt,
+          grandTotal: netGrandTotal,
+          cogsTotal,
+          hasDigitalItem: saleItems.some((i) => i.productType === 'SALDO_DIGITAL'),
+          digitalAmount,
+          physicalAmount,
+          cashierId: user.id,
+          cashierName: user.fullName,
+        },
+        ...prev,
+      ]);
+
+      setProducts((prev) =>
+        prev.map((p) => {
+          const matchedSoldLines = saleItems.filter((i) => i.productId === p.id);
+          if (matchedSoldLines.length === 0) return p;
+          const totalSoldQty = matchedSoldLines.reduce((s, i) => s + i.qty, 0);
+          const totalSoldRev = matchedSoldLines.reduce((s, i) => s + i.lineTotal, 0);
+          if (p.productType !== 'FISIK') {
+            return {
+              ...p,
+              soldQty: p.soldQty + totalSoldQty,
+              soldRevenue: p.soldRevenue + totalSoldRev,
+            };
+          }
+          const stocks = resolveProductStocks(p);
+          const nextToko = Math.max(0, stocks.stockToko - totalSoldQty);
+          const nextTotal = roundCurrency(stocks.stockGudang + nextToko);
+          return {
+            ...p,
+            stockGudang: stocks.stockGudang,
+            stockToko: nextToko,
+            stockQty: nextTotal,
+            soldQty: p.soldQty + totalSoldQty,
+            soldRevenue: p.soldRevenue + totalSoldRev,
+          };
+        })
+      );
+
+      if (depositModalNeededById.size > 0) {
+        setDepositAccounts((prev) =>
+          prev.map((d) => {
+            const modalUsed = depositModalNeededById.get(d.id) ?? 0;
+            return modalUsed > 0
+              ? { ...d, balance: roundCurrency(Math.max(0, d.balance - modalUsed)) }
+              : d;
+          })
+        );
+      }
+
+      if (rewardVoucher) {
+        setRewardRedemptions((prev) =>
+          prev.map((r) => (r.id === rewardVoucher.id ? { ...r, isUsed: true } : r))
+        );
+      }
+
+      setCashAccounts((prev) =>
+        prev.map((acc) => {
+          let delta = 0;
+          if (acc.type === 'TUNAI') delta += paymentBreakdown.cashAllocated;
+          if (acc.type === 'QRIS') delta += paymentBreakdown.qrisAllocated;
+          if (transferAccount && acc.id === transferAccount.id) {
+            delta += paymentBreakdown.transferAllocated;
+          }
+          return delta > 0 ? { ...acc, balance: roundCurrency(acc.balance + delta) } : acc;
+        })
+      );
+
+      if (customer) {
+        const paidNow = roundCurrency(
+          paymentBreakdown.cashAllocated +
+            paymentBreakdown.qrisAllocated +
+            paymentBreakdown.transferAllocated
+        );
+        setCustomers((prev) =>
+          prev.map((c) =>
+            c.id === customer.id
+              ? {
+                  ...c,
+                  invoiceCount: c.invoiceCount + 1,
+                  totalBilled: roundCurrency(c.totalBilled + netGrandTotal),
+                  totalPaid: roundCurrency(c.totalPaid + paidNow),
+                  receivableBalance: roundCurrency(
+                    c.receivableBalance + paymentBreakdown.receivableAmount
+                  ),
+                  pointsBalance: c.pointsBalance + Math.floor(paidNow / 10_000),
+                }
+              : c
+          )
+        );
+      }
+
+      const physicalCogs = roundCurrency(
+        saleItems
+          .filter((i) => i.productType === 'FISIK')
+          .reduce((s, i) => s + i.purchasePrice * i.qty, 0)
+      );
+      const digitalCogs = roundCurrency(
+        saleItems
+          .filter((i) => i.productType === 'SALDO_DIGITAL')
+          .reduce((s, i) => s + i.purchasePrice * i.qty, 0)
+      );
+      const usedDepositNames = Array.from(
+        new Set(
+          saleItems
+            .filter((i) => i.productType === 'SALDO_DIGITAL' && i.depositAccountName)
+            .map((i) => i.depositAccountName!)
+        )
+      ).join(', ');
+      const journalBuilt = buildPosSaleJournalLines({
+        idPrefix: saleId,
+        cashAllocated: paymentBreakdown.cashAllocated,
+        qrisAllocated: paymentBreakdown.qrisAllocated,
+        transferAllocated: paymentBreakdown.transferAllocated,
+        receivableAmount: paymentBreakdown.receivableAmount,
+        transferAccount: transferAccount ?? null,
+        grandTotal: netGrandTotal,
+        physicalCogs,
+        digitalCogs,
+        digitalDepositLabel: usedDepositNames || undefined,
+      });
+
+      setJournalEntries((prev) => [
+        {
+          id: makeId('je'),
+          entryDate: txRecord.createdAt.slice(0, 10),
+          referenceType: 'POS_SALE',
+          referenceId: saleId,
+          referenceNumber: invoiceNumber,
+          description: `Penjualan POS ${invoiceNumber} (${txRecord.paymentStatus})${
+            promoEval.promo ? ` [Promo ${promoEval.promo.code}]` : ''
+          }`,
+          totalDebit: journalBuilt.totalDebit,
+          totalCredit: journalBuilt.totalCredit,
+          lines: journalBuilt.lines,
+          createdBy: user.fullName,
+          createdAt: txRecord.createdAt,
+        },
+        ...prev,
+      ]);
+
+      appendLocalAudit(
+        'Kasir POS',
+        'CREATE_POS_SALE',
+        `${invoiceNumber} · ${saleItems.length} item · Rp${netGrandTotal.toLocaleString('id-ID')}`
+      );
+
+      return {
+        ok: true,
+        message: `Transaksi ${invoiceNumber} berhasil disimpan.`,
+        transaction: txRecord,
+      };
+    }
+
+    const hasDirectDeposit = resolvedLines.some((l) => l.isDirectDeposit);
+    const rpcPayloadItems = resolvedLines.map((l) =>
+      l.isDirectDeposit
+        ? {
+            product_id: null,
+            is_direct_deposit: true,
+            custom_item_name: l.customItemName ?? l.product.name,
+            unit_price: l.customSellingPrice ?? l.product.sellingPrice,
+            purchase_price: l.customPurchasePrice ?? l.product.purchasePrice,
+            qty: l.qty,
+            discount_per_unit: l.discountPerUnit,
+            deposit_account_id: l.depositAccountId,
+          }
+        : {
+            product_id: l.product.id,
+            qty: l.qty,
+            discount_per_unit: l.discountPerUnit,
+            deposit_account_id: l.depositAccountId,
+          }
+    );
+
+    let { data: rpcData, error: rpcErr } = await supabaseClient.rpc('emura_post_pos_sale', {
+      p_customer_id: customer?.id ?? null,
+      p_is_unpaid: input.isUnpaidMode,
+      p_cash_allocated: paymentBreakdown.cashAllocated,
+      p_qris_allocated: paymentBreakdown.qrisAllocated,
+      p_transfer_allocated: paymentBreakdown.transferAllocated,
+      p_transfer_account_id: transferAccount?.id ?? null,
+      p_change_due: paymentBreakdown.changeDue,
+      p_discount_total: baseDiscount,
+      p_idempotency_key: input.idempotencyKey,
+      p_items: rpcPayloadItems,
+      p_reward_redemption_id: rewardVoucher?.id ?? null,
+      p_reward_discount: voucherDiscount,
+      p_promo_code: promoEval.promo?.code ?? null,
+    });
+
+    if (rpcErr && rpcErr.message.includes('p_promo_code') && !promoEval.promo && !hasDirectDeposit) {
+      ({ data: rpcData, error: rpcErr } = await supabaseClient.rpc('emura_post_pos_sale', {
+        p_customer_id: customer?.id ?? null,
+        p_is_unpaid: input.isUnpaidMode,
+        p_cash_allocated: paymentBreakdown.cashAllocated,
+        p_qris_allocated: paymentBreakdown.qrisAllocated,
+        p_transfer_allocated: paymentBreakdown.transferAllocated,
+        p_transfer_account_id: transferAccount?.id ?? null,
+        p_change_due: paymentBreakdown.changeDue,
+        p_discount_total: baseDiscount,
+        p_idempotency_key: input.idempotencyKey,
+        p_items: rpcPayloadItems,
+        p_reward_redemption_id: rewardVoucher?.id ?? null,
+        p_reward_discount: voucherDiscount,
+      }));
+    }
+
+    if (rpcErr) {
+      return {
+        ok: false,
+        message: rpcErr.message.includes('not assigned yet')
+          ? `Gagal menyimpan transaksi ke database: ${rpcErr.message}. Jalankan SQL Migrasi 0011 (0011_fix_pos_unassigned_record_rpc.sql) di Pengaturan → SQL Migrasi.`
+          : `Gagal menyimpan transaksi ke database: ${rpcErr.message}. Pastikan migrasi 0010 & 0011 sudah dijalankan di Supabase.`,
+      };
+    }
+
+    const invoiceNumber =
+      typeof rpcData === 'object' && rpcData !== null && 'invoice_number' in rpcData
+        ? String((rpcData as Record<string, unknown>).invoice_number)
+        : `INV-${Date.now()}`;
+
+    await refreshAll();
+    const saleItems = buildSaleLineSnapshots('srv');
+
+    return {
+      ok: true,
+      message: `Transaksi ${invoiceNumber} berhasil disimpan ke Supabase.`,
+      transaction: {
+        id:
+          typeof rpcData === 'object' && rpcData !== null && 'sale_id' in rpcData
+            ? String((rpcData as Record<string, unknown>).sale_id)
+            : makeId('sale'),
+        invoiceNumber,
+        createdAt: new Date().toISOString(),
+        cashierId: user.id,
+        cashierName: user.fullName,
+        cashierUsername: user.username,
+        cashierRole: user.role,
+        customerId: customer?.id ?? null,
+        customerCode: customer?.code ?? 'UMUM',
+        customerName: customer?.name ?? 'UMUM / CASH',
+        customerLevel: customer?.level ?? 'BARU',
+        paymentStatus: input.isUnpaidMode ? 'BELUM_DIBAYAR' : 'LUNAS',
+        subtotal: cartSummary.subtotal,
+        discountTotal: totalDiscount,
+        grandTotal: netGrandTotal,
+        cogsTotal,
+        cashAllocated: paymentBreakdown.cashAllocated,
+        qrisAllocated: paymentBreakdown.qrisAllocated,
+        transferAllocated: paymentBreakdown.transferAllocated,
+        receivableAmount: paymentBreakdown.receivableAmount,
+        changeDue: paymentBreakdown.changeDue,
+        transferAccountName: transferAccount?.name ?? '',
+        rewardRedemptionId: rewardVoucher?.id ?? null,
+        rewardDiscountAmount: voucherDiscount,
+        promoCode: promoEval.promo?.code,
+        promoDiscountAmount: promoDiscount > 0 ? promoDiscount : undefined,
+        items: saleItems,
+      },
+    };
+  };
+
+  // --- PEMBELIAN BARANG (LOKASI GUDANG / TOKO + MASA AKTIF / GARANSI + GL) ---
+  const submitPurchase = async (input: PurchaseInput): Promise<PurchaseResult> => {
+    if (!user || !canAccessModule('pembelian')) {
+      return {
+        ok: false,
+        message: 'Akses ditolak: akun Anda tidak memiliki izin mencatat faktur pembelian barang.',
+      };
+    }
+
+    const targetLocation: StockLocation = input.targetLocation === 'TOKO' ? 'TOKO' : 'GUDANG';
+    const supplier = suppliers.find((s) => s.id === input.supplierId && s.isActive);
+    if (!supplier) {
+      return { ok: false, message: 'Pilih supplier aktif dari Master Data terlebih dahulu.' };
+    }
+    if (!input.purchaseDate || !/^\d{4}-\d{2}-\d{2}$/.test(input.purchaseDate)) {
+      return { ok: false, message: 'Tanggal faktur pembelian wajib diisi.' };
+    }
+    if (!input.items || input.items.length === 0) {
+      return { ok: false, message: 'Tambahkan minimal 1 item barang pada faktur pembelian.' };
+    }
+
+    const resolvedLines: Array<{
+      product: ProductItem;
+      qty: number;
+      unitCost: number;
+      expiryDate?: string;
+      warrantyMonths?: number;
+      warrantyUntil?: string;
+    }> = [];
+
+    for (const raw of input.items) {
+      const product = products.find((p) => p.id === raw.productId);
+      if (!product) {
+        return { ok: false, message: 'Salah satu SKU barang tidak ditemukan di Master Data.' };
+      }
+      if (product.productType !== 'FISIK') {
+        return {
+          ok: false,
+          message: `${product.name} adalah Saldo Digital; gunakan tab Top Up Saldo Deposit.`,
+        };
+      }
+      const qty = Number(raw.qty) || 0;
+      const unitCost = Number(raw.unitCost);
+      if (qty <= 0 || !Number.isFinite(qty)) {
+        return { ok: false, message: `Qty pembelian ${product.name} harus lebih dari 0.` };
+      }
+      if (!Number.isFinite(unitCost) || unitCost < 0) {
+        return { ok: false, message: `Harga beli ${product.name} tidak valid.` };
+      }
+
+      const lifecycleKind = resolveProductLifecycleType(
+        product.categoryCode,
+        product.categoryName,
+        product.productType
+      );
+      let expiryDate: string | undefined;
+      let warrantyMonths: number | undefined;
+      let warrantyUntil: string | undefined;
+
+      if (lifecycleKind === 'EXPIRY') {
+        expiryDate = (raw.expiryDate ?? product.expiryDate ?? '').trim();
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(expiryDate)) {
+          return {
+            ok: false,
+            message: `Masa aktif (tanggal kedaluwarsa) wajib diisi untuk ${product.name} (${product.categoryName}).`,
+          };
+        }
+      } else if (lifecycleKind === 'WARRANTY') {
+        const months = Math.floor(Number(raw.warrantyMonths ?? product.warrantyMonths ?? 0));
+        if (months < 0 || !Number.isFinite(months)) {
+          return {
+            ok: false,
+            message: `Masa garansi (bulan) untuk ${product.name} tidak valid.`,
+          };
+        }
+        warrantyMonths = months;
+        warrantyUntil = months > 0 ? computeWarrantyUntil(input.purchaseDate, months) : undefined;
+      }
+
+      resolvedLines.push({
+        product,
+        qty,
+        unitCost: roundCurrency(unitCost),
+        expiryDate,
+        warrantyMonths,
+        warrantyUntil,
+      });
+    }
+
+    const summary = calculatePurchaseSummary(resolvedLines, input.otherCost ?? 0);
+    if (summary.grandTotal <= 0) {
+      return { ok: false, message: 'Total faktur pembelian harus lebih dari Rp0.' };
+    }
+
+    const selectedCash =
+      input.paymentMethod === 'TUNAI_KAS' && input.cashAccountId
+        ? cashAccounts.find((c) => c.id === input.cashAccountId)
+        : undefined;
+
+    if (input.paymentMethod === 'TUNAI_KAS') {
+      if (!selectedCash) {
+        return { ok: false, message: 'Pilih rekening KAS sumber pembayaran pembelian.' };
+      }
+      if (selectedCash.balance < summary.grandTotal) {
+        return {
+          ok: false,
+          message: `Saldo ${selectedCash.name} (Rp${selectedCash.balance.toLocaleString('id-ID')}) tidak mencukupi untuk pembayaran Rp${summary.grandTotal.toLocaleString('id-ID')}.`,
+        };
+      }
+    }
+
+    if (isDemoMode || !supabaseClient) {
+      const now = new Date();
+      const compactDate = input.purchaseDate.replace(/-/g, '');
+      const seq = String(purchases.length + 1).padStart(4, '0');
+      const invoiceNumber = `PO-${compactDate}-${seq}`;
+      const purchaseId = makeId('pur');
+
+      const itemRecords: PurchaseLineRecord[] = resolvedLines.map((l, idx) => ({
+        id: `${purchaseId}-item-${idx + 1}`,
+        productId: l.product.id,
+        sku: l.product.sku,
+        itemName: l.product.name,
+        categoryCode: l.product.categoryCode,
+        qty: l.qty,
+        unitCost: l.unitCost,
+        lineTotal: roundCurrency(l.qty * l.unitCost),
+        expiryDate: l.expiryDate,
+        warrantyMonths: l.warrantyMonths,
+        warrantyUntil: l.warrantyUntil,
+      }));
+
+      const isPaid = input.paymentMethod === 'TUNAI_KAS';
+      const purchaseRecord: PurchaseRecord = {
+        id: purchaseId,
+        invoiceNumber,
+        supplierInvoiceNo: input.supplierInvoiceNo?.trim() || '-',
+        purchaseDate: input.purchaseDate,
+        supplierId: supplier.id,
+        supplierName: supplier.name,
+        targetLocation,
+        paymentMethod: input.paymentMethod,
+        cashAccountId: selectedCash?.id ?? null,
+        cashAccountName: selectedCash ? selectedCash.name : 'Kredit (Utang Supplier / AP)',
+        paymentStatus: isPaid ? 'LUNAS' : 'BELUM_LUNAS',
+        subtotal: summary.subtotal,
+        otherCost: summary.otherCost,
+        grandTotal: summary.grandTotal,
+        paidAmount: isPaid ? summary.grandTotal : 0,
+        remainingDebt: isPaid ? 0 : summary.grandTotal,
+        notes: input.notes?.trim() || '',
+        createdBy: user.fullName,
+        createdAt: now.toISOString(),
+        items: itemRecords,
+      };
+
+      setPurchases((prev) => [purchaseRecord, ...prev]);
+
+      setProducts((prev) =>
+        prev.map((p) => {
+          const matchedLines = itemRecords.filter((il) => il.productId === p.id);
+          if (matchedLines.length === 0) return p;
+          const addedQty = matchedLines.reduce((s, il) => s + il.qty, 0);
+          const latestLine = matchedLines[matchedLines.length - 1];
+          const stocks = resolveProductStocks(p);
+          const nextGudang =
+            targetLocation === 'GUDANG' ? roundCurrency(stocks.stockGudang + addedQty) : stocks.stockGudang;
+          const nextToko =
+            targetLocation === 'TOKO' ? roundCurrency(stocks.stockToko + addedQty) : stocks.stockToko;
+          return {
+            ...p,
+            stockGudang: nextGudang,
+            stockToko: nextToko,
+            stockQty: roundCurrency(nextGudang + nextToko),
+            purchasePrice: latestLine.unitCost,
+            supplierName: p.supplierName === '-' || !p.supplierName ? supplier.name : p.supplierName,
+            expiryDate: latestLine.expiryDate ?? p.expiryDate,
+            warrantyMonths:
+              latestLine.warrantyMonths !== undefined ? latestLine.warrantyMonths : p.warrantyMonths,
+          };
+        })
+      );
+
+      if (isPaid && selectedCash) {
+        setCashAccounts((prev) =>
+          prev.map((acc) =>
+            acc.id === selectedCash.id
+              ? { ...acc, balance: roundCurrency(acc.balance - summary.grandTotal) }
+              : acc
+          )
+        );
+      }
+
+      const gl = buildPurchaseJournalLines({
+        idPrefix: purchaseId,
+        subtotal: summary.subtotal,
+        otherCost: summary.otherCost,
+        grandTotal: summary.grandTotal,
+        supplierName: supplier.name,
+        paymentMethod: input.paymentMethod,
+        cashAccount: selectedCash ?? null,
+      });
+
+      setJournalEntries((prev) => [
+        {
+          id: makeId('je'),
+          entryDate: input.purchaseDate,
+          referenceType: 'PURCHASE',
+          referenceId: purchaseId,
+          referenceNumber: invoiceNumber,
+          description: `Pembelian [${targetLocation}] ${invoiceNumber} dari ${supplier.name} (${purchaseRecord.paymentStatus})`,
+          totalDebit: gl.totalDebit,
+          totalCredit: gl.totalCredit,
+          lines: gl.lines,
+          createdBy: user.fullName,
+          createdAt: now.toISOString(),
+        },
+        ...prev,
+      ]);
+
+      appendLocalAudit(
+        'Pembelian',
+        'CREATE_PURCHASE',
+        `${invoiceNumber} [${targetLocation}] · ${supplier.name} · ${itemRecords.length} SKU · Rp${summary.grandTotal.toLocaleString('id-ID')}`
+      );
+
+      return {
+        ok: true,
+        message: `Faktur pembelian ${invoiceNumber} masuk ke Stok ${targetLocation} & pembukuan GL diperbarui.`,
+        purchase: purchaseRecord,
+      };
+    }
+
+    const { data: rpcData, error: rpcErr } = await supabaseClient.rpc('emura_post_purchase', {
+      p_supplier_id: supplier.id,
+      p_supplier_invoice_no: input.supplierInvoiceNo?.trim() || null,
+      p_purchase_date: input.purchaseDate,
+      p_payment_method: input.paymentMethod,
+      p_cash_account_id: selectedCash?.id ?? null,
+      p_other_cost: summary.otherCost,
+      p_notes: input.notes?.trim() || null,
+      p_items: resolvedLines.map((l) => ({
+        product_id: l.product.id,
+        qty: l.qty,
+        unit_cost: l.unitCost,
+        expiry_date: l.expiryDate ?? null,
+        warranty_months: l.warrantyMonths ?? 0,
+        warranty_until: l.warrantyUntil ?? null,
+      })),
+      p_target_location: targetLocation,
+    });
+
+    if (rpcErr) {
+      return {
+        ok: false,
+        message: `Gagal menyimpan pembelian ke database: ${rpcErr.message}. Pastikan migrasi 0008 sudah dijalankan di Supabase.`,
+      };
+    }
+
+    const invoiceNumber =
+      typeof rpcData === 'object' && rpcData !== null && 'invoice_number' in rpcData
+        ? String((rpcData as Record<string, unknown>).invoice_number)
+        : `PO-${Date.now()}`;
+
+    await refreshAll();
+    return {
+      ok: true,
+      message: `Faktur pembelian ${invoiceNumber} (masuk ${targetLocation}) berhasil disimpan ke Supabase.`,
+    };
+  };
+
+  // --- MUTASI BARANG GUDANG -> TOKO ---
+  const submitStockTransfer = async (input: StockTransferInput): Promise<MutationResult> => {
+    if (!user || !canAccessModule('pembelian')) {
+      return {
+        ok: false,
+        message: 'Akses ditolak: akun Anda tidak memiliki izin memutasikan stok Gudang ke Toko.',
+      };
+    }
+    if (!input.items || input.items.length === 0) {
+      return { ok: false, message: 'Pilih minimal 1 barang fisik untuk mutasi Gudang → Toko.' };
+    }
+
+    const resolved: Array<{ product: ProductItem; qty: number }> = [];
+    for (const raw of input.items) {
+      const product = products.find((p) => p.id === raw.productId);
+      if (!product || product.productType !== 'FISIK') {
+        return { ok: false, message: 'Mutasi hanya berlaku untuk barang fisik aktif.' };
+      }
+      const qty = Number(raw.qty) || 0;
+      if (qty <= 0) {
+        return { ok: false, message: `Qty mutasi ${product.name} harus lebih dari 0.` };
+      }
+      const stocks = resolveProductStocks(product);
+      if (stocks.stockGudang < qty) {
+        return {
+          ok: false,
+          message: `Stok Gudang ${product.name} tidak mencukupi (tersedia ${stocks.stockGudang}, diminta ${qty}).`,
+        };
+      }
+      resolved.push({ product, qty });
+    }
+
+    if (isDemoMode || !supabaseClient) {
+      const nowIso = new Date().toISOString();
+      const dateStr = input.transferDate || nowIso.slice(0, 10);
+      const transferId = makeId('mtg');
+      const transferNumber = `MTG-${dateStr.replace(/-/g, '')}-${String(stockTransfers.length + 1).padStart(3, '0')}`;
+
+      const transferItems: StockTransferItemRecord[] = resolved.map((r, idx) => ({
+        id: `${transferId}-item-${idx + 1}`,
+        productId: r.product.id,
+        sku: r.product.sku,
+        itemName: r.product.name,
+        qty: r.qty,
+      }));
+
+      setProducts((prev) =>
+        prev.map((p) => {
+          const moved = resolved.filter((r) => r.product.id === p.id).reduce((s, r) => s + r.qty, 0);
+          if (moved <= 0) return p;
+          const stocks = resolveProductStocks(p);
+          const nextGudang = Math.max(0, stocks.stockGudang - moved);
+          const nextToko = roundCurrency(stocks.stockToko + moved);
+          return {
+            ...p,
+            stockGudang: nextGudang,
+            stockToko: nextToko,
+            stockQty: roundCurrency(nextGudang + nextToko),
+          };
+        })
+      );
+
+      setStockTransfers((prev) => [
+        {
+          id: transferId,
+          transferNumber,
+          transferDate: dateStr,
+          fromLocation: 'GUDANG',
+          toLocation: 'TOKO',
+          notes: input.notes?.trim() || '',
+          createdBy: user.fullName,
+          createdAt: nowIso,
+          items: transferItems,
+        },
+        ...prev,
+      ]);
+
+      appendLocalAudit(
+        'Pembelian',
+        'STOCK_TRANSFER',
+        `Mutasi ${transferNumber}: ${transferItems.length} SKU dipindah dari Gudang ke Toko`
+      );
+      return {
+        ok: true,
+        message: `Mutasi ${transferNumber} berhasil memindahkan ${transferItems.length} item dari Gudang ke Toko.`,
+      };
+    }
+
+    const { data, error } = await supabaseClient.rpc('emura_post_stock_transfer', {
+      p_transfer_date: input.transferDate || new Date().toISOString().slice(0, 10),
+      p_notes: input.notes?.trim() || null,
+      p_items: resolved.map((r) => ({ product_id: r.product.id, qty: r.qty })),
+    });
+    if (error) {
+      return { ok: false, message: `Gagal mutasi stok Gudang → Toko: ${error.message}` };
+    }
+    const trfNo =
+      typeof data === 'object' && data !== null && 'transfer_number' in data
+        ? String((data as Record<string, unknown>).transfer_number)
+        : 'MTG';
+    await refreshAll();
+    return { ok: true, message: `Mutasi ${trfNo} Gudang → Toko berhasil disimpan.` };
+  };
+
+  // --- PELUNASAN UTANG SUPPLIER (AP) ---
+  const payPurchaseDebt = async (purchaseId: string, cashAccountId: string): Promise<MutationResult> => {
+    const allowed =
+      user &&
+      (canManageFinanceAccounts(user.role) || canAccessModule('pembelian') || canAccessModule('akuntansi'));
+    if (!allowed || !user) {
+      return {
+        ok: false,
+        message: 'Akses ditolak: akun Anda tidak memiliki izin melunasi utang supplier.',
+      };
+    }
+
+    const target = purchases.find((p) => p.id === purchaseId);
+    if (!target || target.remainingDebt <= 0) {
+      return { ok: false, message: 'Faktur pembelian tidak memiliki sisa utang.' };
+    }
+    const cashAcc = cashAccounts.find((c) => c.id === cashAccountId);
+    if (!cashAcc) {
+      return { ok: false, message: 'Rekening KAS pembayaran wajib dipilih.' };
+    }
+    if (cashAcc.balance < target.remainingDebt) {
+      return {
+        ok: false,
+        message: `Saldo ${cashAcc.name} tidak mencukupi untuk pelunasan Rp${target.remainingDebt.toLocaleString('id-ID')}.`,
+      };
+    }
+
+    if (isDemoMode || !supabaseClient) {
+      const paidNow = target.remainingDebt;
+      const nowIso = new Date().toISOString();
+      const todayYmd = nowIso.slice(0, 10);
+
+      setPurchases((prev) =>
+        prev.map((p) =>
+          p.id === purchaseId
+            ? {
+                ...p,
+                paymentStatus: 'LUNAS',
+                paidAmount: p.grandTotal,
+                remainingDebt: 0,
+                cashAccountId: cashAcc.id,
+                cashAccountName: cashAcc.name,
+              }
+            : p
+        )
+      );
+
+      setCashAccounts((prev) =>
+        prev.map((c) =>
+          c.id === cashAcc.id ? { ...c, balance: roundCurrency(c.balance - paidNow) } : c
+        )
+      );
+
+      const gl = buildApPaymentJournalLines({
+        idPrefix: `ap-${purchaseId}`,
+        amount: paidNow,
+        supplierName: target.supplierName,
+        cashAccount: cashAcc,
+      });
+
+      setJournalEntries((prev) => [
+        {
+          id: makeId('je'),
+          entryDate: todayYmd,
+          referenceType: 'AP_PAYMENT',
+          referenceId: purchaseId,
+          referenceNumber: `AP-${target.invoiceNumber}`,
+          description: `Pelunasan Utang ${target.invoiceNumber} (${target.supplierName}) via ${cashAcc.name}`,
+          totalDebit: gl.totalDebit,
+          totalCredit: gl.totalCredit,
+          lines: gl.lines,
+          createdBy: user.fullName,
+          createdAt: nowIso,
+        },
+        ...prev,
+      ]);
+
+      appendLocalAudit(
+        'Pembelian',
+        'PAY_SUPPLIER_AP',
+        `Pelunasan utang ${target.invoiceNumber} Rp${paidNow.toLocaleString('id-ID')} via ${cashAcc.name}`
+      );
+      return {
+        ok: true,
+        message: `Utang ${target.invoiceNumber} berhasil dilunasi dari ${cashAcc.name}.`,
+      };
+    }
+
+    const { error } = await supabaseClient.rpc('emura_pay_purchase_ap', {
+      p_purchase_id: purchaseId,
+      p_cash_account_id: cashAcc.id,
+    });
+    if (error) {
+      return { ok: false, message: `Gagal melunasi utang supplier: ${error.message}` };
+    }
+    await refreshAll();
+    return { ok: true, message: `Utang ${target.invoiceNumber} berhasil dilunasi.` };
+  };
+
+  // --- TOP UP SALDO DEPOSIT (UAT-06) ---
+  const submitDepositTopup = async (input: DepositTopupInput): Promise<MutationResult> => {
+    if (!user || (!canAccessModule('pembelian') && !canAccessModule('akuntansi'))) {
+      return { ok: false, message: 'Akun Anda tidak memiliki izin melakukan Top Up Deposit.' };
+    }
+
+    const depAcc = depositAccounts.find((d) => d.id === input.depositAccountId);
+    const cashAcc = cashAccounts.find((c) => c.id === input.cashAccountId);
+    const nominal = roundCurrency(Math.max(0, Number(input.nominal) || 0));
+    const adminFee = roundCurrency(Math.max(0, Number(input.adminFee) || 0));
+    const totalOut = roundCurrency(nominal + adminFee);
+
+    if (!depAcc) return { ok: false, message: 'Pilih akun deposit tujuan terlebih dahulu.' };
+    if (!cashAcc) return { ok: false, message: 'Pilih rekening KAS sumber terlebih dahulu.' };
+    if (nominal <= 0) return { ok: false, message: 'Nominal pokok deposit harus lebih dari Rp0.' };
+    if (cashAcc.balance < totalOut) {
+      return {
+        ok: false,
+        message: `Saldo ${cashAcc.name} tidak mencukupi untuk top up + admin (Rp${totalOut.toLocaleString('id-ID')}).`,
+      };
+    }
+
+    if (isDemoMode || !supabaseClient) {
+      const nowIso = new Date().toISOString();
+      const todayYmd = nowIso.slice(0, 10);
+      const topupId = makeId('top');
+      const topupNumber = `DEP-${todayYmd.replace(/-/g, '')}-${String(depositTopups.length + 1).padStart(3, '0')}`;
+
+      setDepositAccounts((prev) =>
+        prev.map((d) =>
+          d.id === depAcc.id ? { ...d, balance: roundCurrency(d.balance + nominal) } : d
+        )
+      );
+      setCashAccounts((prev) =>
+        prev.map((c) =>
+          c.id === cashAcc.id ? { ...c, balance: roundCurrency(c.balance - totalOut) } : c
+        )
+      );
+
+      setDepositTopups((prev) => [
+        {
+          id: topupId,
+          topupNumber,
+          depositAccountId: depAcc.id,
+          depositAccountName: `${depAcc.provider} — ${depAcc.accountName}`,
+          cashAccountId: cashAcc.id,
+          cashAccountName: cashAcc.name,
+          nominal,
+          adminFee,
+          totalKasOut: totalOut,
+          notes: input.notes?.trim() || '',
+          createdBy: user.fullName,
+          createdAt: nowIso,
+        },
+        ...prev,
+      ]);
+
+      if (adminFee > 0) {
+        setExpenses((prev) => [
+          {
+            id: makeId('exp'),
+            expenseCode: `ADM-${topupNumber}`,
+            entryType: 'ADMIN_BANK',
+            description: `Biaya Admin Top Up ${depAcc.provider} (${topupNumber})`,
+            cashAccountId: cashAcc.id,
+            cashAccountName: cashAcc.name,
+            amount: adminFee,
+            entryDate: todayYmd,
+            createdBy: user.fullName,
+            createdAt: nowIso,
+          },
+          ...prev,
+        ]);
+      }
+
+      const gl = buildDepositTopupJournalLines({
+        idPrefix: topupId,
+        depositLabel: `${depAcc.provider} · ${depAcc.accountName}`,
+        nominal,
+        adminFee,
+        cashAccount: cashAcc,
+      });
+
+      setJournalEntries((prev) => [
+        {
+          id: makeId('je'),
+          entryDate: todayYmd,
+          referenceType: 'DEPOSIT_TOPUP',
+          referenceId: topupId,
+          referenceNumber: topupNumber,
+          description: `Top Up Deposit ${depAcc.accountName} Rp${nominal.toLocaleString('id-ID')} + Admin Rp${adminFee.toLocaleString('id-ID')}`,
+          totalDebit: gl.totalDebit,
+          totalCredit: gl.totalCredit,
+          lines: gl.lines,
+          createdBy: user.fullName,
+          createdAt: nowIso,
+        },
+        ...prev,
+      ]);
+
+      appendLocalAudit(
+        'Pembelian',
+        'TOPUP_DEPOSIT',
+        `${topupNumber} · ${depAcc.accountName} +Rp${nominal.toLocaleString('id-ID')}`
+      );
+      return {
+        ok: true,
+        message: `Top up ${depAcc.accountName} sebesar Rp${nominal.toLocaleString('id-ID')} berhasil diproses.`,
+      };
+    }
+
+    const { error } = await supabaseClient.rpc('emura_post_deposit_topup', {
+      p_deposit_account_id: depAcc.id,
+      p_cash_account_id: cashAcc.id,
+      p_nominal: nominal,
+      p_admin_fee: adminFee,
+      p_notes: input.notes?.trim() || null,
+    });
+    if (error) {
+      return {
+        ok: false,
+        message: `Gagal memproses top up deposit: ${error.message}. Pastikan migrasi 0007 sudah dijalankan.`,
+      };
+    }
+    await refreshAll();
+    return {
+      ok: true,
+      message: `Top up ${depAcc.accountName} sebesar Rp${nominal.toLocaleString('id-ID')} berhasil disimpan.`,
+    };
+  };
+
+  // --- MUTASI INTERNAL KAS ---
+  const submitInternalTransfer = async (input: InternalTransferInput): Promise<MutationResult> => {
+    if (!user || !canAccessModule('akuntansi')) {
+      return { ok: false, message: 'Akun Anda tidak memiliki izin melakukan mutasi kas.' };
+    }
+    if (input.fromCashAccountId === input.toCashAccountId) {
+      return { ok: false, message: 'Rekening sumber dan rekening tujuan tidak boleh sama.' };
+    }
+    const fromAcc = cashAccounts.find((c) => c.id === input.fromCashAccountId);
+    const toAcc = cashAccounts.find((c) => c.id === input.toCashAccountId);
+    const amount = roundCurrency(Math.max(0, Number(input.amount) || 0));
+
+    if (!fromAcc || !toAcc) {
+      return { ok: false, message: 'Pilih rekening sumber dan rekening tujuan.' };
+    }
+    if (amount <= 0) {
+      return { ok: false, message: 'Nominal mutasi harus lebih dari Rp0.' };
+    }
+    if (fromAcc.balance < amount) {
+      return {
+        ok: false,
+        message: `Saldo ${fromAcc.name} tidak mencukupi untuk mutasi Rp${amount.toLocaleString('id-ID')}.`,
+      };
+    }
+
+    if (isDemoMode || !supabaseClient) {
+      const nowIso = new Date().toISOString();
+      const todayYmd = nowIso.slice(0, 10);
+      const refId = makeId('trf');
+      const refNo = `TRF-${todayYmd.replace(/-/g, '')}-${String(journalEntries.length + 1).padStart(3, '0')}`;
+
+      setCashAccounts((prev) =>
+        prev.map((c) => {
+          if (c.id === fromAcc.id) return { ...c, balance: roundCurrency(c.balance - amount) };
+          if (c.id === toAcc.id) return { ...c, balance: roundCurrency(c.balance + amount) };
+          return c;
+        })
+      );
+
+      const gl = buildInternalTransferJournalLines({
+        idPrefix: refId,
+        amount,
+        fromCashAccount: fromAcc,
+        toCashAccount: toAcc,
+      });
+
+      setJournalEntries((prev) => [
+        {
+          id: makeId('je'),
+          entryDate: todayYmd,
+          referenceType: 'INTERNAL_TRANSFER',
+          referenceId: refId,
+          referenceNumber: refNo,
+          description: `Mutasi Internal: ${fromAcc.name} → ${toAcc.name}${input.notes ? ` (${input.notes.trim()})` : ''}`,
+          totalDebit: gl.totalDebit,
+          totalCredit: gl.totalCredit,
+          lines: gl.lines,
+          createdBy: user.fullName,
+          createdAt: nowIso,
+        },
+        ...prev,
+      ]);
+
+      appendLocalAudit(
+        'Akuntansi',
+        'INTERNAL_TRANSFER',
+        `Mutasi ${fromAcc.name} → ${toAcc.name} sebesar Rp${amount.toLocaleString('id-ID')}`
+      );
+      return {
+        ok: true,
+        message: `Mutasi Rp${amount.toLocaleString('id-ID')} dari ${fromAcc.name} ke ${toAcc.name} berhasil dicatat.`,
+      };
+    }
+
+    const { error } = await supabaseClient.rpc('emura_post_internal_transfer', {
+      p_from_cash_account_id: fromAcc.id,
+      p_to_cash_account_id: toAcc.id,
+      p_amount: amount,
+      p_notes: input.notes?.trim() || null,
+    });
+    if (error) {
+      return { ok: false, message: `Gagal mencatat mutasi kas: ${error.message}` };
+    }
+    await refreshAll();
+    return {
+      ok: true,
+      message: `Mutasi Rp${amount.toLocaleString('id-ID')} dari ${fromAcc.name} ke ${toAcc.name} berhasil disimpan.`,
+    };
+  };
+
+  // --- KATEGORI BIAYA CUSTOM & CATAT BIAYA OPERASIONAL / PRIVE / MODAL ---
+  const addCustomExpenseCategory = async (
+    input: CustomExpenseCategoryInput
+  ): Promise<MutationResult> => {
+    if (!user || !canAccessModule('akuntansi')) {
+      return {
+        ok: false,
+        message: 'Akses ditolak: akun Anda tidak memiliki izin menambah kategori biaya.',
+      };
+    }
+    const cleanCode = makeCode(input.code, 'BY').slice(0, 24);
+    const cleanName = input.name.trim();
+    const cleanAcc = input.accountCode.trim() || '6109';
+    if (!cleanName) {
+      return { ok: false, message: 'Nama kategori biaya custom wajib diisi.' };
+    }
+
+    if (isDemoMode || !supabaseClient) {
+      const existing = customExpenseCategories.find((c) => c.code === cleanCode);
+      if (existing) {
+        setCustomExpenseCategories((prev) =>
+          prev.map((c) =>
+            c.id === existing.id ? { ...c, name: cleanName, accountCode: cleanAcc, isActive: true } : c
+          )
+        );
+      } else {
+        setCustomExpenseCategories((prev) => [
+          ...prev,
+          {
+            id: makeId('cexp'),
+            code: cleanCode,
+            name: cleanName,
+            accountCode: cleanAcc,
+            isActive: true,
+            createdAt: new Date().toISOString(),
+          },
+        ]);
+      }
+      appendLocalAudit('Akuntansi', 'CREATE_CUSTOM_EXPENSE_CATEGORY', `${cleanCode} · ${cleanName}`);
+      return { ok: true, message: `Kategori biaya "${cleanName}" (${cleanAcc}) berhasil disimpan.` };
+    }
+
+    const { error } = await supabaseClient.rpc('emura_upsert_custom_expense_category', {
+      p_code: cleanCode,
+      p_name: cleanName,
+      p_account_code: cleanAcc,
+    });
+    if (error) {
+      return { ok: false, message: `Gagal menyimpan kategori biaya custom: ${error.message}` };
+    }
+    await refreshAll();
+    return { ok: true, message: `Kategori biaya "${cleanName}" berhasil disimpan ke Supabase.` };
+  };
+
+  const submitExpense = async (input: ExpenseInput): Promise<MutationResult> => {
+    if (!user || !canAccessModule('akuntansi')) {
+      return { ok: false, message: 'Hanya akun dengan akses Akuntansi yang dapat mencatat biaya/modal.' };
+    }
+    const cashAcc = cashAccounts.find((c) => c.id === input.cashAccountId);
+    const amount = roundCurrency(Math.max(0, Number(input.amount) || 0));
+    const desc = input.description.trim();
+    const customCat =
+      input.entryType === 'CUSTOM' && input.customCategoryId
+        ? customExpenseCategories.find((c) => c.id === input.customCategoryId)
+        : undefined;
+
+    if (!cashAcc) return { ok: false, message: 'Pilih rekening KAS terkait.' };
+    if (!desc) return { ok: false, message: 'Keterangan transaksi wajib diisi.' };
+    if (input.entryType === 'CUSTOM' && !customCat) {
+      return { ok: false, message: 'Pilih kategori biaya custom terlebih dahulu.' };
+    }
+    if (amount <= 0) return { ok: false, message: 'Nominal transaksi harus lebih dari Rp0.' };
+    if (input.entryType !== 'MODAL' && cashAcc.balance < amount) {
+      return {
+        ok: false,
+        message: `Saldo ${cashAcc.name} tidak mencukupi untuk pengeluaran Rp${amount.toLocaleString('id-ID')}.`,
+      };
+    }
+
+    if (isDemoMode || !supabaseClient) {
+      const nowIso = new Date().toISOString();
+      const entryDate = input.entryDate || nowIso.slice(0, 10);
+      const expId = makeId('exp');
+      const codePrefix =
+        input.entryType === 'MODAL'
+          ? 'MDL'
+          : input.entryType === 'PRIVE'
+          ? 'PRV'
+          : input.entryType === 'CUSTOM'
+          ? 'BYC'
+          : 'BOP';
+      const expCode = `${codePrefix}-${entryDate.replace(/-/g, '')}-${String(expenses.length + 1).padStart(3, '0')}`;
+
+      setCashAccounts((prev) =>
+        prev.map((c) =>
+          c.id === cashAcc.id
+            ? {
+                ...c,
+                balance: roundCurrency(
+                  input.entryType === 'MODAL' ? c.balance + amount : c.balance - amount
+                ),
+              }
+            : c
+        )
+      );
+
+      setExpenses((prev) => [
+        {
+          id: expId,
+          expenseCode: expCode,
+          entryType: input.entryType,
+          customCategoryId: customCat?.id ?? null,
+          customCategoryName: customCat?.name,
+          accountCode: customCat?.accountCode,
+          description: desc,
+          cashAccountId: cashAcc.id,
+          cashAccountName: cashAcc.name,
+          amount,
+          entryDate,
+          createdBy: user.fullName,
+          createdAt: nowIso,
+        },
+        ...prev,
+      ]);
+
+      const gl = buildExpenseOrCapitalJournalLines({
+        idPrefix: expId,
+        entryType: input.entryType,
+        description: desc,
+        amount,
+        cashAccount: cashAcc,
+        customAccountCode: customCat?.accountCode,
+        customCategoryName: customCat?.name,
+      });
+
+      setJournalEntries((prev) => [
+        {
+          id: makeId('je'),
+          entryDate,
+          referenceType: input.entryType === 'MODAL' || input.entryType === 'PRIVE' ? 'CAPITAL' : 'EXPENSE',
+          referenceId: expId,
+          referenceNumber: expCode,
+          description: `${customCat ? customCat.name : input.entryType}: ${desc} (${cashAcc.name})`,
+          totalDebit: gl.totalDebit,
+          totalCredit: gl.totalCredit,
+          lines: gl.lines,
+          createdBy: user.fullName,
+          createdAt: nowIso,
+        },
+        ...prev,
+      ]);
+
+      appendLocalAudit('Akuntansi', `RECORD_${input.entryType}`, `${expCode} · ${desc} · Rp${amount.toLocaleString('id-ID')}`);
+      return {
+        ok: true,
+        message: `Catatan ${expCode} (${desc}) berhasil disimpan dan dijurnal ke GL.`,
+      };
+    }
+
+    const { error } = await supabaseClient.rpc('emura_post_expense', {
+      p_entry_type: input.entryType,
+      p_description: desc,
+      p_cash_account_id: cashAcc.id,
+      p_amount: amount,
+      p_entry_date: input.entryDate,
+      p_custom_category_id: customCat?.id ?? null,
+    });
+    if (error) {
+      return { ok: false, message: `Gagal mencatat transaksi kas: ${error.message}` };
+    }
+    await refreshAll();
+    return { ok: true, message: `Catatan ${desc} berhasil disimpan ke Supabase dan dijurnal ke GL.` };
+  };
+
+  // --- TERIMA PEMBAYARAN PIUTANG PELANGGAN (AR) ---
+  const submitCustomerPayment = async (input: CustomerPaymentInput): Promise<MutationResult> => {
+    if (!user || (!canAccessModule('pelanggan') && !canAccessModule('akuntansi'))) {
+      return { ok: false, message: 'Akses ditolak untuk menerima pembayaran piutang pelanggan.' };
+    }
+    const customer = customers.find((c) => c.id === input.customerId);
+    const cashAcc = cashAccounts.find((c) => c.id === input.cashAccountId);
+    const amount = roundCurrency(Math.max(0, Number(input.amount) || 0));
+
+    if (!customer) return { ok: false, message: 'Pilih pelanggan terlebih dahulu.' };
+    if (!cashAcc) return { ok: false, message: 'Pilih rekening KAS penerima dana.' };
+    if (amount <= 0) return { ok: false, message: 'Nominal pembayaran harus lebih dari Rp0.' };
+    if (amount > customer.receivableBalance) {
+      return {
+        ok: false,
+        message: `Nominal melebihi sisa piutang ${customer.name} (Rp${customer.receivableBalance.toLocaleString('id-ID')}).`,
+      };
+    }
+
+    if (isDemoMode || !supabaseClient) {
+      const nowIso = new Date().toISOString();
+      const payDate = input.paymentDate || nowIso.slice(0, 10);
+      const payId = makeId('arp');
+      const payNo = `AR-${payDate.replace(/-/g, '')}-${String(customerPayments.length + 1).padStart(3, '0')}`;
+      const pointsEarned = Math.floor(amount / 10_000);
+
+      setCashAccounts((prev) =>
+        prev.map((c) =>
+          c.id === cashAcc.id ? { ...c, balance: roundCurrency(c.balance + amount) } : c
+        )
+      );
+      setCustomers((prev) =>
+        prev.map((c) =>
+          c.id === customer.id
+            ? {
+                ...c,
+                totalPaid: roundCurrency(c.totalPaid + amount),
+                receivableBalance: roundCurrency(Math.max(0, c.receivableBalance - amount)),
+                pointsBalance: c.pointsBalance + pointsEarned,
+              }
+            : c
+        )
+      );
+
+      setCustomerPayments((prev) => [
+        {
+          id: payId,
+          paymentNumber: payNo,
+          paymentDate: payDate,
+          customerId: customer.id,
+          customerName: customer.name,
+          cashAccountId: cashAcc.id,
+          cashAccountName: cashAcc.name,
+          amount,
+          pointsEarned,
+          notes: input.notes?.trim() || '',
+          createdBy: user.fullName,
+          createdAt: nowIso,
+        },
+        ...prev,
+      ]);
+
+      const gl = buildCustomerPaymentJournalLines({
+        idPrefix: payId,
+        amount,
+        customerName: customer.name,
+        cashAccount: cashAcc,
+      });
+
+      setJournalEntries((prev) => [
+        {
+          id: makeId('je'),
+          entryDate: payDate,
+          referenceType: 'AR_PAYMENT',
+          referenceId: payId,
+          referenceNumber: payNo,
+          description: `Terima Piutang ${customer.name} via ${cashAcc.name}`,
+          totalDebit: gl.totalDebit,
+          totalCredit: gl.totalCredit,
+          lines: gl.lines,
+          createdBy: user.fullName,
+          createdAt: nowIso,
+        },
+        ...prev,
+      ]);
+
+      appendLocalAudit(
+        'Pelanggan',
+        'RECEIVE_AR_PAYMENT',
+        `${payNo} · ${customer.name} · Rp${amount.toLocaleString('id-ID')} (+${pointsEarned} poin)`
+      );
+      return {
+        ok: true,
+        message: `Pembayaran piutang ${payNo} dari ${customer.name} berhasil dicatat (+${pointsEarned} poin).`,
+      };
+    }
+
+    const { data, error } = await supabaseClient.rpc('emura_post_customer_payment', {
+      p_customer_id: customer.id,
+      p_cash_account_id: cashAcc.id,
+      p_amount: amount,
+      p_payment_date: input.paymentDate || new Date().toISOString().slice(0, 10),
+      p_notes: input.notes?.trim() || null,
+    });
+    if (error) {
+      return { ok: false, message: `Gagal mencatat pelunasan piutang: ${error.message}` };
+    }
+    const payNo =
+      typeof data === 'object' && data !== null && 'payment_number' in data
+        ? String((data as Record<string, unknown>).payment_number)
+        : 'AR';
+    await refreshAll();
+    return { ok: true, message: `Pembayaran piutang ${payNo} berhasil disimpan ke Supabase.` };
+  };
+
+  // --- TUKAR POIN REWARD PELANGGAN (DISKON BELANJA & HADIAH BARANG) ---
+  const redeemCustomerReward = async (input: RewardRedemptionInput): Promise<MutationResult> => {
+    if (!user || !canAccessModule('pelanggan')) {
+      return { ok: false, message: 'Akses ditolak untuk menukar poin reward pelanggan.' };
+    }
+    const customer = customers.find((c) => c.id === input.customerId);
+    if (!customer) return { ok: false, message: 'Pilih pelanggan terlebih dahulu.' };
+    const pts = Math.floor(Number(input.pointsUsed) || 0);
+    if (pts <= 0) return { ok: false, message: 'Jumlah poin ditukar harus lebih dari 0.' };
+    if (customer.pointsBalance < pts) {
+      return {
+        ok: false,
+        message: `Saldo poin ${customer.name} tidak mencukupi (tersedia ${customer.pointsBalance}, diminta ${pts}).`,
+      };
+    }
+
+    let prizeProduct: ProductItem | undefined;
+    const prizeQty = Math.floor(Number(input.qty) || 0);
+    let discountAmount = roundCurrency(Math.max(0, Number(input.discountAmount) || 0));
+
+    if (input.rewardType === 'HADIAH_BARANG') {
+      prizeProduct = input.productId
+        ? products.find((p) => p.id === input.productId && p.productType === 'FISIK')
+        : undefined;
+      if (!prizeProduct || prizeQty <= 0) {
+        return { ok: false, message: 'Pilih barang hadiah fisik dan qty > 0.' };
+      }
+      const stocks = resolveProductStocks(prizeProduct);
+      if (stocks.stockToko < prizeQty) {
+        return {
+          ok: false,
+          message: `Stok Toko ${prizeProduct.name} tidak cukup untuk hadiah (tersedia ${stocks.stockToko}).`,
+        };
+      }
+      discountAmount = roundCurrency(prizeProduct.purchasePrice * prizeQty);
+    } else if (discountAmount <= 0) {
+      return { ok: false, message: 'Nominal voucher potongan belanja harus lebih dari Rp0.' };
+    }
+
+    if (isDemoMode || !supabaseClient) {
+      const nowIso = new Date().toISOString();
+      const todayYmd = nowIso.slice(0, 10);
+      const redId = makeId('rwd');
+      const redNo = `RWD-${todayYmd.replace(/-/g, '')}-${String(rewardRedemptions.length + 1).padStart(3, '0')}`;
+      const voucherCode =
+        input.rewardType === 'DISKON_TAGIHAN'
+          ? `VCR-${Math.random().toString(36).slice(2, 8).toUpperCase()}`
+          : undefined;
+
+      setCustomers((prev) =>
+        prev.map((c) =>
+          c.id === customer.id ? { ...c, pointsBalance: Math.max(0, c.pointsBalance - pts) } : c
+        )
+      );
+
+      if (input.rewardType === 'HADIAH_BARANG' && prizeProduct) {
+        setProducts((prev) =>
+          prev.map((p) => {
+            if (p.id !== prizeProduct!.id) return p;
+            const stocks = resolveProductStocks(p);
+            const nextToko = Math.max(0, stocks.stockToko - prizeQty);
+            return {
+              ...p,
+              stockToko: nextToko,
+              stockQty: roundCurrency(stocks.stockGudang + nextToko),
+            };
+          })
+        );
+
+        if (discountAmount > 0) {
+          const gl = buildRewardRedemptionJournalLines({
+            idPrefix: redId,
+            rewardType: 'HADIAH_BARANG',
+            customerName: customer.name,
+            amount: discountAmount,
+            itemName: prizeProduct.name,
+          });
+          setJournalEntries((prev) => [
+            {
+              id: makeId('je'),
+              entryDate: todayYmd,
+              referenceType: 'REWARD_REDEMPTION',
+              referenceId: redId,
+              referenceNumber: redNo,
+              description: `Tukar Poin Hadiah ${prizeProduct!.name} (${customer.name})`,
+              totalDebit: gl.totalDebit,
+              totalCredit: gl.totalCredit,
+              lines: gl.lines,
+              createdBy: user.fullName,
+              createdAt: nowIso,
+            },
+            ...prev,
+          ]);
+        }
+      }
+
+      setRewardRedemptions((prev) => [
+        {
+          id: redId,
+          redemptionNumber: redNo,
+          redemptionDate: todayYmd,
+          customerId: customer.id,
+          customerName: customer.name,
+          rewardType: input.rewardType,
+          pointsUsed: pts,
+          discountAmount,
+          voucherCode,
+          productId: prizeProduct?.id ?? null,
+          productSku: prizeProduct?.sku,
+          productName: prizeProduct?.name,
+          qty: input.rewardType === 'HADIAH_BARANG' ? prizeQty : 0,
+          isUsed: input.rewardType === 'HADIAH_BARANG',
+          notes: input.notes?.trim() || '',
+          createdBy: user.fullName,
+          createdAt: nowIso,
+        },
+        ...prev,
+      ]);
+
+      appendLocalAudit(
+        'Pelanggan',
+        'REDEEM_REWARD',
+        `${redNo} · ${customer.name} · ${pts} poin (${input.rewardType})`
+      );
+      return {
+        ok: true,
+        message:
+          input.rewardType === 'DISKON_TAGIHAN'
+            ? `Voucher ${voucherCode} senilai Rp${discountAmount.toLocaleString('id-ID')} siap dipakai di Kasir POS.`
+            : `Hadiah ${prizeProduct?.name} (${prizeQty}x) berhasil diserahkan dan memotong Stok Toko.`,
+      };
+    }
+
+    const { data, error } = await supabaseClient.rpc('emura_redeem_customer_reward', {
+      p_customer_id: customer.id,
+      p_reward_type: input.rewardType,
+      p_points_used: pts,
+      p_discount_amount: discountAmount,
+      p_product_id: prizeProduct?.id ?? null,
+      p_qty: prizeQty,
+      p_notes: input.notes?.trim() || null,
+    });
+    if (error) {
+      return { ok: false, message: `Gagal menukar poin reward: ${error.message}` };
+    }
+    const vcr =
+      typeof data === 'object' && data !== null && 'voucher_code' in data
+        ? (data as Record<string, unknown>).voucher_code
+        : null;
+    await refreshAll();
+    return {
+      ok: true,
+      message: vcr
+        ? `Voucher diskon ${String(vcr)} berhasil diterbitkan untuk transaksi POS.`
+        : 'Penukaran poin hadiah barang berhasil disimpan.',
+    };
+  };
+
+  // --- IMPOR DATA MASSAL (.XLSX / .CSV) ---
+  const importMasterBatch = async (result: ParsedImportResult): Promise<MutationResult> => {
+    if (!user || !canAccessModule('master')) {
+      return { ok: false, message: 'Akses ditolak untuk impor master data.' };
+    }
+    if (result.records.length === 0) {
+      return { ok: false, message: 'Tidak ada baris valid untuk diimpor.' };
+    }
+
+    let imported = 0;
+    let skipped = 0;
+
+    if (result.entity === 'barang') {
+      const existingSkus = new Set(products.map((p) => p.sku.toUpperCase()));
+      const createdList: ProductItem[] = [];
+      const newCategories: ProductCategoryRecord[] = [];
+      for (const rec of result.records) {
+        const sku = rec.sku.trim().toUpperCase();
+        if (existingSkus.has(sku)) {
+          skipped += 1;
+          continue;
+        }
+        existingSkus.add(sku);
+        const allCats = [...productCategories, ...newCategories];
+        const matchedCat = findCanonicalCategory(
+          allCats,
+          rec.categoryCode,
+          rec.categoryName,
+          rec.productType
+        );
+        const catCode = matchedCat?.code ?? (normalizeCategoryCode(rec.categoryCode) || (rec.productType === 'SALDO_DIGITAL' ? 'SLD' : 'UMM'));
+        const catName = matchedCat?.name ?? (rec.categoryName.trim() || catCode);
+        const recJenis = rec.jenisProduk?.trim() || undefined;
+        if (!matchedCat && (isDemoMode || !supabaseClient || !user.tenantId)) {
+          newCategories.push({
+            id: makeId('cat'),
+            code: catCode,
+            name: catName,
+            jenisProduk: recJenis,
+            productType: rec.productType,
+            lifecycleType: resolveProductLifecycleType(catCode, catName, rec.productType),
+            isActive: true,
+          });
+        }
+        if (recJenis && (isDemoMode || !supabaseClient || !user.tenantId)) {
+          registerLocalProductKind(recJenis, rec.productType);
+        }
+
+        const matchedDeposit =
+          rec.productType === 'SALDO_DIGITAL'
+            ? (rec.depositAccountName
+                ? depositAccounts.find(
+                    (d) =>
+                      d.code.toUpperCase() === rec.depositAccountName?.trim().toUpperCase() ||
+                      d.accountName.toLowerCase() === rec.depositAccountName?.trim().toLowerCase()
+                  )
+                : undefined) ?? depositAccounts.find((d) => d.isActive !== false)
+            : undefined;
+
+        if (isDemoMode || !supabaseClient || !user.tenantId) {
+          createdList.push({
+            id: makeId('prd'),
+            ...rec,
+            sku,
+            jenisProduk: recJenis,
+            categoryCode: catCode,
+            categoryName: catName,
+            depositAccountId: matchedDeposit?.id ?? null,
+            depositAccountName: matchedDeposit?.accountName,
+            soldQty: 0,
+            soldRevenue: 0,
+          });
+          imported += 1;
+        } else {
+          const res = await addProduct({
+            sku,
+            barcode: rec.barcode,
+            name: rec.name,
+            jenisProduk: recJenis,
+            productType: rec.productType,
+            categoryCode: catCode,
+            categoryName: catName,
+            depositAccountId: matchedDeposit?.id ?? null,
+            depositAccountName: matchedDeposit?.accountName,
+            brandName: rec.brandName,
+            unitName: rec.unitName,
+            supplierName: rec.supplierName,
+            purchasePrice: rec.purchasePrice,
+            sellingPrice: rec.sellingPrice,
+            stockQty: rec.stockQty,
+            stockGudang: rec.stockGudang,
+            stockToko: rec.stockToko,
+            minimumStock: rec.minimumStock,
+            rackLocation: rec.rackLocation,
+            expiryDate: rec.expiryDate,
+            warrantyMonths: rec.warrantyMonths,
+            isActive: rec.isActive,
+          });
+          if (res.ok) imported += 1;
+          else skipped += 1;
+        }
+      }
+      if (newCategories.length > 0) {
+        setProductCategories((prev) => [...prev, ...newCategories]);
+      }
+      if (createdList.length > 0) {
+        setProducts((prev) => [...createdList, ...prev]);
+      }
+    } else if (result.entity === 'deposit') {
+      const existingCodes = new Set(depositAccounts.map((d) => d.code.toUpperCase()));
+      const createdList: DepositAccount[] = [];
+      for (const rec of result.records) {
+        const code = rec.code.trim().toUpperCase();
+        if (existingCodes.has(code)) {
+          skipped += 1;
+          continue;
+        }
+        existingCodes.add(code);
+        if (isDemoMode || !supabaseClient || !user.tenantId) {
+          createdList.push({ id: makeId('dep'), ...rec, code });
+          imported += 1;
+        } else {
+          const res = await addDepositAccount({
+            code,
+            provider: rec.provider,
+            accountName: rec.accountName,
+            balance: rec.balance,
+            isActive: rec.isActive ?? true,
+          });
+          if (res.ok) imported += 1;
+          else skipped += 1;
+        }
+      }
+      if (createdList.length > 0) setDepositAccounts((prev) => [...createdList, ...prev]);
+    } else if (result.entity === 'kas') {
+      const existingCodes = new Set(cashAccounts.map((c) => c.code.toUpperCase()));
+      const createdList: CashAccount[] = [];
+      for (const rec of result.records) {
+        const code = rec.code.trim().toUpperCase();
+        if (existingCodes.has(code)) {
+          skipped += 1;
+          continue;
+        }
+        existingCodes.add(code);
+        if (isDemoMode || !supabaseClient || !user.tenantId) {
+          createdList.push({ id: makeId('kas'), ...rec, code });
+          imported += 1;
+        } else {
+          const res = await addCashAccount({
+            code,
+            name: rec.name,
+            type: rec.type,
+            balance: rec.balance,
+            isActive: rec.isActive ?? true,
+          });
+          if (res.ok) imported += 1;
+          else skipped += 1;
+        }
+      }
+      if (createdList.length > 0) setCashAccounts((prev) => [...createdList, ...prev]);
+    } else if (result.entity === 'supplier') {
+      const existingCodes = new Set(suppliers.map((s) => s.code.toUpperCase()));
+      const createdList: SupplierRecord[] = [];
+      for (const rec of result.records) {
+        const code = rec.code.trim().toUpperCase();
+        if (existingCodes.has(code)) {
+          skipped += 1;
+          continue;
+        }
+        existingCodes.add(code);
+        if (isDemoMode || !supabaseClient || !user.tenantId) {
+          createdList.push({ id: makeId('sup'), ...rec, code });
+          imported += 1;
+        } else {
+          const res = await addSupplier({ ...rec, code });
+          if (res.ok) imported += 1;
+          else skipped += 1;
+        }
+      }
+      if (createdList.length > 0) setSuppliers((prev) => [...createdList, ...prev]);
+    } else if (result.entity === 'pelanggan') {
+      const existingCodes = new Set(customers.map((c) => c.code.toUpperCase()));
+      const createdList: CustomerRecord[] = [];
+      for (const rec of result.records) {
+        const code = rec.code.trim().toUpperCase();
+        if (existingCodes.has(code)) {
+          skipped += 1;
+          continue;
+        }
+        existingCodes.add(code);
+        if (isDemoMode || !supabaseClient || !user.tenantId) {
+          createdList.push({
+            id: makeId('cust'),
+            ...rec,
+            code,
+            invoiceCount: 0,
+            totalBilled: 0,
+            totalPaid: 0,
+          });
+          imported += 1;
+        } else {
+          const res = await addCustomer({
+            code,
+            name: rec.name,
+            phone: rec.phone,
+            level: rec.level,
+            customDiscountPercent: rec.customDiscountPercent,
+            consentGranted: rec.consentGranted,
+            isActive: rec.isActive ?? true,
+          });
+          if (res.ok) imported += 1;
+          else skipped += 1;
+        }
+      }
+      if (createdList.length > 0) setCustomers((prev) => [...createdList, ...prev]);
+    }
+
+    if (isDemoMode || !supabaseClient) {
+      appendLocalAudit(
+        'Master Data',
+        'BULK_IMPORT',
+        `Impor ${result.entity}: ${imported} berhasil, ${skipped} dilewati`
+      );
+    }
+
+    return {
+      ok: imported > 0,
+      message: `Impor ${result.entity} selesai: ${imported} baris berhasil masuk${skipped > 0 ? `, ${skipped} duplikat/gagal dilewati` : ''}.`,
+    };
+  };
+
+  // --- CEKLIST HAK AKSES PER AKUN ---
+  const saveUserPermissionOverride = async (
+    userId: string,
+    moduleAccess: Partial<Record<ModuleId, boolean>>,
+    sensitiveFinanceAllowed: boolean | null,
+    resetToDefault = false
+  ): Promise<MutationResult> => {
+    if (!user || !canResetMasterData(user.role)) {
+      return { ok: false, message: 'Hanya MASTER atau OWNER yang dapat mengatur ceklist hak akses.' };
+    }
+    const target = appUsers.find((u) => u.id === userId);
+    if (!target) return { ok: false, message: 'Akun pengguna tidak ditemukan.' };
+    if (!resetToDefault && target.role === 'MASTER' && moduleAccess.pengaturan === false) {
+      return { ok: false, message: 'Akun MASTER tidak boleh menutup akses Pengaturan.' };
+    }
+
+    if (isDemoMode || !supabaseClient) {
+      const nowIso = new Date().toISOString();
+      if (resetToDefault) {
+        setPermissionOverrides((prev) => prev.filter((o) => o.userId !== userId));
+      } else {
+        setPermissionOverrides((prev) => {
+          const filtered = prev.filter((o) => o.userId !== userId);
+          return [
+            ...filtered,
+            {
+              userId,
+              moduleAccess,
+              sensitiveFinanceAllowed,
+              updatedAt: nowIso,
+              updatedBy: user.fullName,
+            },
+          ];
+        });
+      }
+      appendLocalAudit(
+        'Pengaturan',
+        'UPDATE_USER_ACL',
+        resetToDefault
+          ? `Reset hak akses ${target.fullName} ke default peran ${target.role}`
+          : `Perbarui ceklist hak akses untuk ${target.fullName}`
+      );
+      return {
+        ok: true,
+        message: resetToDefault
+          ? `Hak akses ${target.fullName} dikembalikan ke default peran ${target.role}.`
+          : `Ceklist hak akses ${target.fullName} berhasil disimpan.`,
+      };
+    }
+
+    const { error } = await supabaseClient.rpc('emura_save_user_permission_override', {
+      p_user_id: userId,
+      p_module_access: moduleAccess,
+      p_sensitive_finance_allowed: sensitiveFinanceAllowed,
+      p_reset_to_default: resetToDefault,
+    });
+    if (error) {
+      return { ok: false, message: `Gagal menyimpan hak akses: ${error.message}` };
+    }
+    await refreshAll();
+    return {
+      ok: true,
+      message: resetToDefault
+        ? `Hak akses ${target.fullName} dikembalikan ke default peran ${target.role}.`
+        : `Ceklist hak akses ${target.fullName} berhasil disimpan ke Supabase.`,
+    };
+  };
+
+  // --- BACKUP & RESTORE JSON LOKAL (HEMAT STORAGE SUPABASE) ---
+  const exportFullBackup = useCallback((): EmuraBackupPayload => {
+    return buildBackupPayload({
+      exportedBy: user?.fullName ?? 'Sistem',
+      tenantName: user?.tenantName ?? 'EMURA Ritel',
+      data: {
+        productKinds,
+        productCategories,
+        products,
+        cashAccounts,
+        depositAccounts,
+        suppliers,
+        customers,
+        discountRules,
+        discountCodes,
+        customExpenseCategories,
+        salesTransactions,
+        purchases,
+        stockTransfers,
+        expenses,
+        depositTopups,
+        customerPayments,
+        rewardRedemptions,
+        journalEntries,
+        permissionOverrides,
+      },
+    });
+  }, [
+    user,
+    productKinds,
+    productCategories,
+    products,
+    cashAccounts,
+    depositAccounts,
+    suppliers,
+    customers,
+    discountRules,
+    discountCodes,
+    customExpenseCategories,
+    salesTransactions,
+    purchases,
+    stockTransfers,
+    expenses,
+    depositTopups,
+    customerPayments,
+    rewardRedemptions,
+    journalEntries,
+    permissionOverrides,
+  ]);
+
+  const restoreFullBackupJson = async (payload: EmuraBackupPayload): Promise<MutationResult> => {
+    if (!user || !canResetMasterData(user.role)) {
+      return { ok: false, message: 'Hanya MASTER atau OWNER yang dapat memulihkan backup data.' };
+    }
+    if (payload.format !== 'emura-backup-v2') {
+      return { ok: false, message: 'Format snapshot backup tidak sesuai (wajib emura-backup-v2).' };
+    }
+
+    if (isDemoMode || !supabaseClient) {
+      const d = payload.data;
+      setProductKinds(Array.isArray(d.productKinds) ? d.productKinds : []);
+      if (Array.isArray(d.productCategories)) {
+        setProductCategories(d.productCategories);
+      } else {
+        const derivedCats: ProductCategoryRecord[] = [];
+        for (const p of d.products) {
+          if (!findCanonicalCategory(derivedCats, p.categoryCode, p.categoryName, p.productType)) {
+            derivedCats.push({
+              id: makeId('cat'),
+              code: normalizeCategoryCode(p.categoryCode) || 'UMM',
+              name: p.categoryName || 'Umum',
+              jenisProduk: p.jenisProduk,
+              productType: p.productType,
+              lifecycleType: resolveProductLifecycleType(p.categoryCode, p.categoryName, p.productType),
+              isActive: true,
+            });
+          }
+        }
+        setProductCategories(derivedCats);
+      }
+      setProducts(d.products);
+      setCashAccounts(d.cashAccounts);
+      setDepositAccounts(d.depositAccounts);
+      setSuppliers(d.suppliers);
+      setCustomers(d.customers);
+      setDiscountRules(d.discountRules);
+      setDiscountCodes(Array.isArray(d.discountCodes) ? d.discountCodes : []);
+      setCustomExpenseCategories(d.customExpenseCategories);
+      setSalesTransactions(d.salesTransactions);
+      setSalesRows(
+        d.salesTransactions.map((tx) => ({
+          id: tx.id,
+          createdAt: tx.createdAt,
+          grandTotal: tx.grandTotal,
+          cogsTotal: tx.cogsTotal,
+          hasDigitalItem: tx.items.some((i) => i.productType === 'SALDO_DIGITAL'),
+          digitalAmount: tx.items
+            .filter((i) => i.productType === 'SALDO_DIGITAL')
+            .reduce((s, i) => s + i.lineTotal, 0),
+          physicalAmount: tx.items
+            .filter((i) => i.productType === 'FISIK')
+            .reduce((s, i) => s + i.lineTotal, 0),
+          cashierId: tx.cashierId,
+          cashierName: tx.cashierName,
+        }))
+      );
+      setPurchases(d.purchases);
+      setStockTransfers(d.stockTransfers);
+      setExpenses(d.expenses);
+      setDepositTopups(d.depositTopups);
+      setCustomerPayments(d.customerPayments);
+      setRewardRedemptions(d.rewardRedemptions);
+      setJournalEntries(d.journalEntries);
+      setPermissionOverrides(d.permissionOverrides);
+      appendLocalAudit(
+        'Pengaturan',
+        'RESTORE_JSON_BACKUP',
+        `Restore snapshot ${payload.exportedAt.slice(0, 10)} (${d.products.length} SKU, ${d.customers.length} pelanggan)`
+      );
+      return {
+        ok: true,
+        message: `Backup ${payload.exportedAt.slice(0, 10)} berhasil dipulihkan (${d.products.length} SKU, ${d.salesTransactions.length} nota).`,
+      };
+    }
+
+    const { error } = await supabaseClient.rpc('emura_restore_full_backup', {
+      p_snapshot: payload,
+    });
+    if (error) {
+      return { ok: false, message: `Gagal restore backup ke Supabase: ${error.message}` };
+    }
+    await refreshAll();
+    return { ok: true, message: 'Data snapshot JSON berhasil dipulihkan ke Supabase.' };
+  };
+
+  const value = useMemo<EmuraDataContextValue>(
+    () => ({
+      productKinds,
+      productCategories,
+      products,
+      depositAccounts,
+      cashAccounts,
+      suppliers,
+      customers,
+      discountRules,
+      discountCodes,
+      appUsers,
+      auditLogs,
+      salesRows,
+      salesTransactions,
+      purchases,
+      stockTransfers,
+      customExpenseCategories,
+      customerPayments,
+      rewardRedemptions,
+      permissionOverrides,
+      currentUserOverride,
+      journalEntries,
+      expenses,
+      depositTopups,
+      isLoading,
+      syncNotice,
+      refreshAll,
+      canAccessModule,
+      canViewSensitiveFinance,
+      getUserEffectivePermissions,
+      addProductKind,
+      deleteProductKind,
+      addProductCategory,
+      updateProductCategory,
+      deleteProductCategory,
+      addProduct,
+      updateProduct,
+      deleteProduct,
+      addDepositAccount,
+      updateDepositAccount,
+      deleteDepositAccount,
+      addCashAccount,
+      updateCashAccount,
+      deleteCashAccount,
+      addSupplier,
+      updateSupplier,
+      deleteSupplier,
+      addCustomer,
+      updateCustomer,
+      deleteCustomer,
+      addDiscountRule,
+      updateDiscountRule,
+      deleteDiscountRule,
+      addDiscountCode,
+      updateDiscountCode,
+      deleteDiscountCode,
+      addAppUser,
+      updateAppUser,
+      deleteAppUser,
+      resetTransactionsOnly,
+      resetAllMasterData,
+      submitPosSale,
+      submitPurchase,
+      submitStockTransfer,
+      payPurchaseDebt,
+      submitDepositTopup,
+      submitInternalTransfer,
+      addCustomExpenseCategory,
+      submitExpense,
+      submitCustomerPayment,
+      redeemCustomerReward,
+      importMasterBatch,
+      saveUserPermissionOverride,
+      exportFullBackup,
+      restoreFullBackupJson,
+    }),
+    [
+      productKinds,
+      productCategories,
+      products,
+      depositAccounts,
+      cashAccounts,
+      suppliers,
+      customers,
+      discountRules,
+      discountCodes,
+      appUsers,
+      auditLogs,
+      salesRows,
+      salesTransactions,
+      purchases,
+      stockTransfers,
+      customExpenseCategories,
+      customerPayments,
+      rewardRedemptions,
+      permissionOverrides,
+      currentUserOverride,
+      journalEntries,
+      expenses,
+      depositTopups,
+      isLoading,
+      syncNotice,
+      refreshAll,
+      canAccessModule,
+      canViewSensitiveFinance,
+      getUserEffectivePermissions,
+      exportFullBackup,
+    ]
+  );
+
+  return <EmuraDataContext.Provider value={value}>{children}</EmuraDataContext.Provider>;
+}
+
+export function useEmuraData() {
+  const ctx = useContext(EmuraDataContext);
+  if (!ctx) {
+    throw new Error('useEmuraData harus digunakan di dalam EmuraDataProvider');
+  }
+  return ctx;
+}
+

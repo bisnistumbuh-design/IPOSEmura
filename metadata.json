@@ -1,0 +1,6 @@
+{
+  "name": "EMURA APP — Retail & Finance Management",
+  "description": "Platform operasional ritel Indonesia untuk penjualan POS multi-produk, pembelian barang & deposit, kas, piutang/utang, akuntansi, loyalitas, dan pelaporan berbasis Supabase & Netlify.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

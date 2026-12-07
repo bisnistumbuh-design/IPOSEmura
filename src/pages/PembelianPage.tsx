@@ -1,0 +1,1615 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  ArrowRightLeft,
+  CalendarClock,
+  CheckCircle2,
+  Plus,
+  ShieldCheck,
+  Trash2,
+  Wallet,
+} from 'lucide-react';
+import { Link } from 'react-router-dom';
+import { AccessDeniedView } from '../components/AccessDeniedView';
+import { useAuth } from '../context/AuthContext';
+import { useEmuraData } from '../context/EmuraDataContext';
+import type { PurchasePaymentMethod, StockLocation } from '../types/emura';
+import { formatJakartaDateTime, formatNumberId, formatRupiah } from '../utils/formatters';
+import {
+  buildDepositTopupJournalLines,
+  buildPurchaseJournalLines,
+  calculatePurchaseSummary,
+  computeWarrantyUntil,
+  getExpiryStatus,
+  resolveProductLifecycleType,
+  resolveProductStocks,
+} from '../utils/purchaseAndAccounting';
+import {
+  canManageFinanceAccounts,
+  canPerformAction,
+  canViewFullCashAccounts,
+} from '../utils/rbac';
+
+interface PurchaseDraftLine {
+  rowKey: string;
+  productId: string;
+  qty: string;
+  unitCost: string;
+  expiryDate: string;
+  warrantyMonths: string;
+}
+
+interface TransferDraftLine {
+  rowKey: string;
+  productId: string;
+  qty: string;
+}
+
+function getTodayLocalYmd(): string {
+  const now = new Date();
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(
+    now.getDate()
+  ).padStart(2, '0')}`;
+}
+
+function createDraftKey(): string {
+  return `row-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+}
+
+export function PembelianPage() {
+  const { user } = useAuth();
+  const {
+    suppliers,
+    cashAccounts,
+    depositAccounts,
+    products,
+    productCategories,
+    purchases,
+    stockTransfers,
+    depositTopups,
+    currentUserOverride,
+    canAccessModule,
+    canViewSensitiveFinance,
+    submitPurchase,
+    submitStockTransfer,
+    payPurchaseDebt,
+    submitDepositTopup,
+  } = useEmuraData();
+
+  const [tab, setTab] = useState<'barang' | 'mutasi' | 'deposit'>('barang');
+  const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+
+  // State Form Pembelian Barang
+  const [supplierId, setSupplierId] = useState('');
+  const [supplierInvoiceNo, setSupplierInvoiceNo] = useState('');
+  const [purchaseDate, setPurchaseDate] = useState(() => getTodayLocalYmd());
+  const [targetLocation, setTargetLocation] = useState<StockLocation>('GUDANG');
+  const [paymentMethod, setPaymentMethod] = useState<PurchasePaymentMethod>('KREDIT');
+  const [cashAccountId, setCashAccountId] = useState('');
+  const [otherCostInput, setOtherCostInput] = useState('0');
+  const [notes, setNotes] = useState('');
+  const [draftLines, setDraftLines] = useState<PurchaseDraftLine[]>([]);
+
+  // State Mutasi Barang (Gudang -> Toko)
+  const [transferDate, setTransferDate] = useState(() => getTodayLocalYmd());
+  const [transferNotes, setTransferNotes] = useState('');
+  const [transferLines, setTransferLines] = useState<TransferDraftLine[]>([]);
+
+  // State Pelunasan Utang Supplier
+  const [settlingId, setSettlingId] = useState<string | null>(null);
+  const [settleCashId, setSettleCashId] = useState('');
+
+  // State Form Top Up Deposit
+  const [depositAccountId, setDepositAccountId] = useState('');
+  const [topupCashId, setTopupCashId] = useState('');
+  const [nominalDeposit, setNominalDeposit] = useState('500000');
+  const [biayaBank, setBiayaBank] = useState('2500');
+  const [topupNotes, setTopupNotes] = useState('');
+
+  const physicalProducts = useMemo(
+    () => products.filter((p) => p.productType === 'FISIK' && p.isActive),
+    [products]
+  );
+
+  const warehouseProducts = useMemo(
+    () =>
+      physicalProducts.filter((p) => {
+        const { stockGudang } = resolveProductStocks(p);
+        return stockGudang > 0;
+      }),
+    [physicalProducts]
+  );
+
+  useEffect(() => {
+    if (!supplierId && suppliers.length > 0) {
+      setSupplierId(suppliers[0].id);
+    }
+  }, [suppliers, supplierId]);
+
+  useEffect(() => {
+    if (!cashAccountId && cashAccounts.length > 0) {
+      setCashAccountId(cashAccounts[0].id);
+    }
+    if (!settleCashId && cashAccounts.length > 0) {
+      setSettleCashId(cashAccounts[0].id);
+    }
+    if (!topupCashId && cashAccounts.length > 0) {
+      const bankAcc = cashAccounts.find((c) => c.type === 'BANK') ?? cashAccounts[0];
+      setTopupCashId(bankAcc.id);
+    }
+  }, [cashAccounts, cashAccountId, settleCashId, topupCashId]);
+
+  useEffect(() => {
+    if (!depositAccountId && depositAccounts.length > 0) {
+      setDepositAccountId(depositAccounts[0].id);
+    }
+  }, [depositAccounts, depositAccountId]);
+
+  useEffect(() => {
+    if (draftLines.length === 0 && physicalProducts.length > 0) {
+      const first = physicalProducts[0];
+      setDraftLines([
+        {
+          rowKey: createDraftKey(),
+          productId: first.id,
+          qty: '10',
+          unitCost: String(first.purchasePrice || 0),
+          expiryDate: first.expiryDate ?? '',
+          warrantyMonths: String(first.warrantyMonths ?? 0),
+        },
+      ]);
+    }
+  }, [physicalProducts, draftLines.length]);
+
+  useEffect(() => {
+    if (transferLines.length === 0 && warehouseProducts.length > 0) {
+      const first = warehouseProducts[0];
+      setTransferLines([
+        {
+          rowKey: createDraftKey(),
+          productId: first.id,
+          qty: '1',
+        },
+      ]);
+    }
+  }, [warehouseProducts, transferLines.length]);
+
+  const productLookup = useMemo(() => new Map(physicalProducts.map((p) => [p.id, p])), [physicalProducts]);
+
+  const parsedLines = useMemo(
+    () =>
+      draftLines.map((row) => {
+        const product = productLookup.get(row.productId);
+        const qty = Math.max(0, Number(row.qty) || 0);
+        const unitCost = Math.max(0, Number(row.unitCost) || 0);
+        const lifecycleKind = product
+          ? resolveProductLifecycleType(
+              product.categoryCode,
+              product.categoryName,
+              product.productType,
+              productCategories
+            )
+          : 'NONE';
+        const warrantyMonths = Math.max(0, Math.floor(Number(row.warrantyMonths) || 0));
+        const warrantyUntil =
+          lifecycleKind === 'WARRANTY' && warrantyMonths > 0
+            ? computeWarrantyUntil(purchaseDate, warrantyMonths)
+            : '';
+
+        return {
+          ...row,
+          product,
+          qty,
+          unitCost,
+          lineTotal: qty * unitCost,
+          lifecycleKind,
+          warrantyMonths,
+          warrantyUntil,
+        };
+      }),
+    [draftLines, productLookup, purchaseDate, productCategories]
+  );
+
+  const summary = useMemo(
+    () => calculatePurchaseSummary(parsedLines, Number(otherCostInput) || 0),
+    [parsedLines, otherCostInput]
+  );
+
+  const selectedSupplier = useMemo(
+    () => suppliers.find((s) => s.id === supplierId),
+    [suppliers, supplierId]
+  );
+
+  const selectedCashAccount = useMemo(
+    () => cashAccounts.find((c) => c.id === cashAccountId),
+    [cashAccounts, cashAccountId]
+  );
+
+  const journalPreview = useMemo(
+    () =>
+      buildPurchaseJournalLines({
+        idPrefix: 'preview',
+        subtotal: summary.subtotal,
+        otherCost: summary.otherCost,
+        grandTotal: summary.grandTotal,
+        supplierName: selectedSupplier?.name ?? 'Supplier',
+        paymentMethod,
+        cashAccount: paymentMethod === 'TUNAI_KAS' ? selectedCashAccount ?? null : null,
+      }),
+    [summary, selectedSupplier, paymentMethod, selectedCashAccount]
+  );
+
+  const selectedTopupDeposit = useMemo(
+    () => depositAccounts.find((d) => d.id === depositAccountId) ?? null,
+    [depositAccounts, depositAccountId]
+  );
+  const selectedTopupCash = useMemo(
+    () => cashAccounts.find((c) => c.id === topupCashId) ?? null,
+    [cashAccounts, topupCashId]
+  );
+
+  const topupJournalPreview = useMemo(
+    () =>
+      buildDepositTopupJournalLines({
+        idPrefix: 'topup-preview',
+        depositLabel: selectedTopupDeposit?.accountName || 'Saldo Deposit',
+        cashAccount: selectedTopupCash,
+        nominal: Math.max(0, Number(nominalDeposit) || 0),
+        adminFee: Math.max(0, Number(biayaBank) || 0),
+      }),
+    [selectedTopupDeposit, selectedTopupCash, nominalDeposit, biayaBank]
+  );
+
+  const totalOutstandingDebt = useMemo(
+    () => purchases.reduce((sum, p) => sum + p.remainingDebt, 0),
+    [purchases]
+  );
+
+  const expiringAlertsCount = useMemo(
+    () =>
+      physicalProducts.filter((p) => {
+        if (
+          resolveProductLifecycleType(
+            p.categoryCode,
+            p.categoryName,
+            p.productType,
+            productCategories
+          ) !== 'EXPIRY'
+        ) {
+          return false;
+        }
+        const st = getExpiryStatus(p.expiryDate);
+        return st.status === 'KEDALUWARSA' || st.status === 'SEGERA_KEDALUWARSA';
+      }).length,
+    [physicalProducts, productCategories]
+  );
+
+  if (!user || !canAccessModule('pembelian')) {
+    return (
+      <AccessDeniedView
+        moduleName="Pembelian Barang, Mutasi Stok & Top Up Deposit"
+        currentRole={user?.role ?? 'KASIR'}
+        allowedRolesHint="MASTER, OWNER, ADMIN, KEUANGAN, GUDANG"
+      />
+    );
+  }
+
+  const canCreatePurchase =
+    currentUserOverride?.moduleAccess?.pembelian === true ||
+    canPerformAction(user.role, 'pembelian', 'CREATE');
+  const canSettleDebt =
+    canManageFinanceAccounts(user.role) ||
+    canPerformAction(user.role, 'pembelian', 'APPROVE') ||
+    canViewSensitiveFinance();
+  const showCashBalances = canViewFullCashAccounts(user.role) || canViewSensitiveFinance();
+
+  const handleAddLine = () => {
+    const usedIds = new Set(draftLines.map((l) => l.productId));
+    const candidate = physicalProducts.find((p) => !usedIds.has(p.id)) ?? physicalProducts[0];
+    if (!candidate) return;
+    setDraftLines((prev) => [
+      ...prev,
+      {
+        rowKey: createDraftKey(),
+        productId: candidate.id,
+        qty: '1',
+        unitCost: String(candidate.purchasePrice || 0),
+        expiryDate: candidate.expiryDate ?? '',
+        warrantyMonths: String(candidate.warrantyMonths ?? 0),
+      },
+    ]);
+  };
+
+  const handleSelectLineProduct = (rowKey: string, nextProductId: string) => {
+    const prod = productLookup.get(nextProductId);
+    setDraftLines((prev) =>
+      prev.map((row) =>
+        row.rowKey === rowKey
+          ? {
+              ...row,
+              productId: nextProductId,
+              unitCost: String(prod?.purchasePrice ?? 0),
+              expiryDate: prod?.expiryDate ?? '',
+              warrantyMonths: String(prod?.warrantyMonths ?? 0),
+            }
+          : row
+      )
+    );
+  };
+
+  const handleUpdateLineField = (
+    rowKey: string,
+    field: keyof Omit<PurchaseDraftLine, 'rowKey' | 'productId'>,
+    value: string
+  ) => {
+    setDraftLines((prev) =>
+      prev.map((row) => (row.rowKey === rowKey ? { ...row, [field]: value } : row))
+    );
+  };
+
+  const handleRemoveLine = (rowKey: string) => {
+    setDraftLines((prev) => (prev.length > 1 ? prev.filter((r) => r.rowKey !== rowKey) : prev));
+  };
+
+  const handleSubmitPurchase = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setFeedback(null);
+    setSubmitting(true);
+
+    const res = await submitPurchase({
+      supplierId,
+      supplierInvoiceNo,
+      purchaseDate,
+      targetLocation,
+      paymentMethod,
+      cashAccountId: paymentMethod === 'TUNAI_KAS' ? cashAccountId : null,
+      otherCost: Number(otherCostInput) || 0,
+      notes,
+      items: draftLines.map((row) => ({
+        productId: row.productId,
+        qty: Number(row.qty) || 0,
+        unitCost: Number(row.unitCost) || 0,
+        expiryDate: row.expiryDate.trim() || undefined,
+        warrantyMonths: Math.max(0, Math.floor(Number(row.warrantyMonths) || 0)),
+      })),
+    });
+
+    setSubmitting(false);
+    setFeedback({ ok: res.ok, text: res.message });
+
+    if (res.ok) {
+      setSupplierInvoiceNo('');
+      setOtherCostInput('0');
+      setNotes('');
+    }
+  };
+
+  // Handler Mutasi Gudang -> Toko
+  const handleAddTransferLine = () => {
+    const used = new Set(transferLines.map((l) => l.productId));
+    const candidate = warehouseProducts.find((p) => !used.has(p.id)) ?? warehouseProducts[0];
+    if (!candidate) return;
+    setTransferLines((prev) => [
+      ...prev,
+      { rowKey: createDraftKey(), productId: candidate.id, qty: '1' },
+    ]);
+  };
+
+  const handleSubmitTransfer = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setFeedback(null);
+    setSubmitting(true);
+
+    const res = await submitStockTransfer({
+      transferDate,
+      notes: transferNotes,
+      items: transferLines.map((l) => ({
+        productId: l.productId,
+        qty: Math.max(0, Math.floor(Number(l.qty) || 0)),
+      })),
+    });
+
+    setSubmitting(false);
+    setFeedback({ ok: res.ok, text: res.message });
+    if (res.ok) {
+      setTransferNotes('');
+    }
+  };
+
+  const handleSettleDebt = async (purchaseId: string) => {
+    if (!settleCashId) return;
+    setSubmitting(true);
+    const res = await payPurchaseDebt(purchaseId, settleCashId);
+    setSubmitting(false);
+    setSettlingId(null);
+    setFeedback({ ok: res.ok, text: res.message });
+  };
+
+  const handleTopupSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setFeedback(null);
+    setSubmitting(true);
+    const res = await submitDepositTopup({
+      depositAccountId,
+      cashAccountId: topupCashId,
+      nominal: Number(nominalDeposit) || 0,
+      adminFee: Number(biayaBank) || 0,
+      notes: topupNotes,
+    });
+    setSubmitting(false);
+    setFeedback({ ok: res.ok, text: res.message });
+    if (res.ok) {
+      setTopupNotes('');
+    }
+  };
+
+  const nominalNum = Math.max(0, Number(nominalDeposit) || 0);
+  const adminNum = Math.max(0, Number(biayaBank) || 0);
+  const totalKasKeluar = nominalNum + adminNum;
+
+  return (
+    <div className="space-y-6">
+      {/* Header & Tabs */}
+      <div className="flex flex-col gap-4 border-b border-slate-200 pb-4 sm:flex-row sm:items-center sm:justify-between">
+        <div>
+          <h1 className="text-2xl font-bold tracking-tight text-slate-900">
+            Pembelian Barang, Mutasi Stok &amp; Deposit
+          </h1>
+          <p className="mt-1 text-sm text-slate-600">
+            Pilih barang masuk ke <strong>Gudang</strong> atau <strong>Toko</strong>, mutasikan stok Gudang → Toko, dan kelola Top Up Deposit.
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1 rounded-lg bg-slate-100 p-1 shrink-0">
+          <button
+            type="button"
+            onClick={() => setTab('barang')}
+            className={`rounded-md px-3 py-2 text-xs font-semibold whitespace-nowrap ${
+              tab === 'barang' ? 'bg-[#0B5B43] text-white' : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            Pembelian Barang ({purchases.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setTab('mutasi')}
+            className={`rounded-md px-3 py-2 text-xs font-semibold whitespace-nowrap ${
+              tab === 'mutasi' ? 'bg-[#0B5B43] text-white' : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            Mutasi Gudang → Toko ({stockTransfers.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setTab('deposit')}
+            className={`rounded-md px-3 py-2 text-xs font-semibold whitespace-nowrap ${
+              tab === 'deposit' ? 'bg-[#0B5B43] text-white' : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            Beli / Top Up Saldo Digital ({depositTopups.length})
+          </button>
+        </div>
+      </div>
+
+      {feedback && (
+        <div
+          role="status"
+          className={`rounded-lg border px-4 py-3 text-xs font-medium ${
+            feedback.ok
+              ? 'border-emerald-200 bg-emerald-50 text-emerald-900'
+              : 'border-rose-200 bg-rose-50 text-rose-900'
+          }`}
+        >
+          {feedback.text}
+        </div>
+      )}
+
+      {tab === 'barang' && (
+        <div className="space-y-6">
+          {/* Ringkasan Pembelian */}
+          <div className="grid gap-4 sm:grid-cols-3">
+            <div className="rounded-xl border border-slate-200 bg-white p-4">
+              <span className="text-xs font-semibold text-slate-500">Total Faktur Pembelian</span>
+              <div className="mt-2 font-mono text-xl font-bold text-[#0B5B43] tabular-nums">
+                {formatNumberId(purchases.length)} Faktur
+              </div>
+              <span className="mt-1 block text-[11px] text-slate-500">
+                Total nilai: {formatRupiah(purchases.reduce((s, p) => s + p.grandTotal, 0))}
+              </span>
+            </div>
+
+            <div className="rounded-xl border border-slate-200 bg-white p-4">
+              <span className="text-xs font-semibold text-slate-500">Utang Supplier (AP) Berjalan</span>
+              <div className="mt-2 font-mono text-xl font-bold text-[#F99B17] tabular-nums">
+                {formatRupiah(totalOutstandingDebt)}
+              </div>
+              <span className="mt-1 block text-[11px] text-slate-500">
+                {purchases.filter((p) => p.remainingDebt > 0).length} faktur belum lunas
+              </span>
+            </div>
+
+            <div className="rounded-xl border border-slate-200 bg-white p-4">
+              <span className="text-xs font-semibold text-slate-500">
+                Status Masa Aktif &amp; Garansi
+              </span>
+              <div className="mt-2 font-mono text-xl font-bold text-slate-900 tabular-nums">
+                {formatNumberId(physicalProducts.length)} SKU Fisik
+              </div>
+              <span className="mt-1 block text-[11px] text-slate-500">
+                {expiringAlertsCount > 0
+                  ? `${expiringAlertsCount} Perdana/Voucher mendekati atau lewat masa aktif`
+                  : 'Semua stok Perdana & Voucher aman'}
+              </span>
+            </div>
+          </div>
+
+          {(suppliers.length === 0 || physicalProducts.length === 0) && (
+            <div className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-xs text-amber-950 flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <p className="font-bold">Data Master Pembelian Belum Lengkap</p>
+                <p className="mt-0.5 text-amber-900">
+                  {suppliers.length === 0 ? 'Tambahkan minimal 1 Supplier. ' : ''}
+                  {physicalProducts.length === 0
+                    ? 'Tambahkan minimal 1 SKU Barang Fisik (Perdana, Voucher Data, atau Aksesoris).'
+                    : ''}
+                </p>
+              </div>
+              <Link
+                to="/master"
+                className="rounded-lg bg-[#0B5B43] px-3.5 py-2 font-semibold text-white hover:bg-[#084432] whitespace-nowrap"
+              >
+                Buka Master Data
+              </Link>
+            </div>
+          )}
+
+          {/* Form Faktur Pembelian Barang */}
+          <form
+            onSubmit={handleSubmitPurchase}
+            className="rounded-xl border border-slate-200 bg-white p-6 space-y-5"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
+              <div>
+                <h2 className="text-base font-bold text-slate-900">Form Pembelian Barang Fisik</h2>
+                <p className="mt-0.5 text-xs text-slate-500">
+                  Pilih tujuan masuk stok (<strong>Gudang</strong> atau langsung <strong>Toko</strong>), isi Masa Aktif (Perdana/Voucher) atau Masa Garansi (Aksesoris).
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setTab('deposit')}
+                  className="inline-flex h-9 items-center rounded-lg border border-amber-300 bg-amber-50 px-3 text-xs font-semibold text-amber-900 hover:bg-amber-100"
+                >
+                  Beli Saldo Digital →
+                </button>
+                {canCreatePurchase && physicalProducts.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleAddLine}
+                    className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#0B5B43] px-3 text-xs font-semibold text-[#0B5B43] hover:bg-emerald-50"
+                  >
+                    <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Tambah Baris Barang</span>
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-5 text-xs">
+              <div>
+                <label htmlFor="po-supplier" className="block font-semibold text-slate-700">
+                  Supplier ({suppliers.length}) *
+                </label>
+                <select
+                  id="po-supplier"
+                  value={supplierId}
+                  onChange={(e) => setSupplierId(e.target.value)}
+                  className="mt-1.5 h-10 w-full rounded-lg border border-slate-200 bg-white px-3 text-xs font-medium focus:border-[#0B5B43] focus:outline-none"
+                >
+                  {suppliers.length === 0 ? (
+                    <option value="">-- Belum ada supplier --</option>
+                  ) : (
+                    suppliers.map((sup) => (
+                      <option key={sup.id} value={sup.id}>
+                        {sup.code} — {sup.name}
+                      </option>
+                    ))
+                  )}
+                </select>
+              </div>
+
+              <div>
+                <label htmlFor="po-sup-inv" className="block font-semibold text-slate-700">
+                  No. Faktur Supplier
+                </label>
+                <input
+                  id="po-sup-inv"
+                  type="text"
+                  value={supplierInvoiceNo}
+                  onChange={(e) => setSupplierInvoiceNo(e.target.value)}
+                  placeholder="Misal: SJ-2026-089"
+                  className="mt-1.5 h-10 w-full rounded-lg border border-slate-200 px-3 font-mono text-xs focus:border-[#0B5B43] focus:outline-none"
+                />
+              </div>
+
+              <div>
+                <label htmlFor="po-date" className="block font-semibold text-slate-700">
+                  Tanggal Pembelian *
+                </label>
+                <input
+                  id="po-date"
+                  type="date"
+                  required
+                  value={purchaseDate}
+                  onChange={(e) => setPurchaseDate(e.target.value)}
+                  className="mt-1.5 h-10 w-full rounded-lg border border-slate-200 px-3 font-mono text-xs focus:border-[#0B5B43] focus:outline-none"
+                />
+              </div>
+
+              <div>
+                <label htmlFor="po-location" className="block font-semibold text-[#0B5B43]">
+                  Lokasi Masuk Stok *
+                </label>
+                <select
+                  id="po-location"
+                  value={targetLocation}
+                  onChange={(e) => setTargetLocation(e.target.value as StockLocation)}
+                  className="mt-1.5 h-10 w-full rounded-lg border border-emerald-200 bg-emerald-50/40 px-3 text-xs font-bold text-[#0B5B43] focus:border-[#0B5B43] focus:outline-none"
+                >
+                  <option value="GUDANG">Masuk Stok GUDANG</option>
+                  <option value="TOKO">Langsung Masuk Stok TOKO (POS)</option>
+                </select>
+              </div>
+
+              <div>
+                <label htmlFor="po-payment-method" className="block font-semibold text-slate-700">
+                  Metode Pembayaran *
+                </label>
+                <select
+                  id="po-payment-method"
+                  value={paymentMethod}
+                  onChange={(e) => setPaymentMethod(e.target.value as PurchasePaymentMethod)}
+                  className="mt-1.5 h-10 w-full rounded-lg border border-slate-200 bg-white px-3 text-xs font-semibold focus:border-[#0B5B43] focus:outline-none"
+                >
+                  <option value="KREDIT">Kredit (Utang Supplier / AP)</option>
+                  <option value="TUNAI_KAS">Bayar Langsung via KAS</option>
+                </select>
+              </div>
+            </div>
+
+            {paymentMethod === 'TUNAI_KAS' && (
+              <div className="rounded-lg border border-emerald-200 bg-emerald-50/40 p-3.5 text-xs">
+                <label htmlFor="po-kas" className="block font-semibold text-[#0B5B43]">
+                  Pilih Rekening KAS Pembayaran *
+                </label>
+                <select
+                  id="po-kas"
+                  value={cashAccountId}
+                  onChange={(e) => setCashAccountId(e.target.value)}
+                  className="mt-1.5 h-10 w-full max-w-md rounded-lg border border-emerald-200 bg-white px-3 text-xs font-medium"
+                >
+                  {cashAccounts.length === 0 ? (
+                    <option value="">Belum ada rekening KAS di Master Data</option>
+                  ) : (
+                    cashAccounts.map((acc) => (
+                      <option key={acc.id} value={acc.id}>
+                        {acc.name}
+                        {showCashBalances ? ` (Saldo: ${formatRupiah(acc.balance)})` : ''}
+                      </option>
+                    ))
+                  )}
+                </select>
+              </div>
+            )}
+
+            {/* Tabel Item Pembelian */}
+            <div className="overflow-x-auto rounded-lg border border-slate-200">
+              <table className="w-full text-left text-xs">
+                <thead className="border-b border-slate-200 bg-slate-50 text-slate-600">
+                  <tr>
+                    <th className="min-w-[210px] px-3 py-3 font-semibold">SKU Barang Fisik</th>
+                    <th className="w-24 px-3 py-3 font-semibold text-right">Qty</th>
+                    <th className="w-36 px-3 py-3 font-semibold text-right">Harga Beli (Rp)</th>
+                    <th className="min-w-[220px] px-3 py-3 font-semibold">
+                      Masa Aktif / Masa Garansi
+                    </th>
+                    <th className="w-36 px-3 py-3 font-semibold text-right">Subtotal</th>
+                    <th className="w-14 px-3 py-3 text-center font-semibold">Hapus</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {parsedLines.length === 0 ? (
+                    <tr>
+                      <td colSpan={6} className="px-4 py-8 text-center text-slate-500">
+                        Belum ada barang fisik tersedia. Tambahkan SKU Perdana, Voucher Data, atau Aksesoris pada Master Data.
+                      </td>
+                    </tr>
+                  ) : (
+                    parsedLines.map((line, idx) => {
+                      const stocks = line.product ? resolveProductStocks(line.product) : null;
+                      return (
+                        <tr key={line.rowKey} className="align-top hover:bg-slate-50/50">
+                          <td className="px-3 py-2.5">
+                            <select
+                              aria-label={`Pilih SKU baris ${idx + 1}`}
+                              value={line.productId}
+                              onChange={(e) => handleSelectLineProduct(line.rowKey, e.target.value)}
+                              className="h-9 w-full rounded-lg border border-slate-200 bg-white px-2.5 text-xs font-medium text-slate-900 focus:border-[#0B5B43] focus:outline-none"
+                            >
+                              {physicalProducts.map((p) => (
+                                <option key={p.id} value={p.id}>
+                                  {p.sku} — {p.name} ({p.categoryName})
+                                </option>
+                              ))}
+                            </select>
+                            {line.product && stocks && (
+                              <div className="mt-1 text-[11px] text-slate-500">
+                                Gudang: {formatNumberId(stocks.stockGudang)} · Toko:{' '}
+                                {formatNumberId(stocks.stockToko)} {line.product.unitName}
+                              </div>
+                            )}
+                          </td>
+
+                          <td className="px-3 py-2.5">
+                            <input
+                              aria-label={`Qty pembelian baris ${idx + 1}`}
+                              type="number"
+                              min={1}
+                              step="1"
+                              value={line.qty}
+                              onChange={(e) => handleUpdateLineField(line.rowKey, 'qty', e.target.value)}
+                              className="h-9 w-full rounded-lg border border-slate-200 px-2.5 text-right font-mono tabular-nums focus:border-[#0B5B43] focus:outline-none"
+                            />
+                          </td>
+
+                          <td className="px-3 py-2.5">
+                            <input
+                              aria-label={`Harga beli baris ${idx + 1}`}
+                              type="number"
+                              min={0}
+                              value={line.unitCost}
+                              onChange={(e) =>
+                                handleUpdateLineField(line.rowKey, 'unitCost', e.target.value)
+                              }
+                              className="h-9 w-full rounded-lg border border-slate-200 px-2.5 text-right font-mono tabular-nums focus:border-[#0B5B43] focus:outline-none"
+                            />
+                          </td>
+
+                          <td className="px-3 py-2.5">
+                            {line.lifecycleKind === 'EXPIRY' && (
+                              <div className="space-y-1">
+                                <div className="flex items-center gap-1.5 text-[11px] font-semibold text-[#0B5B43]">
+                                  <CalendarClock className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                                  <span>Masa Aktif ({line.product?.categoryName}) *</span>
+                                </div>
+                                <input
+                                  aria-label={`Masa aktif baris ${idx + 1}`}
+                                  type="date"
+                                  required
+                                  value={line.expiryDate}
+                                  onChange={(e) =>
+                                    handleUpdateLineField(line.rowKey, 'expiryDate', e.target.value)
+                                  }
+                                  className="h-9 w-full rounded-lg border border-emerald-200 bg-emerald-50/40 px-2.5 font-mono text-xs focus:border-[#0B5B43] focus:outline-none"
+                                />
+                              </div>
+                            )}
+
+                            {line.lifecycleKind === 'WARRANTY' && (
+                              <div className="space-y-1">
+                                <div className="flex items-center gap-1.5 text-[11px] font-semibold text-amber-800">
+                                  <ShieldCheck className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                                  <span>Masa Garansi (Bulan)</span>
+                                </div>
+                                <div className="flex items-center gap-2">
+                                  <input
+                                    aria-label={`Masa garansi bulan baris ${idx + 1}`}
+                                    type="number"
+                                    min={0}
+                                    max={60}
+                                    value={line.warrantyMonths}
+                                    onChange={(e) =>
+                                      handleUpdateLineField(
+                                        line.rowKey,
+                                        'warrantyMonths',
+                                        e.target.value
+                                      )
+                                    }
+                                    className="h-9 w-20 rounded-lg border border-amber-200 bg-amber-50/40 px-2.5 text-right font-mono text-xs tabular-nums focus:border-[#0B5B43] focus:outline-none"
+                                  />
+                                  <span className="text-[11px] text-slate-600">
+                                    {line.warrantyUntil
+                                      ? `bln · s.d. ${line.warrantyUntil}`
+                                      : 'bulan'}
+                                  </span>
+                                </div>
+                              </div>
+                            )}
+
+                            {line.lifecycleKind === 'NONE' && (
+                              <span className="text-[11px] text-slate-400">Stok fisik umum</span>
+                            )}
+                          </td>
+
+                          <td className="px-3 py-2.5 text-right font-mono font-bold text-slate-900 tabular-nums whitespace-nowrap">
+                            {formatRupiah(line.lineTotal)}
+                          </td>
+
+                          <td className="px-3 py-2.5 text-center">
+                            <button
+                              type="button"
+                              aria-label={`Hapus baris pembelian ${idx + 1}`}
+                              disabled={parsedLines.length <= 1}
+                              onClick={() => handleRemoveLine(line.rowKey)}
+                              className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-slate-200 text-slate-500 hover:border-rose-300 hover:bg-rose-50 hover:text-rose-600 disabled:opacity-30"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
+
+            {/* Biaya Lain, Catatan & Pratinjau Pembukuan GL */}
+            <div className="grid gap-6 lg:grid-cols-12">
+              <div className="space-y-4 lg:col-span-6 text-xs">
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <div>
+                    <label htmlFor="po-other-cost" className="block font-semibold text-slate-700">
+                      Ongkir / Biaya Lain Pembelian (Rp)
+                    </label>
+                    <input
+                      id="po-other-cost"
+                      type="number"
+                      min={0}
+                      value={otherCostInput}
+                      onChange={(e) => setOtherCostInput(e.target.value)}
+                      className="mt-1.5 h-10 w-full rounded-lg border border-slate-200 px-3 font-mono tabular-nums focus:border-[#0B5B43] focus:outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="po-notes" className="block font-semibold text-slate-700">
+                      Catatan Pembelian
+                    </label>
+                    <input
+                      id="po-notes"
+                      type="text"
+                      value={notes}
+                      onChange={(e) => setNotes(e.target.value)}
+                      placeholder="Opsional, misal batch masuk gudang utama"
+                      className="mt-1.5 h-10 w-full rounded-lg border border-slate-200 px-3 focus:border-[#0B5B43] focus:outline-none"
+                    />
+                  </div>
+                </div>
+
+                <div className="rounded-lg border border-slate-200 bg-slate-50 p-4 space-y-2">
+                  <div className="flex justify-between">
+                    <span className="text-slate-600">Tujuan Masuk Stok</span>
+                    <span className="font-mono font-bold text-[#0B5B43]">
+                      {targetLocation === 'TOKO' ? 'STOK TOKO (POS)' : 'STOK GUDANG'}
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-slate-600">
+                      Subtotal Barang ({formatNumberId(summary.totalQty)} unit)
+                    </span>
+                    <span className="font-mono font-semibold text-slate-900 tabular-nums">
+                      {formatRupiah(summary.subtotal)}
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-slate-600">Ongkir / Biaya Lain</span>
+                    <span className="font-mono font-semibold text-slate-900 tabular-nums">
+                      {formatRupiah(summary.otherCost)}
+                    </span>
+                  </div>
+                  <div className="flex justify-between border-t border-slate-200 pt-2 text-sm font-bold">
+                    <span className="text-slate-900">Grand Total Faktur Pembelian</span>
+                    <span className="font-mono text-[#0B5B43] tabular-nums">
+                      {formatRupiah(summary.grandTotal)}
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-4 space-y-3 lg:col-span-6 text-xs">
+                <div className="flex items-center justify-between">
+                  <h3 className="font-bold text-slate-900">
+                    Pratinjau Dampak Pembukuan (Jurnal GL Otomatis)
+                  </h3>
+                  <span
+                    className={`rounded px-2 py-0.5 font-mono text-[11px] font-semibold ${
+                      journalPreview.isBalanced
+                        ? 'bg-emerald-100 text-[#0B5B43]'
+                        : 'bg-rose-100 text-rose-700'
+                    }`}
+                  >
+                    {journalPreview.isBalanced ? 'Seimbang (D = K)' : 'Belum Seimbang'}
+                  </span>
+                </div>
+
+                {journalPreview.lines.length === 0 ? (
+                  <p className="text-slate-500">
+                    Masukkan Qty &amp; Harga Beli untuk melihat pratinjau jurnal debit-kredit.
+                  </p>
+                ) : (
+                  <div className="space-y-1.5">
+                    {journalPreview.lines.map((jl) => (
+                      <div
+                        key={jl.id}
+                        className="flex items-center justify-between rounded bg-white px-2.5 py-1.5 border border-slate-200"
+                      >
+                        <span className="font-medium text-slate-800">
+                          {jl.accountCode} · {jl.accountName}
+                        </span>
+                        <span
+                          className={`font-mono font-semibold tabular-nums ${
+                            jl.debit > 0 ? 'text-[#0B5B43]' : 'text-[#F99B17]'
+                          }`}
+                        >
+                          {jl.debit > 0
+                            ? `D ${formatRupiah(jl.debit)}`
+                            : `K ${formatRupiah(jl.credit)}`}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                <div className="flex flex-wrap items-center justify-end gap-3 pt-1">
+                  <button
+                    type="submit"
+                    disabled={
+                      submitting ||
+                      !canCreatePurchase ||
+                      suppliers.length === 0 ||
+                      physicalProducts.length === 0
+                    }
+                    className="inline-flex h-10 items-center gap-2 rounded-lg bg-[#0B5B43] px-5 text-xs font-bold text-white hover:bg-[#084432] disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
+                    <span>{submitting ? 'Menyimpan Faktur...' : 'Simpan Faktur Pembelian'}</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </form>
+
+          {/* Riwayat Faktur Pembelian */}
+          <section className="rounded-xl border border-slate-200 bg-white">
+            <div className="border-b border-slate-200 p-5">
+              <h2 className="text-base font-bold text-slate-900">
+                Riwayat Faktur Pembelian, Lokasi Masuk &amp; Utang Supplier
+              </h2>
+            </div>
+
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="border-b border-slate-200 bg-slate-50 text-slate-600">
+                  <tr>
+                    <th className="px-4 py-3 font-semibold">No. Faktur &amp; Lokasi</th>
+                    <th className="px-4 py-3 font-semibold">Supplier</th>
+                    <th className="min-w-[260px] px-4 py-3 font-semibold">
+                      Item Dibeli, Masa Aktif &amp; Garansi
+                    </th>
+                    <th className="px-4 py-3 font-semibold text-right">Total Faktur</th>
+                    <th className="px-4 py-3 font-semibold">Pembayaran &amp; Status</th>
+                    <th className="px-4 py-3 font-semibold text-right">Pelunasan AP</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {purchases.length === 0 ? (
+                    <tr>
+                      <td colSpan={6} className="px-4 py-8 text-center text-slate-500">
+                        Belum ada faktur pembelian barang yang disimpan.
+                      </td>
+                    </tr>
+                  ) : (
+                    purchases.map((pur) => (
+                      <tr key={pur.id} className="align-top hover:bg-slate-50/60">
+                        <td className="px-4 py-3 whitespace-nowrap">
+                          <div className="flex items-center gap-1.5">
+                            <span className="font-mono font-bold text-slate-900">
+                              {pur.invoiceNumber}
+                            </span>
+                            <span
+                              className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-bold ${
+                                pur.targetLocation === 'TOKO'
+                                  ? 'bg-emerald-100 text-[#0B5B43]'
+                                  : 'bg-slate-200 text-slate-800'
+                              }`}
+                            >
+                              {pur.targetLocation ?? 'GUDANG'}
+                            </span>
+                          </div>
+                          <div className="text-[11px] text-slate-500">
+                            Tgl: {pur.purchaseDate} · Ref: {pur.supplierInvoiceNo}
+                          </div>
+                          <div className="text-[11px] text-slate-400">
+                            {formatJakartaDateTime(pur.createdAt)}
+                          </div>
+                        </td>
+
+                        <td className="px-4 py-3">
+                          <div className="font-semibold text-slate-900">{pur.supplierName}</div>
+                          <div className="text-[11px] text-slate-500">Oleh: {pur.createdBy}</div>
+                        </td>
+
+                        <td className="px-4 py-3 space-y-1.5">
+                          {pur.items.map((item) => (
+                            <div
+                              key={item.id}
+                              className="rounded border border-slate-200 bg-slate-50/80 px-2.5 py-1.5"
+                            >
+                              <div className="flex justify-between gap-2 font-medium text-slate-900">
+                                <span>
+                                  {item.sku} — {item.itemName}
+                                </span>
+                                <span className="font-mono font-bold tabular-nums whitespace-nowrap">
+                                  {formatNumberId(item.qty)} × {formatRupiah(item.unitCost)}
+                                </span>
+                              </div>
+                              <div className="mt-0.5 flex flex-wrap gap-2 text-[11px]">
+                                {item.expiryDate && (
+                                  <span className="rounded bg-emerald-100 px-1.5 py-0.5 font-mono font-semibold text-[#0B5B43]">
+                                    Masa Aktif: {item.expiryDate}
+                                  </span>
+                                )}
+                                {item.warrantyMonths !== undefined && item.warrantyMonths > 0 && (
+                                  <span className="rounded bg-amber-100 px-1.5 py-0.5 font-mono font-semibold text-amber-900">
+                                    Garansi: {item.warrantyMonths} bln
+                                    {item.warrantyUntil ? ` (s.d. ${item.warrantyUntil})` : ''}
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                          ))}
+                        </td>
+
+                        <td className="px-4 py-3 text-right font-mono font-bold text-slate-900 tabular-nums whitespace-nowrap">
+                          {formatRupiah(pur.grandTotal)}
+                          {pur.otherCost > 0 && (
+                            <div className="text-[11px] font-normal text-slate-500">
+                              Termasuk biaya lain {formatRupiah(pur.otherCost)}
+                            </div>
+                          )}
+                        </td>
+
+                        <td className="px-4 py-3 whitespace-nowrap">
+                          <span
+                            className={`inline-block rounded px-2 py-0.5 text-[11px] font-bold ${
+                              pur.paymentStatus === 'LUNAS'
+                                ? 'bg-emerald-100 text-[#0B5B43]'
+                                : 'bg-amber-100 text-amber-900'
+                            }`}
+                          >
+                            {pur.paymentStatus === 'LUNAS' ? 'LUNAS' : 'BELUM LUNAS (AP)'}
+                          </span>
+                          <div className="mt-1 text-[11px] text-slate-600">
+                            {pur.cashAccountName}
+                          </div>
+                          {pur.remainingDebt > 0 && (
+                            <div className="font-mono text-[11px] font-bold text-rose-700">
+                              Sisa Utang: {formatRupiah(pur.remainingDebt)}
+                            </div>
+                          )}
+                        </td>
+
+                        <td className="px-4 py-3 text-right whitespace-nowrap">
+                          {pur.remainingDebt > 0 ? (
+                            canSettleDebt ? (
+                              settlingId === pur.id ? (
+                                <div className="inline-flex flex-col items-end gap-1.5">
+                                  <select
+                                    aria-label={`Pilih KAS pelunasan ${pur.invoiceNumber}`}
+                                    value={settleCashId}
+                                    onChange={(e) => setSettleCashId(e.target.value)}
+                                    className="h-8 rounded border border-slate-200 bg-white px-2 text-[11px]"
+                                  >
+                                    {cashAccounts.map((acc) => (
+                                      <option key={acc.id} value={acc.id}>
+                                        {acc.name} ({formatRupiah(acc.balance)})
+                                      </option>
+                                    ))}
+                                  </select>
+                                  <div className="flex gap-1">
+                                    <button
+                                      type="button"
+                                      onClick={() => handleSettleDebt(pur.id)}
+                                      disabled={submitting}
+                                      className="rounded bg-[#0B5B43] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#084432]"
+                                    >
+                                      Konfirmasi Bayar
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setSettlingId(null)}
+                                      className="rounded border border-slate-200 px-2 py-1 text-[11px] font-semibold text-slate-600"
+                                    >
+                                      Batal
+                                    </button>
+                                  </div>
+                                </div>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => setSettlingId(pur.id)}
+                                  className="inline-flex items-center gap-1 rounded-lg bg-[#F99B17] px-3 py-1.5 text-[11px] font-bold text-slate-950 hover:bg-[#e18910]"
+                                >
+                                  <Wallet className="h-3.5 w-3.5" aria-hidden="true" />
+                                  <span>Lunasi Utang</span>
+                                </button>
+                              )
+                            ) : (
+                              <span className="text-[11px] text-slate-400">Otorisasi Keuangan</span>
+                            )
+                          ) : (
+                            <span className="text-[11px] font-medium text-emerald-700">Lunas</span>
+                          )}
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </section>
+        </div>
+      )}
+
+      {tab === 'mutasi' && (
+        <div className="space-y-6">
+          <form
+            onSubmit={handleSubmitTransfer}
+            className="rounded-xl border border-slate-200 bg-white p-6 space-y-5"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
+              <div>
+                <h2 className="text-base font-bold text-slate-900">
+                  Mutasi Stok Barang (Gudang → Toko)
+                </h2>
+                <p className="mt-0.5 text-xs text-slate-500">
+                  Pindahkan stok fisik dari Gudang ke etalase Toko agar siap dijual dan dipotong otomatis di Kasir POS.
+                </p>
+              </div>
+              {warehouseProducts.length > 0 && (
+                <button
+                  type="button"
+                  onClick={handleAddTransferLine}
+                  className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#0B5B43] px-3 text-xs font-semibold text-[#0B5B43] hover:bg-emerald-50"
+                >
+                  <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Tambah Baris Mutasi</span>
+                </button>
+              )}
+            </div>
+
+            <div className="grid gap-4 sm:grid-cols-2 text-xs">
+              <div>
+                <label htmlFor="mut-date" className="block font-semibold text-slate-700">
+                  Tanggal Mutasi *
+                </label>
+                <input
+                  id="mut-date"
+                  type="date"
+                  required
+                  value={transferDate}
+                  onChange={(e) => setTransferDate(e.target.value)}
+                  className="mt-1.5 h-10 w-full rounded-lg border border-slate-200 px-3 font-mono text-xs focus:border-[#0B5B43] focus:outline-none"
+                />
+              </div>
+              <div>
+                <label htmlFor="mut-notes" className="block font-semibold text-slate-700">
+                  Catatan Mutasi
+                </label>
+                <input
+                  id="mut-notes"
+                  type="text"
+                  value={transferNotes}
+                  onChange={(e) => setTransferNotes(e.target.value)}
+                  placeholder="Misal: Pengisian etalase depan shift pagi"
+                  className="mt-1.5 h-10 w-full rounded-lg border border-slate-200 px-3 text-xs focus:border-[#0B5B43] focus:outline-none"
+                />
+              </div>
+            </div>
+
+            {warehouseProducts.length === 0 ? (
+              <div className="rounded-lg border border-dashed border-slate-300 bg-slate-50 p-6 text-center text-xs text-slate-600">
+                Belum ada barang fisik dengan stok Gudang &gt; 0. Catat pembelian masuk Gudang terlebih dahulu.
+              </div>
+            ) : (
+              <div className="overflow-x-auto rounded-lg border border-slate-200">
+                <table className="w-full text-left text-xs">
+                  <thead className="border-b border-slate-200 bg-slate-50 text-slate-600">
+                    <tr>
+                      <th className="px-3 py-3 font-semibold">SKU Barang</th>
+                      <th className="px-3 py-3 font-semibold text-right">Stok Gudang</th>
+                      <th className="px-3 py-3 font-semibold text-right">Stok Toko</th>
+                      <th className="w-32 px-3 py-3 font-semibold text-right">Qty Pindah</th>
+                      <th className="w-16 px-3 py-3 text-center font-semibold">Hapus</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {transferLines.map((row, idx) => {
+                      const prod = productLookup.get(row.productId);
+                      const stocks = prod
+                        ? resolveProductStocks(prod)
+                        : { stockGudang: 0, stockToko: 0 };
+                      return (
+                        <tr key={row.rowKey}>
+                          <td className="px-3 py-2.5">
+                            <select
+                              aria-label={`SKU Mutasi baris ${idx + 1}`}
+                              value={row.productId}
+                              onChange={(e) =>
+                                setTransferLines((prev) =>
+                                  prev.map((l) =>
+                                    l.rowKey === row.rowKey ? { ...l, productId: e.target.value } : l
+                                  )
+                                )
+                              }
+                              className="h-9 w-full rounded-lg border border-slate-200 bg-white px-2.5 text-xs font-medium"
+                            >
+                              {warehouseProducts.map((p) => {
+                                const st = resolveProductStocks(p);
+                                return (
+                                  <option key={p.id} value={p.id}>
+                                    {p.sku} — {p.name} (Gudang: {st.stockGudang})
+                                  </option>
+                                );
+                              })}
+                            </select>
+                          </td>
+                          <td className="px-3 py-2.5 text-right font-mono font-semibold text-slate-800 tabular-nums">
+                            {formatNumberId(stocks.stockGudang)}
+                          </td>
+                          <td className="px-3 py-2.5 text-right font-mono font-semibold text-[#0B5B43] tabular-nums">
+                            {formatNumberId(stocks.stockToko)}
+                          </td>
+                          <td className="px-3 py-2.5">
+                            <input
+                              aria-label={`Qty mutasi baris ${idx + 1}`}
+                              type="number"
+                              min={1}
+                              max={Math.max(1, stocks.stockGudang)}
+                              value={row.qty}
+                              onChange={(e) =>
+                                setTransferLines((prev) =>
+                                  prev.map((l) =>
+                                    l.rowKey === row.rowKey ? { ...l, qty: e.target.value } : l
+                                  )
+                                )
+                              }
+                              className="h-9 w-full rounded-lg border border-slate-200 px-2.5 text-right font-mono tabular-nums focus:border-[#0B5B43] focus:outline-none"
+                            />
+                          </td>
+                          <td className="px-3 py-2.5 text-center">
+                            <button
+                              type="button"
+                              aria-label={`Hapus baris mutasi ${idx + 1}`}
+                              disabled={transferLines.length <= 1}
+                              onClick={() =>
+                                setTransferLines((prev) =>
+                                  prev.length > 1 ? prev.filter((l) => l.rowKey !== row.rowKey) : prev
+                                )
+                              }
+                              className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-slate-200 text-slate-500 hover:border-rose-300 hover:bg-rose-50 hover:text-rose-600 disabled:opacity-30"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+
+            <div className="flex justify-end">
+              <button
+                type="submit"
+                disabled={submitting || !canCreatePurchase || warehouseProducts.length === 0}
+                className="inline-flex h-10 items-center gap-2 rounded-lg bg-[#0B5B43] px-5 text-xs font-bold text-white hover:bg-[#084432] disabled:opacity-50"
+              >
+                <ArrowRightLeft className="h-4 w-4" aria-hidden="true" />
+                <span>{submitting ? 'Memproses Mutasi...' : 'Simpan Mutasi Gudang → Toko'}</span>
+              </button>
+            </div>
+          </form>
+
+          <section className="rounded-xl border border-slate-200 bg-white">
+            <div className="border-b border-slate-200 p-5">
+              <h2 className="text-base font-bold text-slate-900">
+                Riwayat Mutasi Barang Gudang → Toko ({stockTransfers.length})
+              </h2>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="border-b border-slate-200 bg-slate-50 text-slate-600">
+                  <tr>
+                    <th className="px-4 py-3 font-semibold">No. Mutasi &amp; Tanggal</th>
+                    <th className="px-4 py-3 font-semibold">Rute</th>
+                    <th className="px-4 py-3 font-semibold">Item Dipindahkan</th>
+                    <th className="px-4 py-3 font-semibold">Catatan / Operator</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {stockTransfers.length === 0 ? (
+                    <tr>
+                      <td colSpan={4} className="px-4 py-8 text-center text-slate-500">
+                        Belum ada riwayat mutasi barang dari Gudang ke Toko.
+                      </td>
+                    </tr>
+                  ) : (
+                    stockTransfers.map((tr) => (
+                      <tr key={tr.id} className="align-top hover:bg-slate-50/50">
+                        <td className="px-4 py-3 whitespace-nowrap">
+                          <div className="font-mono font-bold text-slate-900">
+                            {tr.transferNumber}
+                          </div>
+                          <div className="text-[11px] text-slate-500">{tr.transferDate}</div>
+                        </td>
+                        <td className="px-4 py-3 font-mono font-semibold text-[#0B5B43] whitespace-nowrap">
+                          {tr.fromLocation} → {tr.toLocation}
+                        </td>
+                        <td className="px-4 py-3 space-y-1">
+                          {tr.items.map((it) => (
+                            <div key={it.id} className="font-medium text-slate-800">
+                              {it.sku} — {it.itemName}{' '}
+                              <span className="font-mono font-bold text-[#0B5B43]">
+                                ({formatNumberId(it.qty)} unit)
+                              </span>
+                            </div>
+                          ))}
+                        </td>
+                        <td className="px-4 py-3 text-slate-600">
+                          <div>{tr.notes || '-'}</div>
+                          <div className="text-[11px] text-slate-400">Oleh: {tr.createdBy}</div>
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </section>
+        </div>
+      )}
+
+      {tab === 'deposit' && (
+        <div className="space-y-6">
+          <section className="grid gap-6 lg:grid-cols-12">
+            <form
+              onSubmit={handleTopupSubmit}
+              className="rounded-xl border border-slate-200 bg-white p-6 space-y-4 lg:col-span-7"
+            >
+              <div>
+                <h2 className="text-base font-bold text-slate-900">
+                  Formulir Pembelian / Top Up Saldo Digital
+                </h2>
+                <p className="mt-0.5 text-xs text-slate-500">
+                  Pembelian kategori Saldo Digital hanya menambah saldo Akun Deposit (tanpa stok barang), dan biaya admin bank otomatis dicatat ke pembukuan.
+                </p>
+              </div>
+              <div className="grid gap-4 sm:grid-cols-2 text-xs">
+                <div>
+                  <label htmlFor="dep-target" className="block font-semibold text-slate-700">
+                    Akun Deposit Tujuan ({depositAccounts.length})
+                  </label>
+                  <select
+                    id="dep-target"
+                    value={depositAccountId}
+                    onChange={(e) => setDepositAccountId(e.target.value)}
+                    className="mt-1.5 h-10 w-full rounded-lg border border-slate-200 bg-white px-3 text-xs font-medium"
+                  >
+                    {depositAccounts.length === 0 ? (
+                      <option value="">Belum ada akun deposit di Master Data</option>
+                    ) : (
+                      depositAccounts.map((dep) => (
+                        <option key={dep.id} value={dep.id}>
+                          {dep.provider} — {dep.accountName} ({formatRupiah(dep.balance)})
+                        </option>
+                      ))
+                    )}
+                  </select>
+                </div>
+
+                <div>
+                  <label htmlFor="dep-kas" className="block font-semibold text-slate-700">
+                    Rekening KAS Sumber ({cashAccounts.length})
+                  </label>
+                  <select
+                    id="dep-kas"
+                    value={topupCashId}
+                    onChange={(e) => setTopupCashId(e.target.value)}
+                    className="mt-1.5 h-10 w-full rounded-lg border border-slate-200 bg-white px-3 text-xs font-medium"
+                  >
+                    {cashAccounts.length === 0 ? (
+                      <option value="">Belum ada rekening KAS di Master Data</option>
+                    ) : (
+                      cashAccounts.map((kas) => (
+                        <option key={kas.id} value={kas.id}>
+                          {kas.name}
+                          {showCashBalances ? ` (${formatRupiah(kas.balance)})` : ''}
+                        </option>
+                      ))
+                    )}
+                  </select>
+                </div>
+
+                <div>
+                  <label htmlFor="dep-nominal" className="block font-semibold text-slate-700">
+                    Nominal Saldo Dibeli (Pokok, Rp)
+                  </label>
+                  <input
+                    id="dep-nominal"
+                    type="number"
+                    min={0}
+                    value={nominalDeposit}
+                    onChange={(e) => setNominalDeposit(e.target.value)}
+                    className="mt-1.5 h-10 w-full rounded-lg border border-slate-200 px-3 font-mono text-sm tabular-nums"
+                  />
+                </div>
+
+                <div>
+                  <label htmlFor="dep-admin" className="block font-semibold text-slate-700">
+                    Biaya Admin Bank / Provider (Terpisah, Rp)
+                  </label>
+                  <input
+                    id="dep-admin"
+                    type="number"
+                    min={0}
+                    value={biayaBank}
+                    onChange={(e) => setBiayaBank(e.target.value)}
+                    className="mt-1.5 h-10 w-full rounded-lg border border-slate-200 px-3 font-mono text-sm tabular-nums"
+                  />
+                </div>
+
+                <div className="sm:col-span-2">
+                  <label htmlFor="dep-notes" className="block font-semibold text-slate-700">
+                    Catatan Pembelian Saldo (Opsional)
+                  </label>
+                  <input
+                    id="dep-notes"
+                    type="text"
+                    value={topupNotes}
+                    onChange={(e) => setTopupNotes(e.target.value)}
+                    placeholder="Nomor tiket / keterangan transfer top up"
+                    className="mt-1.5 h-10 w-full rounded-lg border border-slate-200 px-3 text-xs"
+                  />
+                </div>
+              </div>
+
+              <div className="pt-2">
+                <button
+                  type="submit"
+                  disabled={
+                    submitting || depositAccounts.length === 0 || cashAccounts.length === 0
+                  }
+                  className="inline-flex h-10 items-center gap-2 rounded-lg bg-[#0B5B43] px-5 text-xs font-bold text-white hover:bg-[#084432] disabled:opacity-50"
+                >
+                  <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
+                  <span>{submitting ? 'Memproses...' : 'Simpan Pembelian Saldo Digital'}</span>
+                </button>
+              </div>
+            </form>
+
+            <div className="rounded-xl border border-slate-200 bg-white p-6 space-y-3 lg:col-span-5">
+              <h3 className="text-sm font-bold text-slate-900">
+                Pratinjau Dampak Saldo &amp; Pembukuan (GL)
+              </h3>
+              <div className="space-y-2 text-xs">
+                <div className="flex justify-between">
+                  <span className="text-slate-600">Penambahan Saldo Deposit</span>
+                  <span className="font-mono font-bold text-[#0B5B43] tabular-nums">
+                    +{formatRupiah(nominalNum)}
+                  </span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-slate-600">Beban Admin Bank (6105)</span>
+                  <span className="font-mono font-semibold text-amber-700 tabular-nums">
+                    {formatRupiah(adminNum)}
+                  </span>
+                </div>
+                <div className="flex justify-between border-t border-slate-200 pt-2">
+                  <span className="font-semibold text-slate-900">Total Penurunan Rekening KAS</span>
+                  <span className="font-mono font-bold text-rose-700 tabular-nums">
+                    -{formatRupiah(totalKasKeluar)}
+                  </span>
+                </div>
+              </div>
+
+              {topupJournalPreview.lines.length > 0 && (
+                <div className="space-y-1.5 border-t border-slate-100 pt-2 text-[11px]">
+                  <div className="font-semibold text-slate-700">Jurnal Pembukuan Otomatis:</div>
+                  {topupJournalPreview.lines.map((jl) => (
+                    <div
+                      key={jl.id}
+                      className="flex items-center justify-between rounded border border-slate-200 bg-slate-50 px-2.5 py-1"
+                    >
+                      <span className="text-slate-700">
+                        {jl.accountCode} · {jl.accountName}
+                      </span>
+                      <span
+                        className={`font-mono font-semibold tabular-nums ${
+                          jl.debit > 0 ? 'text-[#0B5B43]' : 'text-[#F99B17]'
+                        }`}
+                      >
+                        {jl.debit > 0
+                          ? `D ${formatRupiah(jl.debit)}`
+                          : `K ${formatRupiah(jl.credit)}`}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <p className="text-[11px] leading-relaxed text-slate-500">
+                Saldo deposit hanya bertambah sebesar nominal pokok dan biaya admin bank dicatat terpisah ke Beban Admin Bank &amp; Laba/Rugi.
+              </p>
+            </div>
+          </section>
+
+          <section className="rounded-xl border border-slate-200 bg-white">
+            <div className="border-b border-slate-200 p-5">
+              <h2 className="text-base font-bold text-slate-900">
+                Riwayat Top Up Saldo Deposit ({depositTopups.length})
+              </h2>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="border-b border-slate-200 bg-slate-50 text-slate-600">
+                  <tr>
+                    <th className="px-4 py-3 font-semibold">No. Referensi</th>
+                    <th className="px-4 py-3 font-semibold">Akun Deposit</th>
+                    <th className="px-4 py-3 font-semibold">Rekening KAS</th>
+                    <th className="px-4 py-3 font-semibold text-right">Nominal Pokok</th>
+                    <th className="px-4 py-3 font-semibold text-right">Biaya Admin</th>
+                    <th className="px-4 py-3 font-semibold text-right">Total KAS Keluar</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {depositTopups.length === 0 ? (
+                    <tr>
+                      <td colSpan={6} className="px-4 py-8 text-center text-slate-500">
+                        Belum ada transaksi top up saldo deposit.
+                      </td>
+                    </tr>
+                  ) : (
+                    depositTopups.map((tp) => (
+                      <tr key={tp.id}>
+                        <td className="px-4 py-2.5 font-mono font-semibold text-slate-900">
+                          {tp.topupNumber}
+                          <div className="text-[11px] font-normal text-slate-400">
+                            {formatJakartaDateTime(tp.createdAt)}
+                          </div>
+                        </td>
+                        <td className="px-4 py-2.5 text-slate-800">{tp.depositAccountName}</td>
+                        <td className="px-4 py-2.5 text-slate-700">{tp.cashAccountName}</td>
+                        <td className="px-4 py-2.5 text-right font-mono font-bold text-[#0B5B43] tabular-nums">
+                          {formatRupiah(tp.nominal)}
+                        </td>
+                        <td className="px-4 py-2.5 text-right font-mono text-amber-700 tabular-nums">
+                          {formatRupiah(tp.adminFee)}
+                        </td>
+                        <td className="px-4 py-2.5 text-right font-mono font-bold text-slate-900 tabular-nums">
+                          {formatRupiah(tp.totalKasOut)}
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </section>
+        </div>
+      )}
+    </div>
+  );
+}
