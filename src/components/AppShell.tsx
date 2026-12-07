@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import {
+  ArrowRightLeft,
   BarChart3,
   BookOpen,
   Boxes,
@@ -16,24 +17,34 @@ import { NavLink, useLocation, useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import { useEmuraData } from '../context/EmuraDataContext';
 import type { EmuraRole, ModuleId } from '../types/emura';
-import { ROLE_SUMMARIES } from '../utils/rbac';
+import { canManageStockTransfer, ROLE_SUMMARIES } from '../utils/rbac';
 
 interface NavItem {
-  id: ModuleId;
+  id: string;
+  moduleId: ModuleId;
   path: string;
   label: string;
   icon: React.ComponentType<{ className?: string }>;
+  requireStockTransfer?: boolean;
 }
 
 const NAV_ITEMS: NavItem[] = [
-  { id: 'dashboard', path: '/dashboard', label: 'Dashboard', icon: LayoutDashboard },
-  { id: 'pos', path: '/pos', label: 'Kasir POS', icon: ShoppingCart },
-  { id: 'pembelian', path: '/pembelian', label: 'Pembelian', icon: PackagePlus },
-  { id: 'master', path: '/master', label: 'Master Data', icon: Boxes },
-  { id: 'akuntansi', path: '/akuntansi', label: 'Akuntansi & Kas', icon: BookOpen },
-  { id: 'laporan', path: '/laporan', label: 'Laporan', icon: BarChart3 },
-  { id: 'pelanggan', path: '/pelanggan', label: 'Pelanggan & Poin', icon: Users },
-  { id: 'pengaturan', path: '/pengaturan', label: 'Pengaturan & Audit', icon: Settings },
+  { id: 'dashboard', moduleId: 'dashboard', path: '/dashboard', label: 'Dashboard', icon: LayoutDashboard },
+  { id: 'pos', moduleId: 'pos', path: '/pos', label: 'Kasir POS', icon: ShoppingCart },
+  { id: 'pembelian', moduleId: 'pembelian', path: '/pembelian', label: 'Pembelian', icon: PackagePlus },
+  {
+    id: 'mutasi',
+    moduleId: 'pembelian',
+    path: '/mutasi',
+    label: 'Mutasi Stok',
+    icon: ArrowRightLeft,
+    requireStockTransfer: true,
+  },
+  { id: 'master', moduleId: 'master', path: '/master', label: 'Master Data', icon: Boxes },
+  { id: 'akuntansi', moduleId: 'akuntansi', path: '/akuntansi', label: 'Akuntansi & Kas', icon: BookOpen },
+  { id: 'laporan', moduleId: 'laporan', path: '/laporan', label: 'Laporan', icon: BarChart3 },
+  { id: 'pelanggan', moduleId: 'pelanggan', path: '/pelanggan', label: 'Pelanggan & Poin', icon: Users },
+  { id: 'pengaturan', moduleId: 'pengaturan', path: '/pengaturan', label: 'Pengaturan & Audit', icon: Settings },
 ];
 
 const ALL_ROLES: EmuraRole[] = ['MASTER', 'OWNER', 'ADMIN', 'KEUANGAN', 'KASIR', 'GUDANG'];
@@ -49,7 +60,11 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
   const activeNav = NAV_ITEMS.find((item) => location.pathname.startsWith(item.path));
   const currentTitle = activeNav?.label ?? 'EMURA APP';
-  const visibleNavItems = NAV_ITEMS.filter((item) => canAccessModule(item.id));
+  const visibleNavItems = NAV_ITEMS.filter(
+    (item) =>
+      canAccessModule(item.moduleId) &&
+      (!item.requireStockTransfer || canManageStockTransfer(user.role))
+  );
 
   const handleLogout = async () => {
     await logout();

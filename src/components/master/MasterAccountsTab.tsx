@@ -8,6 +8,10 @@ import {
 } from '../../context/EmuraDataContext';
 import type { CashAccount, DepositAccount } from '../../types/emura';
 import { formatRupiah } from '../../utils/formatters';
+import {
+  isPlaceholderOrChipValue,
+  resolveDepositBalanceName,
+} from '../../utils/purchaseAndAccounting';
 import { canManageFinanceAccounts, canViewFullCashAccounts } from '../../utils/rbac';
 
 const EMPTY_DEPOSIT: DepositAccountInput = {
@@ -134,7 +138,7 @@ export function MasterDepositTab() {
 
             <div>
               <label htmlFor="dep-provider" className="block font-semibold text-slate-700">
-                Provider / Server *
+                Nama Saldo / Provider *
               </label>
               <input
                 id="dep-provider"
@@ -142,22 +146,21 @@ export function MasterDepositTab() {
                 required
                 value={form.provider}
                 onChange={(e) => setForm((f) => ({ ...f, provider: e.target.value }))}
-                placeholder="Telkomsel DigiPOS"
+                placeholder="Misal: Telkomsel DigiPOS / Saldo Utama"
                 className="mt-1 h-9 w-full rounded-lg border border-slate-200 px-3 focus:border-[#0B5B43] focus:outline-none"
               />
             </div>
 
             <div>
               <label htmlFor="dep-acc-name" className="block font-semibold text-slate-700">
-                Nama Akun / Chip *
+                Nomor Chip / Keterangan (Opsional)
               </label>
               <input
                 id="dep-acc-name"
                 type="text"
-                required
                 value={form.accountName}
                 onChange={(e) => setForm((f) => ({ ...f, accountName: e.target.value }))}
-                placeholder="Chip Utama 0812..."
+                placeholder="Opsional, misal 0812xxxx / Chip Utama"
                 className="mt-1 h-9 w-full rounded-lg border border-slate-200 px-3 focus:border-[#0B5B43] focus:outline-none"
               />
             </div>
@@ -235,8 +238,22 @@ export function MasterDepositTab() {
                 <div className="flex items-start justify-between gap-2">
                   <div>
                     <div className="font-mono text-xs text-slate-500">{dep.code}</div>
-                    <div className="mt-1 text-sm font-bold text-slate-900">{dep.provider}</div>
-                    <div className="text-xs text-slate-600">{dep.accountName}</div>
+                    <div className="mt-1 text-sm font-bold text-slate-900">
+                      {resolveDepositBalanceName(dep)}
+                    </div>
+                    {!isPlaceholderOrChipValue(dep.accountName) &&
+                      dep.accountName.trim().toLowerCase() !==
+                        resolveDepositBalanceName(dep).toLowerCase() && (
+                        <div className="text-xs text-slate-600">{dep.accountName}</div>
+                      )}
+                    {isPlaceholderOrChipValue(dep.accountName) &&
+                      dep.accountName.trim() &&
+                      dep.accountName.trim() !== '0' &&
+                      dep.accountName.trim() !== '-' && (
+                        <div className="font-mono text-[11px] text-slate-500">
+                          Chip: {dep.accountName}
+                        </div>
+                      )}
                   </div>
                   {canManage && (
                     <div className="flex items-center gap-1">

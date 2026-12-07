@@ -1,5 +1,6 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { AlertTriangle, RotateCcw, Trash2 } from 'lucide-react';
+import { useSearchParams } from 'react-router-dom';
 import { AccessDeniedView } from '../components/AccessDeniedView';
 import { MasterCashTab, MasterDepositTab } from '../components/master/MasterAccountsTab';
 import { MasterCustomersDiscountsTab } from '../components/master/MasterCustomersDiscountsTab';
@@ -17,8 +18,20 @@ type MasterTab =
   | 'kas'
   | 'supplier'
   | 'pelanggan'
+  | 'promo'
   | 'pengguna'
   | 'impor';
+
+const VALID_MASTER_TABS: MasterTab[] = [
+  'barang',
+  'deposit',
+  'kas',
+  'supplier',
+  'pelanggan',
+  'promo',
+  'pengguna',
+  'impor',
+];
 
 export function MasterPage() {
   const { user, isDemoMode } = useAuth();
@@ -34,7 +47,19 @@ export function MasterPage() {
     resetTransactionsOnly,
     resetAllMasterData,
   } = useEmuraData();
-  const [tab, setTab] = useState<MasterTab>('barang');
+  const [searchParams, setSearchParams] = useSearchParams();
+  const queryTab = searchParams.get('tab') as MasterTab | null;
+  const [tab, setTab] = useState<MasterTab>(() =>
+    queryTab && VALID_MASTER_TABS.includes(queryTab) ? queryTab : 'barang'
+  );
+
+  useEffect(() => {
+    const qt = searchParams.get('tab') as MasterTab | null;
+    if (qt && VALID_MASTER_TABS.includes(qt)) {
+      setTab(qt);
+    }
+  }, [searchParams]);
+
   const [resetMode, setResetMode] = useState<'NONE' | 'TRX_ONLY' | 'ALL_ZERO'>('NONE');
   const [resetConfirmText, setResetConfirmText] = useState('');
   const [isResetting, setIsResetting] = useState(false);
@@ -90,6 +115,7 @@ export function MasterPage() {
     { id: 'kas', label: 'Rekening KAS' },
     { id: 'supplier', label: 'Supplier' },
     { id: 'pelanggan', label: 'Pelanggan & Diskon' },
+    { id: 'promo', label: 'Kode Promo' },
     { id: 'pengguna', label: 'Pengguna Aplikasi' },
     { id: 'impor', label: 'Impor Excel / CSV' },
   ];
@@ -243,7 +269,10 @@ export function MasterPage() {
               type="button"
               role="tab"
               aria-selected={tab === item.id}
-              onClick={() => setTab(item.id)}
+              onClick={() => {
+                setTab(item.id);
+                setSearchParams({ tab: item.id }, { replace: true });
+              }}
               className={`rounded-md px-3 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0 ${
                 tab === item.id
                   ? 'bg-[#0B5B43] text-white'
@@ -260,7 +289,8 @@ export function MasterPage() {
       {tab === 'deposit' && <MasterDepositTab />}
       {tab === 'kas' && <MasterCashTab />}
       {tab === 'supplier' && <MasterSuppliersTab />}
-      {tab === 'pelanggan' && <MasterCustomersDiscountsTab />}
+      {tab === 'pelanggan' && <MasterCustomersDiscountsTab sectionMode="customers" />}
+      {tab === 'promo' && <MasterCustomersDiscountsTab sectionMode="promo" />}
       {tab === 'pengguna' && <MasterUsersTab />}
       {tab === 'impor' && <MasterImportTab />}
     </div>

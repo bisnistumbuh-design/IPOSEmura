@@ -24,6 +24,7 @@ import {
   getExpiryStatus,
   resolveProductLifecycleType,
   resolveProductStocks,
+  summarizeStockTransfersByProduct,
 } from '../utils/purchaseAndAccounting';
 import { downloadCsvFile, downloadXlsxFile, type SpreadsheetCell } from '../utils/reportExporter';
 
@@ -53,6 +54,7 @@ export function LaporanPage() {
     productCategories,
     expenses,
     purchases,
+    stockTransfers,
     cashAccounts,
     depositAccounts,
     depositTopups,
@@ -268,6 +270,24 @@ export function LaporanPage() {
     [receivableCustomers]
   );
 
+  const transferSummaryByProduct = useMemo(
+    () => summarizeStockTransfersByProduct(stockTransfers),
+    [stockTransfers]
+  );
+
+  const totalMutatedUnits = useMemo(
+    () =>
+      stockTransfers.reduce(
+        (sum, tr) =>
+          sum +
+          (typeof tr.totalQty === 'number' && tr.totalQty > 0
+            ? tr.totalQty
+            : tr.items.reduce((s, it) => s + it.qty, 0)),
+        0
+      ),
+    [stockTransfers]
+  );
+
   const stockRows = useMemo(
     () =>
       products.map((p) => {
@@ -279,16 +299,19 @@ export function LaporanPage() {
           productCategories
         );
         const expiryInfo = lifecycle === 'EXPIRY' ? getExpiryStatus(p.expiryDate) : null;
+        const mutatedSummary = transferSummaryByProduct.get(p.id);
         return {
           product: p,
           ...stocks,
+          mutatedQty: mutatedSummary?.totalMutatedQty ?? 0,
+          mutatedCount: mutatedSummary?.transferCount ?? 0,
           lifecycle,
           expiryInfo,
           gudangValue: p.productType === 'FISIK' ? stocks.stockGudang * p.purchasePrice : 0,
           tokoValue: p.productType === 'FISIK' ? stocks.stockToko * p.purchasePrice : 0,
         };
       }),
-    [products, productCategories]
+    [products, productCategories, transferSummaryByProduct]
   );
 
   const activeCashierLabel = useMemo(() => {
@@ -494,8 +517,31 @@ export function LaporanPage() {
 
     if (tab === 'stok') {
       const headers = allowSensitiveFinance
-        ? ['SKU', 'Nama Barang', 'Kategori', 'Jenis Produk', 'Stok Gudang', 'Stok Toko', 'Total Stok', 'Harga Beli', 'Nilai Stok Total', 'Masa Aktif/Garansi']
-        : ['SKU', 'Nama Barang', 'Kategori', 'Jenis Produk', 'Stok Gudang', 'Stok Toko', 'Total Stok', 'Harga Jual', 'Masa Aktif/Garansi'];
+        ? [
+            'SKU',
+            'Nama Barang',
+            'Kategori',
+            'Jenis Produk',
+            'Stok Gudang',
+            'Stok Toko',
+            'Total Stok',
+            'Dimutasikan ke Toko',
+            'Harga Beli',
+            'Nilai Stok Total',
+            'Masa Aktif/Garansi',
+          ]
+        : [
+            'SKU',
+            'Nama Barang',
+            'Kategori',
+            'Jenis Produk',
+            'Stok Gudang',
+            'Stok Toko',
+            'Total Stok',
+            'Dimutasikan ke Toko',
+            'Harga Jual',
+            'Masa Aktif/Garansi',
+          ];
       const rows: SpreadsheetCell[][] = stockRows.map((row) => {
         const lifeText =
           row.lifecycle === 'EXPIRY'
@@ -512,6 +558,7 @@ export function LaporanPage() {
               row.stockGudang,
               row.stockToko,
               row.stockTotal,
+              row.mutatedQty,
               row.product.purchasePrice,
               row.gudangValue + row.tokoValue,
               lifeText,
@@ -524,14 +571,52 @@ export function LaporanPage() {
               row.stockGudang,
               row.stockToko,
               row.stockTotal,
+              row.mutatedQty,
               row.product.sellingPrice,
               lifeText,
             ];
       });
+
+      const transferHeaders = [
+        'Waktu Mutasi (WIB)',
+        'Tanggal Mutasi',
+        'No. Mutasi',
+        'Total Unit',
+        'Rincian Barang & Qty',
+        'Akun Pelaksana',
+        'Peran',
+        'Catatan',
+      ];
+      const transferRows: SpreadsheetCell[][] = stockTransfers.map((tr) => {
+        const totalQty =
+          typeof tr.totalQty === 'number' && tr.totalQty > 0
+            ? tr.totalQty
+            : tr.items.reduce((s, it) => s + it.qty, 0);
+        const detail = tr.items
+          .map((it) => `${it.sku} ${it.itemName} (${it.qty})`)
+          .join('; ');
+        return [
+          formatJakartaDateTime(tr.createdAt),
+          tr.transferDate,
+          tr.transferNumber,
+          totalQty,
+          detail,
+          tr.createdBy,
+          tr.createdByRole ?? '-',
+          tr.notes || '-',
+        ];
+      });
+
       const base = buildExportFilename('emura_laporan_stok_gudang_toko');
-      if (format === 'csv') downloadCsvFile(`${base}.csv`, headers, rows);
-      else downloadXlsxFile(`${base}.xlsx`, [{ name: 'Stok Gudang & Toko', headers, rows }]);
-      setExportNotice(`Ekspor ${format.toUpperCase()} Laporan Stok Barang berhasil diunduh.`);
+      if (format === 'csv') {
+        downloadCsvFile(`${base}.csv`, headers, rows);
+      } else {
+        downloadXlsxFile(`${base}.xlsx`, [
+          { name: 'Stok Gudang & Toko', headers, rows },
+          { name: 'Riwayat Mutasi Gudang-Toko', headers: transferHeaders, rows: transferRows },
+        ]);
+      }
+      setExportNotice(`Ekspor ${format.toUpperCase()} Laporan Stok & Mutasi Barang berhasil diunduh.`);
     }
   };
 
@@ -1453,7 +1538,7 @@ export function LaporanPage() {
       {/* TAB 6: LAPORAN STOK BARANG (GUDANG & TOKO) */}
       {tab === 'stok' && (
         <div className="space-y-4">
-          <div className="grid gap-4 sm:grid-cols-3">
+          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
             <div className="rounded-xl border border-slate-200 bg-white p-4">
               <span className="text-xs font-semibold text-slate-500">Total Unit di Gudang</span>
               <div className="mt-2 font-mono text-xl font-bold text-slate-900 tabular-nums">
@@ -1482,6 +1567,17 @@ export function LaporanPage() {
             </div>
             <div className="rounded-xl border border-slate-200 bg-white p-4">
               <span className="text-xs font-semibold text-slate-500">
+                Dimutasikan Gudang → Toko
+              </span>
+              <div className="mt-2 font-mono text-xl font-bold text-amber-800 tabular-nums">
+                {formatNumberId(totalMutatedUnits)} unit
+              </div>
+              <span className="mt-0.5 block text-[11px] text-slate-500">
+                {formatNumberId(stockTransfers.length)} dokumen mutasi
+              </span>
+            </div>
+            <div className="rounded-xl border border-slate-200 bg-white p-4">
+              <span className="text-xs font-semibold text-slate-500">
                 {allowSensitiveFinance ? 'Nilai Persediaan Total (HPP)' : 'Jumlah SKU Terdaftar'}
               </span>
               <div className="mt-2 font-mono text-xl font-bold text-[#0B5B43] tabular-nums">
@@ -1499,6 +1595,9 @@ export function LaporanPage() {
               <h2 className="text-base font-bold text-slate-900">
                 Laporan Stok Barang (Gudang &amp; Toko)
               </h2>
+              <p className="mt-0.5 text-xs text-slate-500">
+                Penjualan POS hanya memotong <strong>Stok Toko</strong>. Stok Gudang harus dimutasikan terlebih dahulu agar tersedia di Toko.
+              </p>
             </div>
             <div className="overflow-x-auto">
               <table className="w-full text-left text-xs">
@@ -1509,6 +1608,7 @@ export function LaporanPage() {
                     <th className="px-4 py-3 font-semibold text-right">Stok Gudang</th>
                     <th className="px-4 py-3 font-semibold text-right">Stok Toko</th>
                     <th className="px-4 py-3 font-semibold text-right">Total</th>
+                    <th className="px-4 py-3 font-semibold text-right">Dimutasikan</th>
                     {allowSensitiveFinance && (
                       <th className="px-4 py-3 font-semibold text-right">Nilai HPP</th>
                     )}
@@ -1518,7 +1618,7 @@ export function LaporanPage() {
                 <tbody className="divide-y divide-slate-100">
                   {stockRows.length === 0 ? (
                     <tr>
-                      <td colSpan={7} className="px-4 py-8 text-center text-slate-500">
+                      <td colSpan={8} className="px-4 py-8 text-center text-slate-500">
                         Belum ada SKU barang pada Master Data.
                       </td>
                     </tr>
@@ -1545,6 +1645,13 @@ export function LaporanPage() {
                             ? '-'
                             : formatNumberId(row.stockTotal)}
                         </td>
+                        <td className="px-4 py-2.5 text-right font-mono text-amber-800 tabular-nums">
+                          {row.product.productType === 'SALDO_DIGITAL'
+                            ? '-'
+                            : row.mutatedQty > 0
+                            ? `${formatNumberId(row.mutatedQty)} (${row.mutatedCount}x)`
+                            : '0'}
+                        </td>
                         {allowSensitiveFinance && (
                           <td className="px-4 py-2.5 text-right font-mono tabular-nums">
                             {row.product.productType === 'SALDO_DIGITAL'
@@ -1561,6 +1668,106 @@ export function LaporanPage() {
                         </td>
                       </tr>
                     ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </section>
+
+          <section className="rounded-xl border border-slate-200 bg-white">
+            <div className="border-b border-slate-200 p-4">
+              <h2 className="text-base font-bold text-slate-900">
+                Riwayat Audit Mutasi Barang (Gudang → Toko) ({stockTransfers.length})
+              </h2>
+              <p className="mt-0.5 text-xs text-slate-500">
+                Mencatat waktu pelaksanaan (WIB), jumlah barang yang dipindahkan, serta akun pelaksana mutasi.
+              </p>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="border-b border-slate-200 bg-slate-50 text-slate-600">
+                  <tr>
+                    <th className="px-4 py-3 font-semibold">No. Mutasi &amp; Kapan</th>
+                    <th className="px-4 py-3 font-semibold text-right">Total Unit</th>
+                    <th className="px-4 py-3 font-semibold">Rincian Barang &amp; Dampak Stok</th>
+                    <th className="px-4 py-3 font-semibold">Oleh Akun &amp; Catatan</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {stockTransfers.length === 0 ? (
+                    <tr>
+                      <td colSpan={4} className="px-4 py-8 text-center text-slate-500">
+                        Belum ada riwayat mutasi barang Gudang → Toko.
+                      </td>
+                    </tr>
+                  ) : (
+                    stockTransfers.map((tr) => {
+                      const docQty =
+                        typeof tr.totalQty === 'number' && tr.totalQty > 0
+                          ? tr.totalQty
+                          : tr.items.reduce((s, it) => s + it.qty, 0);
+                      return (
+                        <tr key={tr.id} className="align-top hover:bg-slate-50/60">
+                          <td className="px-4 py-3 whitespace-nowrap">
+                            <div className="font-mono font-bold text-slate-900">
+                              {tr.transferNumber}
+                            </div>
+                            <div className="text-[11px] font-medium text-slate-600">
+                              Tgl: {tr.transferDate}
+                            </div>
+                            <div className="font-mono text-[10px] text-slate-500 tabular-nums">
+                              {formatJakartaDateTime(tr.createdAt)}
+                            </div>
+                          </td>
+                          <td className="px-4 py-3 text-right whitespace-nowrap">
+                            <span className="inline-block rounded bg-emerald-100 px-2 py-0.5 font-mono font-bold text-[#0B5B43] tabular-nums">
+                              {formatNumberId(docQty)} unit
+                            </span>
+                          </td>
+                          <td className="px-4 py-3 space-y-1">
+                            {tr.items.map((it) => (
+                              <div key={it.id}>
+                                <div className="font-medium text-slate-800">
+                                  {it.sku} — {it.itemName}{' '}
+                                  <span className="font-mono font-bold text-[#0B5B43]">
+                                    ({formatNumberId(it.qty)})
+                                  </span>
+                                </div>
+                                {typeof it.beforeGudang === 'number' &&
+                                  typeof it.afterGudang === 'number' &&
+                                  typeof it.beforeToko === 'number' &&
+                                  typeof it.afterToko === 'number' && (
+                                    <div className="font-mono text-[10px] text-slate-500 tabular-nums">
+                                      Gudang: {formatNumberId(it.beforeGudang)} →{' '}
+                                      {formatNumberId(it.afterGudang)} · Toko:{' '}
+                                      {formatNumberId(it.beforeToko)} →{' '}
+                                      {formatNumberId(it.afterToko)}
+                                    </div>
+                                  )}
+                              </div>
+                            ))}
+                          </td>
+                          <td className="px-4 py-3 text-slate-700">
+                            <div className="font-semibold text-slate-900">
+                              {tr.createdBy}
+                              {tr.createdByRole ? (
+                                <span className="ml-1.5 rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-slate-700">
+                                  {tr.createdByRole}
+                                </span>
+                              ) : null}
+                            </div>
+                            {tr.createdByUsername && (
+                              <div className="font-mono text-[10px] text-slate-500">
+                                @{tr.createdByUsername}
+                              </div>
+                            )}
+                            <div className="mt-0.5 text-[11px] text-slate-500">
+                              {tr.notes || '-'}
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })
                   )}
                 </tbody>
               </table>

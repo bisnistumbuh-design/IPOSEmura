@@ -19,6 +19,7 @@ import type {
   PurchaseRecord,
   RewardRedemptionRecord,
   SalesTransactionRecord,
+  StockTransferRecord,
 } from '../types/emura';
 import { roundCurrency } from './posCalculator';
 
@@ -1063,4 +1064,251 @@ export function buildCashLedgerReport(params: {
     })
     .sort((a, b) => (b.entryDate === a.entryDate ? b.id.localeCompare(a.id) : b.entryDate.localeCompare(a.entryDate)));
 }
+
+export interface ResolvedStockTransferLine {
+  product: ProductItem;
+  qty: number;
+  beforeGudang: number;
+  afterGudang: number;
+  beforeToko: number;
+  afterToko: number;
+}
+
+export type StockTransferValidationResult =
+  | { ok: true; items: ResolvedStockTransferLine[]; totalQty: number }
+  | { ok: false; message: string };
+
+export function aggregateStockTransferItems(
+  rawItems: Array<{ productId: string; qty: number }>,
+  products: ProductItem[]
+): StockTransferValidationResult {
+  if (!rawItems || rawItems.length === 0) {
+    return { ok: false, message: 'Pilih minimal 1 barang fisik untuk mutasi Gudang ke Toko.' };
+  }
+
+  const productById = new Map(products.map((p) => [p.id, p]));
+  const aggregatedQty = new Map<string, number>();
+  const order: string[] = [];
+
+  for (const row of rawItems) {
+    const productId = (row.productId ?? '').trim();
+    const qty = Math.round((Number(row.qty) || 0) * 1000) / 1000;
+    if (!productId) {
+      return { ok: false, message: 'Setiap baris mutasi wajib memilih barang dari Gudang.' };
+    }
+    if (!Number.isFinite(qty) || qty <= 0) {
+      const p = productById.get(productId);
+      return {
+        ok: false,
+        message: `Qty mutasi untuk ${p?.name ?? 'barang dipilih'} harus lebih dari 0.`,
+      };
+    }
+    if (!aggregatedQty.has(productId)) {
+      order.push(productId);
+      aggregatedQty.set(productId, qty);
+    } else {
+      aggregatedQty.set(
+        productId,
+        Math.round(((aggregatedQty.get(productId) ?? 0) + qty) * 1000) / 1000
+      );
+    }
+  }
+
+  const resolved: ResolvedStockTransferLine[] = [];
+  let totalQty = 0;
+
+  for (const productId of order) {
+    const product = productById.get(productId);
+    if (!product || product.productType === 'SALDO_DIGITAL') {
+      return {
+        ok: false,
+        message: 'Hanya barang fisik aktif yang dapat dimutasikan dari Gudang ke Toko.',
+      };
+    }
+    const qty = aggregatedQty.get(productId) ?? 0;
+    const { stockGudang, stockToko } = resolveProductStocks(product);
+    if (stockGudang <= 0) {
+      return {
+        ok: false,
+        message: `Stok Gudang ${product.name} (${product.sku}) kosong (0 ${product.unitName}).`,
+      };
+    }
+    if (stockGudang < qty) {
+      return {
+        ok: false,
+        message: `Stok Gudang ${product.name} tidak mencukupi (tersedia ${stockGudang} ${product.unitName}, diminta ${qty} ${product.unitName}).`,
+      };
+    }
+    const afterGudang = Math.max(0, Math.round((stockGudang - qty) * 1000) / 1000);
+    const afterToko = Math.round((stockToko + qty) * 1000) / 1000;
+    resolved.push({
+      product,
+      qty,
+      beforeGudang: stockGudang,
+      afterGudang,
+      beforeToko: stockToko,
+      afterToko,
+    });
+    totalQty = Math.round((totalQty + qty) * 1000) / 1000;
+  }
+
+  return { ok: true, items: resolved, totalQty };
+}
+
+export interface ProductTransferSummary {
+  totalMutatedQty: number;
+  transferCount: number;
+  lastTransferAt: string;
+  lastTransferDate: string;
+  lastTransferBy: string;
+  lastTransferNumber: string;
+}
+
+export function summarizeStockTransfersByProduct(
+  transfers: StockTransferRecord[]
+): Map<string, ProductTransferSummary> {
+  const map = new Map<string, ProductTransferSummary>();
+  const sorted = [...transfers].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+
+  for (const tr of sorted) {
+    for (const item of tr.items) {
+      const qty = Math.max(0, Number(item.qty) || 0);
+      if (qty <= 0) continue;
+      const existing = map.get(item.productId);
+      if (!existing) {
+        map.set(item.productId, {
+          totalMutatedQty: Math.round(qty * 1000) / 1000,
+          transferCount: 1,
+          lastTransferAt: tr.createdAt,
+          lastTransferDate: tr.transferDate,
+          lastTransferBy: tr.createdBy,
+          lastTransferNumber: tr.transferNumber,
+        });
+      } else {
+        existing.totalMutatedQty = Math.round((existing.totalMutatedQty + qty) * 1000) / 1000;
+        existing.transferCount += 1;
+      }
+    }
+  }
+  return map;
+}
+
+export type PhysicalStoreStockValidationResult =
+  | { ok: true }
+  | {
+      ok: false;
+      product: ProductItem;
+      requestedQty: number;
+      stockToko: number;
+      stockGudang: number;
+      message: string;
+    };
+
+export function validatePhysicalStoreStockAvailability(
+  lines: Array<{ product: ProductItem; qty: number; isDirectDeposit?: boolean }>,
+  products: ProductItem[]
+): PhysicalStoreStockValidationResult {
+  const productById = new Map(products.map((p) => [p.id, p]));
+  const neededById = new Map<string, number>();
+
+  for (const line of lines) {
+    if (line.isDirectDeposit || line.product.productType === 'SALDO_DIGITAL') continue;
+    const qty = Math.round((Number(line.qty) || 0) * 1000) / 1000;
+    neededById.set(
+      line.product.id,
+      Math.round(((neededById.get(line.product.id) ?? 0) + qty) * 1000) / 1000
+    );
+  }
+
+  for (const [productId, requestedQty] of neededById.entries()) {
+    const product = productById.get(productId);
+    if (!product) {
+      return {
+        ok: false,
+        product: lines.find((l) => l.product.id === productId)!.product,
+        requestedQty,
+        stockToko: 0,
+        stockGudang: 0,
+        message: 'Barang fisik tidak ditemukan di master produk.',
+      };
+    }
+    const { stockGudang, stockToko } = resolveProductStocks(product);
+    if (stockToko <= 0 || stockToko < requestedQty) {
+      const gudangHint =
+        stockGudang > 0
+          ? ` Stok tersedia di Gudang: ${stockGudang} ${product.unitName} — lakukan Mutasi Gudang -> Toko terlebih dahulu.`
+          : ' Stok di Gudang juga kosong (0).';
+      return {
+        ok: false,
+        product,
+        requestedQty,
+        stockToko,
+        stockGudang,
+        message: `Penjualan hanya boleh dari Stok Toko. Stok Toko ${product.name} tersisa ${stockToko} ${product.unitName} (diminta ${requestedQty} ${product.unitName}).${gudangHint}`,
+      };
+    }
+  }
+
+  return { ok: true };
+}
+
+export function isPlaceholderOrChipValue(value: string | undefined | null): boolean {
+  const trimmed = (value ?? '').trim();
+  if (!trimmed) return true;
+  const lower = trimmed.toLowerCase();
+  if (lower === '0' || lower === '-' || lower === 'none' || lower === 'null' || lower === 'n/a') {
+    return true;
+  }
+  // Angka murni (misal nomor chip 0812xxxx atau 000) dianggap nomor chip, bukan nama saldo
+  if (/^\d+$/.test(trimmed)) return true;
+  return false;
+}
+
+export function resolveDepositBalanceName(dep: {
+  provider?: string;
+  accountName?: string;
+  code?: string;
+}): string {
+  const provider = (dep.provider ?? '').trim();
+  const accountName = (dep.accountName ?? '').trim();
+  const code = (dep.code ?? '').trim();
+
+  if (provider && !isPlaceholderOrChipValue(provider)) {
+    return provider;
+  }
+  if (accountName && !isPlaceholderOrChipValue(accountName)) {
+    return accountName;
+  }
+  if (provider && provider !== '0' && provider !== '-') {
+    return provider;
+  }
+  if (code) return code;
+  return 'Akun Deposit';
+}
+
+export function formatDepositDropdownLabel(
+  dep: { id?: string; provider?: string; accountName?: string; code?: string },
+  allDeposits: Array<{ id?: string; provider?: string; accountName?: string; code?: string }>
+): string {
+  const baseName = resolveDepositBalanceName(dep);
+  const baseNorm = baseName.toLowerCase();
+  const duplicateCount = allDeposits.filter(
+    (other) => resolveDepositBalanceName(other).toLowerCase() === baseNorm
+  ).length;
+
+  if (duplicateCount <= 1) {
+    return baseName;
+  }
+
+  const acc = (dep.accountName ?? '').trim();
+  if (acc && !isPlaceholderOrChipValue(acc) && acc.toLowerCase() !== baseNorm) {
+    return `${baseName} · ${acc}`;
+  }
+  const code = (dep.code ?? '').trim();
+  if (code) {
+    return `${baseName} · ${code}`;
+  }
+  return baseName;
+}
+
 

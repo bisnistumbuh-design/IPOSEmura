@@ -345,13 +345,69 @@ export function normalizePromoCode(raw: string): string {
     .slice(0, 32);
 }
 
+export function formatPromoTermsSummary(promo: DiscountCodeRecord): string {
+  const isGeneral =
+    promo.promoMode === 'UMUM' ||
+    (promo.targetScope === 'ALL_ITEMS' &&
+      (!promo.customerScope || promo.customerScope === 'ALL_CUSTOMERS') &&
+      promo.scheduleScope === 'ANY_DAY' &&
+      (promo.minSpend ?? 0) <= 0);
+
+  if (isGeneral) {
+    return 'Berlaku Umum · Semua barang, semua pelanggan, setiap hari, tanpa min. belanja';
+  }
+
+  const parts: string[] = [];
+
+  if (promo.targetScope === 'PHYSICAL_ONLY') {
+    parts.push('Khusus Barang Fisik');
+  } else if (promo.targetScope === 'SPECIFIC_PRODUCTS') {
+    parts.push(`Barang Tertentu (${promo.targetProductIds.length} SKU)`);
+  } else {
+    parts.push('Semua Barang & Saldo');
+  }
+
+  const custScope = promo.customerScope ?? 'ALL_CUSTOMERS';
+  if (custScope === 'MEMBERS_ONLY') {
+    parts.push('Member Terdaftar');
+  } else if (custScope === 'SPECIFIC_LEVELS') {
+    const lvls = (promo.allowedCustomerLevels ?? []).join(', ') || '-';
+    parts.push(`Level ${lvls}`);
+  } else {
+    parts.push('Semua Pelanggan');
+  }
+
+  if (promo.scheduleScope === 'SPECIFIC_DAYS') {
+    const days = promo.allowedDays
+      .slice()
+      .sort((a, b) => a - b)
+      .map((d) => JAKARTA_WEEKDAY_LABELS[d] ?? String(d))
+      .join(', ');
+    parts.push(`Hari ${days || '-'}`);
+  } else if (promo.scheduleScope === 'DATE_RANGE') {
+    parts.push(`Tgl ${promo.startDate || '-'} s.d. ${promo.endDate || '-'}`);
+  } else {
+    parts.push('Setiap Hari');
+  }
+
+  if ((promo.minSpend ?? 0) > 0) {
+    parts.push(`Min. Rp${promo.minSpend.toLocaleString('id-ID')}`);
+  }
+  if (promo.maxDiscountAmount && promo.maxDiscountAmount > 0) {
+    parts.push(`Maks. Potongan Rp${promo.maxDiscountAmount.toLocaleString('id-ID')}`);
+  }
+
+  return `Ketentuan Berlaku · ${parts.join(' · ')}`;
+}
+
 /**
- * Validasi & perhitungan Kode Diskon Promo untuk barang tertentu dan/atau hari tertentu.
+ * Validasi & perhitungan Kode Diskon Promo (Umum atau dengan Ketentuan Berlaku: barang, pelanggan, hari/tanggal, min. belanja).
  */
 export function resolvePromoCodeDiscount(params: {
   codeInput: string;
   promoCodes: DiscountCodeRecord[];
   items: CartItem[];
+  customer?: CustomerRecord | null;
   referenceDate?: Date;
 }): PromoCodeDiscountResult {
   const normalizedCode = normalizePromoCode(params.codeInput);
@@ -362,7 +418,7 @@ export function resolvePromoCodeDiscount(params: {
       discountAmount: 0,
       eligibleSubtotal: 0,
       matchedProductNames: [],
-      reason: 'Masukkan kode diskon terlebih dahulu.',
+      reason: 'Masukkan kode promo terlebih dahulu.',
     };
   }
 
@@ -374,7 +430,7 @@ export function resolvePromoCodeDiscount(params: {
       discountAmount: 0,
       eligibleSubtotal: 0,
       matchedProductNames: [],
-      reason: `Kode diskon "${normalizedCode}" tidak ditemukan.`,
+      reason: `Kode promo "${normalizedCode}" tidak ditemukan.`,
     };
   }
 
@@ -385,8 +441,39 @@ export function resolvePromoCodeDiscount(params: {
       discountAmount: 0,
       eligibleSubtotal: 0,
       matchedProductNames: [],
-      reason: `Kode diskon "${promo.code}" sedang nonaktif.`,
+      reason: `Kode promo "${promo.code}" sedang nonaktif.`,
     };
+  }
+
+  const customerScope = promo.customerScope ?? 'ALL_CUSTOMERS';
+  const customer = params.customer ?? null;
+  const isRegisteredCustomer = Boolean(customer && customer.code !== 'UMUM');
+
+  if (customerScope === 'MEMBERS_ONLY' && !isRegisteredCustomer) {
+    return {
+      valid: false,
+      promo,
+      discountAmount: 0,
+      eligibleSubtotal: 0,
+      matchedProductNames: [],
+      reason: `Kode "${promo.code}" hanya berlaku untuk pelanggan terdaftar (selain UMUM).`,
+    };
+  }
+
+  if (customerScope === 'SPECIFIC_LEVELS') {
+    const allowedLevels = promo.allowedCustomerLevels ?? [];
+    if (!isRegisteredCustomer || !customer || !allowedLevels.includes(customer.level)) {
+      return {
+        valid: false,
+        promo,
+        discountAmount: 0,
+        eligibleSubtotal: 0,
+        matchedProductNames: [],
+        reason: `Kode "${promo.code}" hanya berlaku untuk pelanggan level: ${
+          allowedLevels.join(', ') || '-'
+        }.`,
+      };
+    }
   }
 
   const { ymd, dayOfWeek, dayLabel } = getJakartaDateParts(params.referenceDate ?? new Date());
@@ -437,7 +524,7 @@ export function resolvePromoCodeDiscount(params: {
       discountAmount: 0,
       eligibleSubtotal: 0,
       matchedProductNames: [],
-      reason: 'Tambahkan item ke daftar nota sebelum memakai kode diskon.',
+      reason: 'Tambahkan item ke daftar nota sebelum memakai kode promo.',
     };
   }
 
@@ -449,14 +536,27 @@ export function resolvePromoCodeDiscount(params: {
     const lineUnitPrice = getCartLineUnitPrice(line);
     const netUnit = Math.max(0, lineUnitPrice - Math.max(0, line.discountPerUnit));
     const lineNet = roundCurrency(netUnit * Math.max(0, line.qty));
+    const isPhysicalLine = !line.isDirectDeposit && line.product.productType === 'FISIK';
     const eligible =
       promo.targetScope === 'ALL_ITEMS' ||
-      (!line.isDirectDeposit && targetSet.has(line.product.id));
+      (promo.targetScope === 'PHYSICAL_ONLY' && isPhysicalLine) ||
+      (promo.targetScope === 'SPECIFIC_PRODUCTS' && !line.isDirectDeposit && targetSet.has(line.product.id));
     if (eligible && lineNet > 0) {
       eligibleSubtotal = roundCurrency(eligibleSubtotal + lineNet);
       const name = getCartLineName(line);
       if (!matchedProductNames.includes(name)) matchedProductNames.push(name);
     }
+  }
+
+  if (promo.targetScope === 'PHYSICAL_ONLY' && eligibleSubtotal <= 0) {
+    return {
+      valid: false,
+      promo,
+      discountAmount: 0,
+      eligibleSubtotal: 0,
+      matchedProductNames: [],
+      reason: `Kode "${promo.code}" hanya berlaku untuk penjualan barang fisik (belum ada barang fisik di nota).`,
+    };
   }
 
   if (promo.targetScope === 'SPECIFIC_PRODUCTS' && eligibleSubtotal <= 0) {
@@ -503,7 +603,7 @@ export function resolvePromoCodeDiscount(params: {
     reason:
       discountAmount > 0
         ? `Kode ${promo.code} diterapkan (${promo.name}).`
-        : 'Nominal potongan kode diskon 0.',
+        : 'Nominal potongan kode promo 0.',
   };
 }
 

@@ -11,6 +11,7 @@ import {
   Wallet,
   X,
 } from 'lucide-react';
+import { Link } from 'react-router-dom';
 import { AccessDeniedView } from '../components/AccessDeniedView';
 import { useAuth } from '../context/AuthContext';
 import { useEmuraData } from '../context/EmuraDataContext';
@@ -27,14 +28,23 @@ import {
   calculateSplitPayment,
   findExactBarcodeOrSkuMatch,
   findPosProductsByQuery,
+  formatPromoTermsSummary,
   getCartLinePurchasePrice,
   normalizePromoCode,
   resolveCustomerDiscount,
   resolvePromoCodeDiscount,
   roundCurrency,
 } from '../utils/posCalculator';
-import { resolveProductStocks } from '../utils/purchaseAndAccounting';
-import { canPerformAction } from '../utils/rbac';
+import {
+  formatDepositDropdownLabel,
+  resolveDepositBalanceName,
+  resolveProductStocks,
+} from '../utils/purchaseAndAccounting';
+import {
+  canManageCustomersAndDiscounts,
+  canManageStockTransfer,
+  canPerformAction,
+} from '../utils/rbac';
 
 const VIRTUAL_UMUM_ID = '__UMUM__';
 const DIRECT_DEPOSIT_PRODUCT_ID = '__DIRECT_DEPOSIT__';
@@ -233,9 +243,10 @@ export function PosPage() {
         const jual = roundCurrency(Math.max(0, Number(row.sellingPriceInput) || 0));
         if (modal <= 0 && jual <= 0) continue;
         const dep = row.depositAccountId ? depositLookup.get(row.depositAccountId) : undefined;
+        const depLabel = dep ? resolveDepositBalanceName(dep) : '';
         const label =
           row.customItemName.trim() ||
-          (dep ? `Penjualan Saldo ${dep.accountName}` : 'Penjualan Saldo Digital');
+          (depLabel ? `Penjualan Saldo ${depLabel}` : 'Penjualan Saldo Digital');
         const syntheticProduct: ProductItem = {
           id: DIRECT_DEPOSIT_PRODUCT_ID,
           sku: 'DEP-DIRECT',
@@ -246,10 +257,10 @@ export function PosPage() {
           categoryCode: 'SLD',
           categoryName: 'Saldo Digital',
           depositAccountId: dep?.id ?? (row.depositAccountId || null),
-          depositAccountName: dep?.accountName ?? '',
+          depositAccountName: depLabel,
           brandName: dep?.provider ?? '',
           unitName: 'TRX',
-          supplierName: dep?.provider ?? '-',
+          supplierName: depLabel || '-',
           purchasePrice: modal,
           sellingPrice: jual,
           stockQty: 0,
@@ -346,7 +357,7 @@ export function PosPage() {
     for (const [depId, needed] of depositNeedByAccount.entries()) {
       const dep = depositLookup.get(depId);
       if (dep && dep.balance + 0.009 < needed) {
-        insufficientDepositMsg = `Saldo ${dep.accountName} kurang ${formatRupiah(
+        insufficientDepositMsg = `Saldo ${resolveDepositBalanceName(dep)} kurang ${formatRupiah(
           needed - dep.balance
         )} (dibutuhkan modal ${formatRupiah(needed)}, tersedia ${formatRupiah(dep.balance)}).`;
         break;
@@ -395,8 +406,9 @@ export function PosPage() {
       codeInput: appliedPromoCode,
       promoCodes: discountCodes,
       items: resolvedCart,
+      customer: selectedCustomer ?? null,
     });
-  }, [appliedPromoCode, discountCodes, resolvedCart]);
+  }, [appliedPromoCode, discountCodes, resolvedCart, selectedCustomer]);
 
   const promoDiscountAmount =
     promoEvaluation && promoEvaluation.valid
@@ -448,6 +460,8 @@ export function PosPage() {
 
   const canCreateSale =
     currentUserOverride?.moduleAccess?.pos === true || canPerformAction(user.role, 'pos', 'CREATE');
+  const canUseStockTransfer = canManageStockTransfer(user.role);
+  const canManagePromo = canManageCustomersAndDiscounts(user.role);
   const unpaidAllowed = Boolean(selectedCustomer && selectedCustomer.code !== 'UMUM');
 
   const handleSelectPayMode = (nextMode: SimplePayMode) => {
@@ -593,7 +607,7 @@ export function PosPage() {
     const prod = productLookup.get(row.selectedProductId);
     if (!prod) return;
 
-    const { stockToko } = resolveProductStocks(prod);
+    const { stockToko, stockGudang } = resolveProductStocks(prod);
     const otherQty = rows.reduce((sum, r) => {
       if (r.rowId !== rowId && r.mode === 'FISIK' && r.selectedProductId === prod.id) {
         return sum + r.qty;
@@ -606,7 +620,11 @@ export function PosPage() {
     if (safeQty > maxForRow) {
       setFeedback({
         ok: false,
-        text: `Qty ${prod.name} melebihi Stok Toko tersedia (${stockToko} ${prod.unitName}).`,
+        text: `Penjualan hanya boleh dari Stok Toko. Stok Toko ${prod.name} tersisa ${stockToko} ${prod.unitName}.${
+          stockGudang > 0
+            ? ` Stok di Gudang: ${stockGudang} ${prod.unitName} — lakukan Mutasi Gudang → Toko terlebih dahulu.`
+            : ''
+        }`,
       });
       setRows((prev) =>
         prev.map((r) => (r.rowId === rowId ? { ...r, qty: Math.max(1, maxForRow) } : r))
@@ -847,13 +865,24 @@ export function PosPage() {
       {feedback && (
         <div
           role="status"
-          className={`rounded-xl border px-4 py-3 text-xs font-medium ${
+          className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border px-4 py-3 text-xs font-medium ${
             feedback.ok
               ? 'border-emerald-200 bg-emerald-50 text-emerald-900'
               : 'border-rose-200 bg-rose-50 text-rose-800'
           }`}
         >
-          {feedback.text}
+          <span>{feedback.text}</span>
+          {!feedback.ok &&
+            feedback.text.includes('Mutasi Gudang') &&
+            canAccessModule('pembelian') &&
+            canUseStockTransfer && (
+              <Link
+                to="/mutasi"
+                className="inline-flex h-8 items-center rounded-lg bg-[#0B5B43] px-3 text-[11px] font-bold text-white hover:bg-[#084432] whitespace-nowrap"
+              >
+                Buka Mutasi Gudang → Toko
+              </Link>
+            )}
         </div>
       )}
 
@@ -1153,7 +1182,7 @@ export function PosPage() {
                                   </div>
                                 ) : (
                                   matches.map((prod, idx) => {
-                                    const { stockToko } = resolveProductStocks(prod);
+                                    const { stockToko, stockGudang } = resolveProductStocks(prod);
                                     const out = stockToko <= 0;
                                     return (
                                       <button
@@ -1185,6 +1214,11 @@ export function PosPage() {
                                             >
                                               {formatNumberId(stockToko)}
                                             </span>
+                                            {out && stockGudang > 0 && (
+                                              <span className="ml-1 font-semibold text-amber-700">
+                                                (Gudang: {formatNumberId(stockGudang)} · Perlu Mutasi)
+                                              </span>
+                                            )}
                                           </div>
                                         </div>
                                         <span className="shrink-0 font-mono font-bold text-[#0B5B43] tabular-nums">
@@ -1201,13 +1235,13 @@ export function PosPage() {
                       ) : (
                         /* Form Saldo Digital Rapi dan Lega */
                         <div className="space-y-1.5">
-                          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-[1.35fr_1.35fr_1fr_1fr]">
+                          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-[1.6fr_1.25fr_0.9fr_0.9fr]">
                             <div>
                               <label
                                 htmlFor={`dep-acc-${row.rowId}`}
                                 className="block whitespace-nowrap text-[11px] font-medium text-slate-600"
                               >
-                                Akun Deposit
+                                Akun Deposit (Nama Saldo)
                               </label>
                               <select
                                 id={`dep-acc-${row.rowId}`}
@@ -1225,7 +1259,8 @@ export function PosPage() {
                                 ) : (
                                   activeDepositAccounts.map((dep) => (
                                     <option key={dep.id} value={dep.id}>
-                                      {dep.accountName} ({formatRupiah(dep.balance)})
+                                      {formatDepositDropdownLabel(dep, activeDepositAccounts)} (
+                                      {formatRupiah(dep.balance)})
                                     </option>
                                   ))
                                 )}
@@ -1412,7 +1447,7 @@ export function PosPage() {
       {/* 2. RINGKASAN PELANGGAN, PROMO & PEMBAYARAN */}
       <div className="grid gap-5 lg:grid-cols-12 items-start">
         {/* Kiri: Pelanggan, Promo & Info Gabungan */}
-        <section className="lg:col-span-5 rounded-xl border border-slate-200 bg-white p-5 space-y-4">
+        <section className="min-w-0 lg:col-span-5 rounded-xl border border-slate-200 bg-white p-5 space-y-4">
           <h2 className="text-sm font-bold text-slate-900">Pelanggan & Diskon</h2>
 
           {cartComposition.isMixed && (
@@ -1474,14 +1509,24 @@ export function PosPage() {
           </div>
 
           <div className="border-t border-slate-100 pt-4 space-y-2">
-            <label
-              htmlFor="pos-promo-code"
-              className="flex items-center gap-1.5 text-xs font-semibold text-slate-700"
-            >
-              <Ticket className="h-3.5 w-3.5 text-[#0B5B43]" aria-hidden="true" />
-              <span>Kode Diskon / Promo</span>
-            </label>
-            <div className="flex gap-2">
+            <div className="flex items-center justify-between gap-2">
+              <label
+                htmlFor="pos-promo-code"
+                className="flex items-center gap-1.5 text-xs font-semibold text-slate-700"
+              >
+                <Ticket className="h-3.5 w-3.5 text-[#0B5B43]" aria-hidden="true" />
+                <span>Kode Diskon / Promo</span>
+              </label>
+              {canManagePromo && (
+                <Link
+                  to="/master?tab=promo"
+                  className="text-[11px] font-semibold text-[#0B5B43] hover:underline whitespace-nowrap"
+                >
+                  + Buat / Kelola Promo
+                </Link>
+              )}
+            </div>
+            <div className="flex min-w-0 gap-2">
               <input
                 id="pos-promo-code"
                 type="text"
@@ -1494,7 +1539,7 @@ export function PosPage() {
                   }
                 }}
                 placeholder="Masukkan kode promo..."
-                className="h-9 flex-1 rounded-lg border border-slate-200 bg-white px-2.5 font-mono text-xs uppercase focus:border-[#0B5B43] focus:outline-none"
+                className="h-9 min-w-0 flex-1 rounded-lg border border-slate-200 bg-white px-2.5 font-mono text-xs uppercase focus:border-[#0B5B43] focus:outline-none"
               />
               <button
                 type="button"
@@ -1524,6 +1569,7 @@ export function PosPage() {
                     <button
                       key={c.id}
                       type="button"
+                      title={formatPromoTermsSummary(c)}
                       onClick={() => handleApplyPromoCode(c.code)}
                       className={`rounded border px-2 py-0.5 font-mono text-[10px] font-semibold transition-colors ${
                         appliedPromoCode === c.code
@@ -1539,17 +1585,24 @@ export function PosPage() {
 
             {promoEvaluation && (
               <div
-                className={`rounded-lg px-3 py-1.5 text-[11px] font-medium ${
+                className={`rounded-lg px-3 py-2 text-[11px] font-medium space-y-0.5 ${
                   promoEvaluation.valid
                     ? 'bg-emerald-50 text-[#0B5B43]'
                     : 'bg-rose-50 text-rose-800'
                 }`}
               >
-                {promoEvaluation.reason}
-                {promoEvaluation.valid && promoDiscountAmount > 0 && (
-                  <span className="ml-1 font-mono font-bold">
-                    (−{formatRupiah(promoDiscountAmount)})
-                  </span>
+                <div>
+                  {promoEvaluation.reason}
+                  {promoEvaluation.valid && promoDiscountAmount > 0 && (
+                    <span className="ml-1 font-mono font-bold">
+                      (−{formatRupiah(promoDiscountAmount)})
+                    </span>
+                  )}
+                </div>
+                {promoEvaluation.promo && (
+                  <div className="text-[10px] opacity-85">
+                    {formatPromoTermsSummary(promoEvaluation.promo)}
+                  </div>
                 )}
               </div>
             )}

@@ -30,6 +30,8 @@ import type {
   ProductKindRecord,
   ProductLifecycleType,
   ProductType,
+  PromoCustomerScope,
+  PromoMode,
   PromoScheduleScope,
   PromoTargetScope,
   PurchaseLineRecord,
@@ -56,6 +58,7 @@ import {
   roundCurrency,
 } from '../utils/posCalculator';
 import {
+  aggregateStockTransferItems,
   buildApPaymentJournalLines,
   buildCustomerPaymentJournalLines,
   buildDepositTopupJournalLines,
@@ -69,14 +72,17 @@ import {
   findCanonicalCategory,
   normalizeCategoryCode,
   normalizeCategoryNameKey,
+  resolveDepositBalanceName,
   resolveProductLifecycleType,
   resolveProductStocks,
+  validatePhysicalStoreStockAvailability,
 } from '../utils/purchaseAndAccounting';
 import {
   canManageAppUsers,
   canManageCatalogAndSuppliers,
   canManageCustomersAndDiscounts,
   canManageFinanceAccounts,
+  canManageStockTransfer,
   canResetMasterData,
   resolveEffectiveModuleAccess,
   resolveEffectiveSensitiveFinance,
@@ -179,12 +185,15 @@ export interface DiscountRuleInput {
 export interface DiscountCodeInput {
   code: string;
   name: string;
+  promoMode?: PromoMode;
   discountType: DiscountType;
   discountValue: number;
   minSpend: number;
   maxDiscountAmount: number | null;
   targetScope: PromoTargetScope;
   targetProductIds: string[];
+  customerScope?: PromoCustomerScope;
+  allowedCustomerLevels?: CustomerLevel[];
   scheduleScope: PromoScheduleScope;
   allowedDays: number[];
   startDate?: string;
@@ -775,10 +784,10 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
         setDepositAccounts(loadedDepositList);
       }
       const depShortNameMap = new Map<string, string>(
-        loadedDepositList.map((d) => [d.id, d.accountName])
+        loadedDepositList.map((d) => [d.id, resolveDepositBalanceName(d)])
       );
       const depNameMap = new Map<string, string>(
-        loadedDepositList.map((d) => [d.id, `${d.provider} — ${d.accountName}`])
+        loadedDepositList.map((d) => [d.id, resolveDepositBalanceName(d)])
       );
 
       const loadedCategories: ProductCategoryRecord[] = [];
@@ -1006,31 +1015,59 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
 
       if (!promoRes.error && promoRes.data) {
         setDiscountCodes(
-          promoRes.data.map((dc) => ({
-            id: String(dc.id),
-            code: String(dc.code),
-            name: String(dc.name),
-            discountType: dc.discount_type === 'NOMINAL' ? 'NOMINAL' : 'PERCENT',
-            discountValue: Number(dc.discount_value ?? 0),
-            minSpend: Number(dc.min_spend ?? 0),
-            maxDiscountAmount: dc.max_discount_amount !== null ? Number(dc.max_discount_amount) : null,
-            targetScope: dc.target_scope === 'SPECIFIC_PRODUCTS' ? 'SPECIFIC_PRODUCTS' : 'ALL_ITEMS',
-            targetProductIds: Array.isArray(dc.target_product_ids)
-              ? dc.target_product_ids.map((x: unknown) => String(x))
-              : [],
-            scheduleScope:
+          promoRes.data.map((dc) => {
+            const targetScope: PromoTargetScope =
+              dc.target_scope === 'SPECIFIC_PRODUCTS'
+                ? 'SPECIFIC_PRODUCTS'
+                : dc.target_scope === 'PHYSICAL_ONLY'
+                ? 'PHYSICAL_ONLY'
+                : 'ALL_ITEMS';
+            const customerScope: PromoCustomerScope =
+              dc.customer_scope === 'MEMBERS_ONLY' || dc.customer_scope === 'SPECIFIC_LEVELS'
+                ? dc.customer_scope
+                : 'ALL_CUSTOMERS';
+            const scheduleScope: PromoScheduleScope =
               dc.schedule_scope === 'SPECIFIC_DAYS' || dc.schedule_scope === 'DATE_RANGE'
                 ? dc.schedule_scope
-                : 'ANY_DAY',
-            allowedDays: Array.isArray(dc.allowed_days)
-              ? dc.allowed_days.map((d: unknown) => Number(d)).filter((n: number) => Number.isInteger(n))
-              : [],
-            startDate: dc.start_date ? String(dc.start_date) : undefined,
-            endDate: dc.end_date ? String(dc.end_date) : undefined,
-            description: dc.description ? String(dc.description) : undefined,
-            isActive: dc.is_active !== false,
-            createdAt: String(dc.created_at ?? new Date().toISOString()),
-          }))
+                : 'ANY_DAY';
+            const minSpend = Number(dc.min_spend ?? 0);
+            const inferredMode: PromoMode =
+              dc.promo_mode === 'UMUM' || dc.promo_mode === 'BERSYARAT'
+                ? dc.promo_mode
+                : targetScope === 'ALL_ITEMS' &&
+                  customerScope === 'ALL_CUSTOMERS' &&
+                  scheduleScope === 'ANY_DAY' &&
+                  minSpend <= 0
+                ? 'UMUM'
+                : 'BERSYARAT';
+            return {
+              id: String(dc.id),
+              code: String(dc.code),
+              name: String(dc.name),
+              promoMode: inferredMode,
+              discountType: dc.discount_type === 'NOMINAL' ? 'NOMINAL' : 'PERCENT',
+              discountValue: Number(dc.discount_value ?? 0),
+              minSpend,
+              maxDiscountAmount: dc.max_discount_amount !== null ? Number(dc.max_discount_amount) : null,
+              targetScope,
+              targetProductIds: Array.isArray(dc.target_product_ids)
+                ? dc.target_product_ids.map((x: unknown) => String(x))
+                : [],
+              customerScope,
+              allowedCustomerLevels: Array.isArray(dc.allowed_customer_levels)
+                ? dc.allowed_customer_levels.map((lv: unknown) => String(lv) as CustomerLevel)
+                : [],
+              scheduleScope,
+              allowedDays: Array.isArray(dc.allowed_days)
+                ? dc.allowed_days.map((d: unknown) => Number(d)).filter((n: number) => Number.isInteger(n))
+                : [],
+              startDate: dc.start_date ? String(dc.start_date) : undefined,
+              endDate: dc.end_date ? String(dc.end_date) : undefined,
+              description: dc.description ? String(dc.description) : undefined,
+              isActive: dc.is_active !== false,
+              createdAt: String(dc.created_at ?? new Date().toISOString()),
+            };
+          })
         );
       }
 
@@ -1210,23 +1247,56 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
             sku: ti.sku,
             itemName: ti.item_name,
             qty: Number(ti.qty ?? 0),
+            beforeGudang:
+              ti.before_gudang !== null && ti.before_gudang !== undefined
+                ? Number(ti.before_gudang)
+                : undefined,
+            afterGudang:
+              ti.after_gudang !== null && ti.after_gudang !== undefined
+                ? Number(ti.after_gudang)
+                : undefined,
+            beforeToko:
+              ti.before_toko !== null && ti.before_toko !== undefined
+                ? Number(ti.before_toko)
+                : undefined,
+            afterToko:
+              ti.after_toko !== null && ti.after_toko !== undefined
+                ? Number(ti.after_toko)
+                : undefined,
           };
           const arr = itemsByTransferId.get(ti.transfer_id) ?? [];
           arr.push(item);
           itemsByTransferId.set(ti.transfer_id, arr);
         }
         setStockTransfers(
-          transferRes.data.map((tr) => ({
-            id: tr.id,
-            transferNumber: tr.transfer_number,
-            transferDate: tr.transfer_date ?? String(tr.created_at).slice(0, 10),
-            fromLocation: (tr.from_location ?? 'GUDANG') as StockLocation,
-            toLocation: (tr.to_location ?? 'TOKO') as StockLocation,
-            notes: tr.notes ?? '',
-            createdBy: userMap.get(tr.created_by)?.fullName ?? 'Pengguna',
-            createdAt: tr.created_at,
-            items: itemsByTransferId.get(tr.id) ?? [],
-          }))
+          transferRes.data.map((tr) => {
+            const items = itemsByTransferId.get(tr.id) ?? [];
+            const actorProfile = userMap.get(tr.created_by);
+            const fallbackActorName =
+              tr.created_by === user.id ? user.fullName : actorProfile?.fullName ?? 'Pengguna';
+            const totalQtyComputed =
+              Number(tr.total_qty ?? 0) || items.reduce((sum, item) => sum + item.qty, 0);
+            return {
+              id: tr.id,
+              transferNumber: tr.transfer_number,
+              transferDate: tr.transfer_date ?? String(tr.created_at).slice(0, 10),
+              fromLocation: (tr.from_location ?? 'GUDANG') as StockLocation,
+              toLocation: (tr.to_location ?? 'TOKO') as StockLocation,
+              notes: tr.notes ?? '',
+              createdBy: tr.created_by_name ? String(tr.created_by_name) : fallbackActorName,
+              createdByUsername: tr.created_by_username
+                ? String(tr.created_by_username)
+                : actorProfile?.username ?? (tr.created_by === user.id ? user.username : undefined),
+              createdByRole: (tr.created_by_role
+                ? String(tr.created_by_role)
+                : actorProfile?.role ?? (tr.created_by === user.id ? user.role : undefined)) as
+                | EmuraRole
+                | undefined,
+              totalQty: Math.round(totalQtyComputed * 1000) / 1000,
+              createdAt: tr.created_at,
+              items,
+            };
+          })
         );
       }
 
@@ -2036,15 +2106,23 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
       return { ok: false, message: 'Hanya MASTER, OWNER, atau KEUANGAN yang dapat mengelola akun deposit.' };
     }
     const cleanCode = makeCode(input.code, 'DEP');
-    if (!input.provider.trim() || !input.accountName.trim()) {
-      return { ok: false, message: 'Nama provider dan nama akun deposit wajib diisi.' };
+    const cleanProvider = input.provider.trim();
+    const cleanAccountName = input.accountName.trim() || '-';
+    if (!cleanProvider) {
+      return { ok: false, message: 'Nama Saldo / Provider wajib diisi.' };
     }
     if (depositAccounts.some((d) => d.code.toUpperCase() === cleanCode)) {
       return { ok: false, message: `Kode akun deposit ${cleanCode} sudah ada.` };
     }
 
     if (isDemoMode || !supabaseClient || !user.tenantId) {
-      const created: DepositAccount = { id: makeId('dep'), ...input, code: cleanCode };
+      const created: DepositAccount = {
+        id: makeId('dep'),
+        ...input,
+        provider: cleanProvider,
+        accountName: cleanAccountName,
+        code: cleanCode,
+      };
       setDepositAccounts((prev) => [created, ...prev]);
       appendLocalAudit('Master Data', 'CREATE_DEPOSIT', `Tambah akun deposit ${cleanCode}`);
       return { ok: true, message: `Akun deposit ${cleanCode} berhasil ditambahkan.` };
@@ -2058,8 +2136,8 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
         tenant_id: user.tenantId,
         store_id: storeId,
         code: cleanCode,
-        provider_name: input.provider.trim(),
-        account_name: input.accountName.trim(),
+        provider_name: cleanProvider,
+        account_name: cleanAccountName,
         current_balance: input.balance,
         is_active: input.isActive,
       })
@@ -2077,10 +2155,19 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
       return { ok: false, message: 'Hanya MASTER, OWNER, atau KEUANGAN yang dapat mengubah akun deposit.' };
     }
     const cleanCode = makeCode(input.code, 'DEP');
+    const cleanProvider = input.provider.trim();
+    const cleanAccountName = input.accountName.trim() || '-';
+    if (!cleanProvider) {
+      return { ok: false, message: 'Nama Saldo / Provider wajib diisi.' };
+    }
 
     if (isDemoMode || !supabaseClient || !user.tenantId) {
       setDepositAccounts((prev) =>
-        prev.map((d) => (d.id === id ? { ...d, ...input, code: cleanCode } : d))
+        prev.map((d) =>
+          d.id === id
+            ? { ...d, ...input, provider: cleanProvider, accountName: cleanAccountName, code: cleanCode }
+            : d
+        )
       );
       appendLocalAudit('Master Data', 'UPDATE_DEPOSIT', `Edit akun deposit ${cleanCode}`);
       return { ok: true, message: `Akun deposit ${cleanCode} berhasil diperbarui.` };
@@ -2090,8 +2177,8 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
       .from('deposit_accounts')
       .update({
         code: cleanCode,
-        provider_name: input.provider.trim(),
-        account_name: input.accountName.trim(),
+        provider_name: cleanProvider,
+        account_name: cleanAccountName,
         current_balance: input.balance,
         is_active: input.isActive,
       })
@@ -2544,14 +2631,27 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
     if (input.discountType === 'PERCENT' && input.discountValue > 100) {
       return { ok: false, message: 'Diskon persentase maksimal 100%.' };
     }
-    if (input.targetScope === 'SPECIFIC_PRODUCTS' && input.targetProductIds.length === 0) {
+    const promoMode: PromoMode = input.promoMode === 'UMUM' ? 'UMUM' : 'BERSYARAT';
+    const effTargetScope: PromoTargetScope = promoMode === 'UMUM' ? 'ALL_ITEMS' : input.targetScope;
+    const effCustomerScope: PromoCustomerScope =
+      promoMode === 'UMUM' ? 'ALL_CUSTOMERS' : input.customerScope ?? 'ALL_CUSTOMERS';
+    const effScheduleScope: PromoScheduleScope =
+      promoMode === 'UMUM' ? 'ANY_DAY' : input.scheduleScope;
+    const effMinSpend = promoMode === 'UMUM' ? 0 : Math.max(0, input.minSpend || 0);
+    const effAllowedLevels =
+      effCustomerScope === 'SPECIFIC_LEVELS' ? [...(input.allowedCustomerLevels ?? [])] : [];
+
+    if (effTargetScope === 'SPECIFIC_PRODUCTS' && input.targetProductIds.length === 0) {
       return { ok: false, message: 'Pilih minimal 1 barang untuk promo khusus barang tertentu.' };
     }
-    if (input.scheduleScope === 'SPECIFIC_DAYS' && input.allowedDays.length === 0) {
+    if (effCustomerScope === 'SPECIFIC_LEVELS' && effAllowedLevels.length === 0) {
+      return { ok: false, message: 'Pilih minimal 1 level pelanggan (Baru/Loyal/VIP).' };
+    }
+    if (effScheduleScope === 'SPECIFIC_DAYS' && input.allowedDays.length === 0) {
       return { ok: false, message: 'Pilih minimal 1 hari berlaku untuk promo hari tertentu.' };
     }
     if (
-      input.scheduleScope === 'DATE_RANGE' &&
+      effScheduleScope === 'DATE_RANGE' &&
       input.startDate &&
       input.endDate &&
       input.startDate > input.endDate
@@ -2564,16 +2664,19 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
         id: makeId('promo'),
         code: cleanCode,
         name: cleanName,
+        promoMode,
         discountType: input.discountType,
         discountValue: input.discountValue,
-        minSpend: Math.max(0, input.minSpend || 0),
+        minSpend: effMinSpend,
         maxDiscountAmount: input.maxDiscountAmount && input.maxDiscountAmount > 0 ? input.maxDiscountAmount : null,
-        targetScope: input.targetScope,
-        targetProductIds: input.targetScope === 'SPECIFIC_PRODUCTS' ? [...input.targetProductIds] : [],
-        scheduleScope: input.scheduleScope,
-        allowedDays: input.scheduleScope === 'SPECIFIC_DAYS' ? [...input.allowedDays] : [],
-        startDate: input.scheduleScope === 'DATE_RANGE' ? input.startDate || undefined : undefined,
-        endDate: input.scheduleScope === 'DATE_RANGE' ? input.endDate || undefined : undefined,
+        targetScope: effTargetScope,
+        targetProductIds: effTargetScope === 'SPECIFIC_PRODUCTS' ? [...input.targetProductIds] : [],
+        customerScope: effCustomerScope,
+        allowedCustomerLevels: effAllowedLevels,
+        scheduleScope: effScheduleScope,
+        allowedDays: effScheduleScope === 'SPECIFIC_DAYS' ? [...input.allowedDays] : [],
+        startDate: effScheduleScope === 'DATE_RANGE' ? input.startDate || undefined : undefined,
+        endDate: effScheduleScope === 'DATE_RANGE' ? input.endDate || undefined : undefined,
         description: input.description?.trim() || undefined,
         isActive: input.isActive,
       };
@@ -2582,28 +2685,65 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
       return { ok: true, message: `Kode promo "${cleanCode}" berhasil ditambahkan.` };
     }
 
-    const { data, error } = await supabaseClient
+    let { data, error } = await supabaseClient
       .from('discount_codes')
       .insert({
         tenant_id: user.tenantId,
         code: cleanCode,
         name: cleanName,
+        promo_mode: promoMode,
         discount_type: input.discountType,
         discount_value: input.discountValue,
-        min_spend: Math.max(0, input.minSpend || 0),
+        min_spend: effMinSpend,
         max_discount_amount: input.maxDiscountAmount && input.maxDiscountAmount > 0 ? input.maxDiscountAmount : null,
-        target_scope: input.targetScope,
-        target_product_ids: input.targetScope === 'SPECIFIC_PRODUCTS' ? input.targetProductIds : [],
-        schedule_scope: input.scheduleScope,
-        allowed_days: input.scheduleScope === 'SPECIFIC_DAYS' ? input.allowedDays : [],
-        start_date: input.scheduleScope === 'DATE_RANGE' ? input.startDate || null : null,
-        end_date: input.scheduleScope === 'DATE_RANGE' ? input.endDate || null : null,
+        target_scope: effTargetScope,
+        target_product_ids: effTargetScope === 'SPECIFIC_PRODUCTS' ? input.targetProductIds : [],
+        customer_scope: effCustomerScope,
+        allowed_customer_levels: effAllowedLevels,
+        schedule_scope: effScheduleScope,
+        allowed_days: effScheduleScope === 'SPECIFIC_DAYS' ? input.allowedDays : [],
+        start_date: effScheduleScope === 'DATE_RANGE' ? input.startDate || null : null,
+        end_date: effScheduleScope === 'DATE_RANGE' ? input.endDate || null : null,
         description: input.description?.trim() || null,
         is_active: input.isActive,
         created_by: user.id,
       })
       .select('id')
       .single();
+
+    if (
+      error &&
+      (error.message.includes('promo_mode') ||
+        error.message.includes('customer_scope') ||
+        error.message.includes('allowed_customer_levels')) &&
+      effTargetScope !== 'PHYSICAL_ONLY' &&
+      effCustomerScope === 'ALL_CUSTOMERS'
+    ) {
+      const retry = await supabaseClient
+        .from('discount_codes')
+        .insert({
+          tenant_id: user.tenantId,
+          code: cleanCode,
+          name: cleanName,
+          discount_type: input.discountType,
+          discount_value: input.discountValue,
+          min_spend: effMinSpend,
+          max_discount_amount: input.maxDiscountAmount && input.maxDiscountAmount > 0 ? input.maxDiscountAmount : null,
+          target_scope: effTargetScope,
+          target_product_ids: effTargetScope === 'SPECIFIC_PRODUCTS' ? input.targetProductIds : [],
+          schedule_scope: effScheduleScope,
+          allowed_days: effScheduleScope === 'SPECIFIC_DAYS' ? input.allowedDays : [],
+          start_date: effScheduleScope === 'DATE_RANGE' ? input.startDate || null : null,
+          end_date: effScheduleScope === 'DATE_RANGE' ? input.endDate || null : null,
+          description: input.description?.trim() || null,
+          is_active: input.isActive,
+          created_by: user.id,
+        })
+        .select('id')
+        .single();
+      data = retry.data;
+      error = retry.error;
+    }
 
     if (error || !data) {
       return { ok: false, message: error?.message ?? 'Gagal menyimpan kode diskon promo.' };
@@ -2636,11 +2776,33 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
     if (input.discountType === 'PERCENT' && input.discountValue > 100) {
       return { ok: false, message: 'Diskon persentase maksimal 100%.' };
     }
-    if (input.targetScope === 'SPECIFIC_PRODUCTS' && input.targetProductIds.length === 0) {
+
+    const promoMode: PromoMode = input.promoMode === 'UMUM' ? 'UMUM' : 'BERSYARAT';
+    const effTargetScope: PromoTargetScope = promoMode === 'UMUM' ? 'ALL_ITEMS' : input.targetScope;
+    const effCustomerScope: PromoCustomerScope =
+      promoMode === 'UMUM' ? 'ALL_CUSTOMERS' : input.customerScope ?? 'ALL_CUSTOMERS';
+    const effScheduleScope: PromoScheduleScope =
+      promoMode === 'UMUM' ? 'ANY_DAY' : input.scheduleScope;
+    const effMinSpend = promoMode === 'UMUM' ? 0 : Math.max(0, input.minSpend || 0);
+    const effAllowedLevels =
+      effCustomerScope === 'SPECIFIC_LEVELS' ? [...(input.allowedCustomerLevels ?? [])] : [];
+
+    if (effTargetScope === 'SPECIFIC_PRODUCTS' && input.targetProductIds.length === 0) {
       return { ok: false, message: 'Pilih minimal 1 barang untuk promo khusus barang tertentu.' };
     }
-    if (input.scheduleScope === 'SPECIFIC_DAYS' && input.allowedDays.length === 0) {
+    if (effCustomerScope === 'SPECIFIC_LEVELS' && effAllowedLevels.length === 0) {
+      return { ok: false, message: 'Pilih minimal 1 level pelanggan (Baru/Loyal/VIP).' };
+    }
+    if (effScheduleScope === 'SPECIFIC_DAYS' && input.allowedDays.length === 0) {
       return { ok: false, message: 'Pilih minimal 1 hari berlaku untuk promo hari tertentu.' };
+    }
+    if (
+      effScheduleScope === 'DATE_RANGE' &&
+      input.startDate &&
+      input.endDate &&
+      input.startDate > input.endDate
+    ) {
+      return { ok: false, message: 'Tanggal mulai promo tidak boleh lebih akhir dari tanggal selesai.' };
     }
 
     if (isDemoMode || !supabaseClient || !user.tenantId) {
@@ -2651,16 +2813,19 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
                 ...d,
                 code: cleanCode,
                 name: cleanName,
+                promoMode,
                 discountType: input.discountType,
                 discountValue: input.discountValue,
-                minSpend: Math.max(0, input.minSpend || 0),
+                minSpend: effMinSpend,
                 maxDiscountAmount: input.maxDiscountAmount && input.maxDiscountAmount > 0 ? input.maxDiscountAmount : null,
-                targetScope: input.targetScope,
-                targetProductIds: input.targetScope === 'SPECIFIC_PRODUCTS' ? [...input.targetProductIds] : [],
-                scheduleScope: input.scheduleScope,
-                allowedDays: input.scheduleScope === 'SPECIFIC_DAYS' ? [...input.allowedDays] : [],
-                startDate: input.scheduleScope === 'DATE_RANGE' ? input.startDate || undefined : undefined,
-                endDate: input.scheduleScope === 'DATE_RANGE' ? input.endDate || undefined : undefined,
+                targetScope: effTargetScope,
+                targetProductIds: effTargetScope === 'SPECIFIC_PRODUCTS' ? [...input.targetProductIds] : [],
+                customerScope: effCustomerScope,
+                allowedCustomerLevels: effAllowedLevels,
+                scheduleScope: effScheduleScope,
+                allowedDays: effScheduleScope === 'SPECIFIC_DAYS' ? [...input.allowedDays] : [],
+                startDate: effScheduleScope === 'DATE_RANGE' ? input.startDate || undefined : undefined,
+                endDate: effScheduleScope === 'DATE_RANGE' ? input.endDate || undefined : undefined,
                 description: input.description?.trim() || undefined,
                 isActive: input.isActive,
               }
@@ -2671,26 +2836,60 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
       return { ok: true, message: `Kode promo "${cleanCode}" berhasil diperbarui.` };
     }
 
-    const { error } = await supabaseClient
+    let { error } = await supabaseClient
       .from('discount_codes')
       .update({
         code: cleanCode,
         name: cleanName,
+        promo_mode: promoMode,
         discount_type: input.discountType,
         discount_value: input.discountValue,
-        min_spend: Math.max(0, input.minSpend || 0),
+        min_spend: effMinSpend,
         max_discount_amount: input.maxDiscountAmount && input.maxDiscountAmount > 0 ? input.maxDiscountAmount : null,
-        target_scope: input.targetScope,
-        target_product_ids: input.targetScope === 'SPECIFIC_PRODUCTS' ? input.targetProductIds : [],
-        schedule_scope: input.scheduleScope,
-        allowed_days: input.scheduleScope === 'SPECIFIC_DAYS' ? input.allowedDays : [],
-        start_date: input.scheduleScope === 'DATE_RANGE' ? input.startDate || null : null,
-        end_date: input.scheduleScope === 'DATE_RANGE' ? input.endDate || null : null,
+        target_scope: effTargetScope,
+        target_product_ids: effTargetScope === 'SPECIFIC_PRODUCTS' ? input.targetProductIds : [],
+        customer_scope: effCustomerScope,
+        allowed_customer_levels: effAllowedLevels,
+        schedule_scope: effScheduleScope,
+        allowed_days: effScheduleScope === 'SPECIFIC_DAYS' ? input.allowedDays : [],
+        start_date: effScheduleScope === 'DATE_RANGE' ? input.startDate || null : null,
+        end_date: effScheduleScope === 'DATE_RANGE' ? input.endDate || null : null,
         description: input.description?.trim() || null,
         is_active: input.isActive,
         updated_at: new Date().toISOString(),
       })
       .eq('id', id);
+
+    if (
+      error &&
+      (error.message.includes('promo_mode') ||
+        error.message.includes('customer_scope') ||
+        error.message.includes('allowed_customer_levels')) &&
+      effTargetScope !== 'PHYSICAL_ONLY' &&
+      effCustomerScope === 'ALL_CUSTOMERS'
+    ) {
+      const retry = await supabaseClient
+        .from('discount_codes')
+        .update({
+          code: cleanCode,
+          name: cleanName,
+          discount_type: input.discountType,
+          discount_value: input.discountValue,
+          min_spend: effMinSpend,
+          max_discount_amount: input.maxDiscountAmount && input.maxDiscountAmount > 0 ? input.maxDiscountAmount : null,
+          target_scope: effTargetScope,
+          target_product_ids: effTargetScope === 'SPECIFIC_PRODUCTS' ? input.targetProductIds : [],
+          schedule_scope: effScheduleScope,
+          allowed_days: effScheduleScope === 'SPECIFIC_DAYS' ? input.allowedDays : [],
+          start_date: effScheduleScope === 'DATE_RANGE' ? input.startDate || null : null,
+          end_date: effScheduleScope === 'DATE_RANGE' ? input.endDate || null : null,
+          description: input.description?.trim() || null,
+          is_active: input.isActive,
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', id);
+      error = retry.error;
+    }
 
     if (error) return { ok: false, message: error.message };
     await recordSupabaseAudit('Master Data', 'UPDATE_DISCOUNT_CODE', 'discount_codes', id, `Edit kode promo ${cleanCode}`, input);
@@ -3042,7 +3241,8 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
             message: 'Harga Modal dan Harga Jual penjualan deposit tidak boleh keduanya Rp0.',
           };
         }
-        const itemLabel = line.customItemName?.trim() || `Penjualan Saldo ${depAcc.accountName}`;
+        const depDisplayName = resolveDepositBalanceName(depAcc);
+        const itemLabel = line.customItemName?.trim() || `Penjualan Saldo ${depDisplayName}`;
         const syntheticProduct: ProductItem = {
           id: '__DIRECT_DEPOSIT__',
           sku: 'DEP-DIRECT',
@@ -3053,7 +3253,7 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
           categoryCode: 'SLD',
           categoryName: 'Saldo Digital',
           depositAccountId: depAcc.id,
-          depositAccountName: depAcc.accountName,
+          depositAccountName: depDisplayName,
           brandName: depAcc.provider,
           unitName: 'TRX',
           supplierName: depAcc.provider,
@@ -3078,7 +3278,7 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
           qty: line.qty,
           discountPerUnit: Math.max(0, line.discountPerUnit ?? 0),
           depositAccountId: depAcc.id,
-          depositAccountName: depAcc.accountName,
+          depositAccountName: depDisplayName,
           isDirectDeposit: true,
           customItemName: itemLabel,
           customPurchasePrice: modal,
@@ -3128,10 +3328,22 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
           qty: line.qty,
           discountPerUnit: Math.max(0, line.discountPerUnit ?? 0),
           depositAccountId: depAcc.id,
-          depositAccountName: depAcc.accountName,
+          depositAccountName: resolveDepositBalanceName(depAcc),
           isDirectDeposit: false,
         });
       }
+    }
+
+    const physicalValidation = validatePhysicalStoreStockAvailability(
+      resolvedLines.map((l) => ({
+        product: l.product,
+        qty: l.qty,
+        isDirectDeposit: l.isDirectDeposit,
+      })),
+      products
+    );
+    if (!physicalValidation.ok) {
+      return { ok: false, message: physicalValidation.message };
     }
 
     for (const [depId, neededModal] of depositModalNeededById.entries()) {
@@ -3142,7 +3354,7 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
       if (depAcc.balance + 0.01 < neededModal) {
         return {
           ok: false,
-          message: `Saldo Deposit "${depAcc.accountName}" tidak mencukupi (Saldo Awal Rp${depAcc.balance.toLocaleString(
+          message: `Saldo Deposit "${resolveDepositBalanceName(depAcc)}" tidak mencukupi (Saldo Awal Rp${depAcc.balance.toLocaleString(
             'id-ID'
           )}, dibutuhkan Harga Modal Rp${neededModal.toLocaleString('id-ID')}). Silakan beli / top up saldo terlebih dahulu.`,
         };
@@ -3179,6 +3391,7 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
       codeInput: rawPromoInput,
       promoCodes: discountCodes,
       items: resolvedLines,
+      customer,
     });
     if (rawPromoInput && !promoEval.valid) {
       return {
@@ -3853,35 +4066,22 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
 
   // --- MUTASI BARANG GUDANG -> TOKO ---
   const submitStockTransfer = async (input: StockTransferInput): Promise<MutationResult> => {
-    if (!user || !canAccessModule('pembelian')) {
+    if (!user || !canAccessModule('pembelian') || !canManageStockTransfer(user.role)) {
       return {
         ok: false,
-        message: 'Akses ditolak: akun Anda tidak memiliki izin memutasikan stok Gudang ke Toko.',
+        message:
+          'Akses ditolak: fitur Mutasi Barang dari Gudang ke Toko tersedia untuk semua level akun kecuali Kasir dan Keuangan.',
       };
     }
     if (!input.items || input.items.length === 0) {
       return { ok: false, message: 'Pilih minimal 1 barang fisik untuk mutasi Gudang → Toko.' };
     }
 
-    const resolved: Array<{ product: ProductItem; qty: number }> = [];
-    for (const raw of input.items) {
-      const product = products.find((p) => p.id === raw.productId);
-      if (!product || product.productType !== 'FISIK') {
-        return { ok: false, message: 'Mutasi hanya berlaku untuk barang fisik aktif.' };
-      }
-      const qty = Number(raw.qty) || 0;
-      if (qty <= 0) {
-        return { ok: false, message: `Qty mutasi ${product.name} harus lebih dari 0.` };
-      }
-      const stocks = resolveProductStocks(product);
-      if (stocks.stockGudang < qty) {
-        return {
-          ok: false,
-          message: `Stok Gudang ${product.name} tidak mencukupi (tersedia ${stocks.stockGudang}, diminta ${qty}).`,
-        };
-      }
-      resolved.push({ product, qty });
+    const agg = aggregateStockTransferItems(input.items, products);
+    if (!agg.ok) {
+      return { ok: false, message: agg.message };
     }
+    const resolved = agg.items;
 
     if (isDemoMode || !supabaseClient) {
       const nowIso = new Date().toISOString();
@@ -3895,20 +4095,22 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
         sku: r.product.sku,
         itemName: r.product.name,
         qty: r.qty,
+        beforeGudang: r.beforeGudang,
+        afterGudang: r.afterGudang,
+        beforeToko: r.beforeToko,
+        afterToko: r.afterToko,
       }));
 
+      const movedById = new Map(resolved.map((r) => [r.product.id, r]));
       setProducts((prev) =>
         prev.map((p) => {
-          const moved = resolved.filter((r) => r.product.id === p.id).reduce((s, r) => s + r.qty, 0);
-          if (moved <= 0) return p;
-          const stocks = resolveProductStocks(p);
-          const nextGudang = Math.max(0, stocks.stockGudang - moved);
-          const nextToko = roundCurrency(stocks.stockToko + moved);
+          const moved = movedById.get(p.id);
+          if (!moved) return p;
           return {
             ...p,
-            stockGudang: nextGudang,
-            stockToko: nextToko,
-            stockQty: roundCurrency(nextGudang + nextToko),
+            stockGudang: moved.afterGudang,
+            stockToko: moved.afterToko,
+            stockQty: roundCurrency(moved.afterGudang + moved.afterToko),
           };
         })
       );
@@ -3922,6 +4124,9 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
           toLocation: 'TOKO',
           notes: input.notes?.trim() || '',
           createdBy: user.fullName,
+          createdByUsername: user.username,
+          createdByRole: user.role,
+          totalQty: agg.totalQty,
           createdAt: nowIso,
           items: transferItems,
         },
@@ -3931,11 +4136,11 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
       appendLocalAudit(
         'Pembelian',
         'STOCK_TRANSFER',
-        `Mutasi ${transferNumber}: ${transferItems.length} SKU dipindah dari Gudang ke Toko`
+        `Mutasi ${transferNumber}: ${agg.totalQty} unit (${transferItems.length} SKU) Gudang -> Toko oleh ${user.fullName} (${user.role})`
       );
       return {
         ok: true,
-        message: `Mutasi ${transferNumber} berhasil memindahkan ${transferItems.length} item dari Gudang ke Toko.`,
+        message: `Mutasi ${transferNumber} berhasil memindahkan ${agg.totalQty} unit (${transferItems.length} SKU) dari Gudang ke Toko oleh ${user.fullName}.`,
       };
     }
 
@@ -3952,7 +4157,10 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
         ? String((data as Record<string, unknown>).transfer_number)
         : 'MTG';
     await refreshAll();
-    return { ok: true, message: `Mutasi ${trfNo} Gudang → Toko berhasil disimpan.` };
+    return {
+      ok: true,
+      message: `Mutasi ${trfNo} (${agg.totalQty} unit Gudang → Toko) berhasil disimpan oleh ${user.fullName}.`,
+    };
   };
 
   // --- PELUNASAN UTANG SUPPLIER (AP) ---
@@ -4093,12 +4301,13 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
         )
       );
 
+      const resolvedDepName = resolveDepositBalanceName(depAcc);
       setDepositTopups((prev) => [
         {
           id: topupId,
           topupNumber,
           depositAccountId: depAcc.id,
-          depositAccountName: `${depAcc.provider} — ${depAcc.accountName}`,
+          depositAccountName: resolvedDepName,
           cashAccountId: cashAcc.id,
           cashAccountName: cashAcc.name,
           nominal,
@@ -4117,7 +4326,7 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
             id: makeId('exp'),
             expenseCode: `ADM-${topupNumber}`,
             entryType: 'ADMIN_BANK',
-            description: `Biaya Admin Top Up ${depAcc.provider} (${topupNumber})`,
+            description: `Biaya Admin Top Up ${resolvedDepName} (${topupNumber})`,
             cashAccountId: cashAcc.id,
             cashAccountName: cashAcc.name,
             amount: adminFee,
@@ -4131,7 +4340,7 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
 
       const gl = buildDepositTopupJournalLines({
         idPrefix: topupId,
-        depositLabel: `${depAcc.provider} · ${depAcc.accountName}`,
+        depositLabel: resolvedDepName,
         nominal,
         adminFee,
         cashAccount: cashAcc,
@@ -4144,7 +4353,7 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
           referenceType: 'DEPOSIT_TOPUP',
           referenceId: topupId,
           referenceNumber: topupNumber,
-          description: `Top Up Deposit ${depAcc.accountName} Rp${nominal.toLocaleString('id-ID')} + Admin Rp${adminFee.toLocaleString('id-ID')}`,
+          description: `Top Up Deposit ${resolvedDepName} Rp${nominal.toLocaleString('id-ID')} + Admin Rp${adminFee.toLocaleString('id-ID')}`,
           totalDebit: gl.totalDebit,
           totalCredit: gl.totalCredit,
           lines: gl.lines,
@@ -4157,14 +4366,15 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
       appendLocalAudit(
         'Pembelian',
         'TOPUP_DEPOSIT',
-        `${topupNumber} · ${depAcc.accountName} +Rp${nominal.toLocaleString('id-ID')}`
+        `${topupNumber} · ${resolvedDepName} +Rp${nominal.toLocaleString('id-ID')}`
       );
       return {
         ok: true,
-        message: `Top up ${depAcc.accountName} sebesar Rp${nominal.toLocaleString('id-ID')} berhasil diproses.`,
+        message: `Top up ${resolvedDepName} sebesar Rp${nominal.toLocaleString('id-ID')} berhasil diproses.`,
       };
     }
 
+    const resolvedDepName = resolveDepositBalanceName(depAcc);
     const { error } = await supabaseClient.rpc('emura_post_deposit_topup', {
       p_deposit_account_id: depAcc.id,
       p_cash_account_id: cashAcc.id,
@@ -4181,7 +4391,7 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
     await refreshAll();
     return {
       ok: true,
-      message: `Top up ${depAcc.accountName} sebesar Rp${nominal.toLocaleString('id-ID')} berhasil disimpan.`,
+      message: `Top up ${resolvedDepName} sebesar Rp${nominal.toLocaleString('id-ID')} berhasil disimpan.`,
     };
   };
 
@@ -4595,7 +4805,11 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
       if (stocks.stockToko < prizeQty) {
         return {
           ok: false,
-          message: `Stok Toko ${prizeProduct.name} tidak cukup untuk hadiah (tersedia ${stocks.stockToko}).`,
+          message: `Hadiah barang hanya boleh diambil dari Stok Toko. Stok Toko ${prizeProduct.name} tersisa ${stocks.stockToko}${
+            stocks.stockGudang > 0
+              ? ` (Gudang: ${stocks.stockGudang} — lakukan Mutasi Gudang → Toko terlebih dahulu).`
+              : '.'
+          }`,
         };
       }
       discountAmount = roundCurrency(prizeProduct.purchasePrice * prizeQty);

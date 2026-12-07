@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Banknote, Gift, Tag } from 'lucide-react';
+import { Banknote, Gift, Tag, Ticket } from 'lucide-react';
+import { Link } from 'react-router-dom';
 import { AccessDeniedView } from '../components/AccessDeniedView';
 import { useAuth } from '../context/AuthContext';
 import { useEmuraData } from '../context/EmuraDataContext';
@@ -7,6 +8,7 @@ import { CUSTOMER_LEVEL_LABELS } from '../data/demoData';
 import type { RewardType } from '../types/emura';
 import { formatJakartaDateTime, formatNumberId, formatRupiah } from '../utils/formatters';
 import { resolveProductStocks } from '../utils/purchaseAndAccounting';
+import { canManageCustomersAndDiscounts } from '../utils/rbac';
 
 function getTodayYmd(): string {
   const d = new Date();
@@ -153,6 +155,15 @@ export function PelangganPage() {
             Terima pelunasan/cicilan piutang pelanggan langsung ke Rekening KAS dan tukar poin reward (Voucher Potongan Kasir atau Hadiah Barang Stok Toko).
           </p>
         </div>
+        {canManageCustomersAndDiscounts(user.role) && (
+          <Link
+            to="/master?tab=promo"
+            className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#0B5B43] px-3.5 text-xs font-semibold text-white hover:bg-[#084432] whitespace-nowrap shrink-0"
+          >
+            <Ticket className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>Buat Kode Promo</span>
+          </Link>
+        )}
       </div>
 
       {feedback && (

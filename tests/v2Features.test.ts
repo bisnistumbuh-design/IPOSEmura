@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  aggregateStockTransferItems,
   buildBalanceSheetReport,
   buildCashLedgerReport,
   buildCustomerPaymentJournalLines,
@@ -12,8 +13,12 @@ import {
   buildProfitLossReport,
   buildRewardRedemptionJournalLines,
   findCanonicalCategory,
+  formatDepositDropdownLabel,
+  resolveDepositBalanceName,
   resolveProductLifecycleType,
   resolveProductStocks,
+  summarizeStockTransfersByProduct,
+  validatePhysicalStoreStockAvailability,
 } from '../src/utils/purchaseAndAccounting';
 import {
   mapMatrixToImportRecords,
@@ -26,6 +31,7 @@ import {
   parseAndValidateBackupJson,
 } from '../src/utils/backupSerializer';
 import {
+  canManageStockTransfer,
   resolveEffectiveModuleAccess,
   resolveEffectiveSensitiveFinance,
 } from '../src/utils/rbac';
@@ -33,6 +39,7 @@ import {
   calculateCartSummary,
   findExactBarcodeOrSkuMatch,
   findPosProductsByQuery,
+  formatPromoTermsSummary,
   getCartLineName,
   getCartLinePurchasePrice,
   getCartLineUnitPrice,
@@ -787,10 +794,11 @@ test('Kasir POS Pencarian On-Demand & Scan Barcode/SKU: tidak menampilkan daftar
   assert.equal(findExactBarcodeOrSkuMatch(sampleProducts, '899000999000'), null);
 });
 
-test('SQL Migrasi 0010 & 0011: RPC emura_post_pos_sale aman dari error unassigned RECORD saat UMUM / tanpa promo / tanpa voucher', () => {
+test('SQL Migrasi 0010, 0011 & 0012: RPC emura_post_pos_sale aman dari error unassigned RECORD saat UMUM / tanpa promo / tanpa voucher', () => {
   for (const filename of [
     '0010_custom_jenis_deposit_pos_and_promo_codes.sql',
     '0011_fix_pos_unassigned_record_rpc.sql',
+    '0012_stock_transfer_audit_and_toko_enforcement.sql',
   ]) {
     const sqlPath = path.resolve(process.cwd(), 'supabase', 'migrations', filename);
     const sql = fs.readFileSync(sqlPath, 'utf8');
@@ -804,6 +812,330 @@ test('SQL Migrasi 0010 & 0011: RPC emura_post_pos_sale aman dari error unassigne
     assert.equal(sql.includes('v_promo.id IS NOT NULL'), false, `${filename} harus pakai IF v_has_promo`);
   }
 });
+
+test('Mutasi Gudang -> Toko: agregasi qty duplikat, snapshot sebelum/sesudah, dan blokir overdraft Gudang', () => {
+  const physA = {
+    ...DEMO_PRODUCTS[0],
+    id: 'prod-gudang-1',
+    sku: 'SKU-GDG-1',
+    name: 'Kartu Perdana M3 10GB',
+    productType: 'FISIK' as const,
+    stockGudang: 20,
+    stockToko: 2,
+    stockQty: 22,
+  };
+  const digital = {
+    ...DEMO_PRODUCTS[0],
+    id: 'prod-dig-1',
+    sku: 'SKU-DIG-1',
+    name: 'Pulsa 25K',
+    productType: 'SALDO_DIGITAL' as const,
+    stockGudang: 0,
+    stockToko: 0,
+    stockQty: 0,
+  };
+
+  // Dua baris untuk SKU sama dijumlahkan dan menghasilkan 1 entri teragregasi + snapshot tepat
+  const okRes = aggregateStockTransferItems(
+    [
+      { productId: 'prod-gudang-1', qty: 6 },
+      { productId: 'prod-gudang-1', qty: 4 },
+    ],
+    [physA, digital]
+  );
+  assert.equal(okRes.ok, true);
+  if (okRes.ok) {
+    assert.equal(okRes.totalQty, 10);
+    assert.equal(okRes.items.length, 1);
+    assert.equal(okRes.items[0].beforeGudang, 20);
+    assert.equal(okRes.items[0].afterGudang, 10);
+    assert.equal(okRes.items[0].beforeToko, 2);
+    assert.equal(okRes.items[0].afterToko, 12);
+  }
+
+  // Overdraft gabungan antar baris harus ditolak
+  const overRes = aggregateStockTransferItems(
+    [
+      { productId: 'prod-gudang-1', qty: 12 },
+      { productId: 'prod-gudang-1', qty: 10 },
+    ],
+    [physA, digital]
+  );
+  assert.equal(overRes.ok, false);
+  if (!overRes.ok) {
+    assert.match(overRes.message, /tidak mencukupi/i);
+  }
+
+  // Produk Saldo Digital tidak boleh dimutasi
+  const digRes = aggregateStockTransferItems([{ productId: 'prod-dig-1', qty: 1 }], [physA, digital]);
+  assert.equal(digRes.ok, false);
+});
+
+test('Ringkasan Mutasi & Penegakan Penjualan Wajib dari Stok Toko Saja (tidak boleh Stok Gudang)', () => {
+  const onlyGudang = {
+    ...DEMO_PRODUCTS[0],
+    id: 'p-only-gdg',
+    sku: 'SKU-ONLY-GDG',
+    name: 'Voucher Axis 5GB',
+    productType: 'FISIK' as const,
+    stockGudang: 25,
+    stockToko: 0,
+    stockQty: 25,
+  };
+  const lowToko = {
+    ...DEMO_PRODUCTS[0],
+    id: 'p-low-toko',
+    sku: 'SKU-LOW-TOKO',
+    name: 'Kabel Type-C',
+    productType: 'FISIK' as const,
+    stockGudang: 15,
+    stockToko: 3,
+    stockQty: 18,
+  };
+
+  // Jual barang yang hanya punya Stok Gudang (Stok Toko = 0) wajib ditolak
+  const blockedZeroToko = validatePhysicalStoreStockAvailability(
+    [{ product: onlyGudang, qty: 1 }],
+    [onlyGudang, lowToko]
+  );
+  assert.equal(blockedZeroToko.ok, false);
+  if (!blockedZeroToko.ok) {
+    assert.match(blockedZeroToko.message, /Stok Toko/i);
+    assert.match(blockedZeroToko.message, /Mutasi Gudang -> Toko/i);
+  }
+
+  // Dua baris POS untuk SKU sama dengan total 4 > Stok Toko 3 wajib ditolak meski Gudang punya 15
+  const blockedSplitRows = validatePhysicalStoreStockAvailability(
+    [
+      { product: lowToko, qty: 2 },
+      { product: lowToko, qty: 2 },
+    ],
+    [onlyGudang, lowToko]
+  );
+  assert.equal(blockedSplitRows.ok, false);
+
+  // Jual dalam batas Stok Toko harus lolos
+  const allowed = validatePhysicalStoreStockAvailability(
+    [{ product: lowToko, qty: 3 }],
+    [onlyGudang, lowToko]
+  );
+  assert.equal(allowed.ok, true);
+
+  // Ringkasan riwayat mutasi per SKU
+  const summaryMap = summarizeStockTransfersByProduct([
+    {
+      id: 'tr-1',
+      transferNumber: 'MTG-20261206-001',
+      transferDate: '2026-12-06',
+      fromLocation: 'GUDANG',
+      toLocation: 'TOKO',
+      notes: 'Pagi',
+      createdBy: 'Budi Gudang',
+      createdByUsername: 'gudang',
+      createdByRole: 'GUDANG',
+      totalQty: 5,
+      createdAt: '2026-12-06T02:00:00.000Z',
+      items: [{ id: 'i1', productId: 'p-low-toko', sku: 'SKU-LOW-TOKO', itemName: 'Kabel Type-C', qty: 5 }],
+    },
+    {
+      id: 'tr-2',
+      transferNumber: 'MTG-20261206-002',
+      transferDate: '2026-12-06',
+      fromLocation: 'GUDANG',
+      toLocation: 'TOKO',
+      notes: 'Siang',
+      createdBy: 'Siti Admin',
+      createdByUsername: 'admin',
+      createdByRole: 'ADMIN',
+      totalQty: 4,
+      createdAt: '2026-12-06T05:00:00.000Z',
+      items: [{ id: 'i2', productId: 'p-low-toko', sku: 'SKU-LOW-TOKO', itemName: 'Kabel Type-C', qty: 4 }],
+    },
+  ]);
+
+  const prodSum = summaryMap.get('p-low-toko');
+  assert.equal(prodSum?.totalMutatedQty, 9);
+  assert.equal(prodSum?.transferCount, 2);
+  assert.equal(prodSum?.lastTransferBy, 'Siti Admin');
+  assert.equal(prodSum?.lastTransferNumber, 'MTG-20261206-002');
+});
+
+test('SQL Migrasi 0012: audit columns, snapshot stok, dan penegakan Stok Toko saja', () => {
+  const sqlPath = path.resolve(
+    process.cwd(),
+    'supabase',
+    'migrations',
+    '0012_stock_transfer_audit_and_toko_enforcement.sql'
+  );
+  const sql = fs.readFileSync(sqlPath, 'utf8');
+  assert.equal(sql.includes('created_by_name VARCHAR(150)'), true);
+  assert.equal(sql.includes('created_by_username VARCHAR(80)'), true);
+  assert.equal(sql.includes('created_by_role VARCHAR(24)'), true);
+  assert.equal(sql.includes('before_gudang NUMERIC(18,3)'), true);
+  assert.equal(sql.includes('after_toko NUMERIC(18,3)'), true);
+  assert.equal(sql.includes('v_phys_usage JSONB'), true);
+  assert.equal(sql.includes('Penjualan hanya boleh dari Stok Toko'), true);
+  assert.equal(sql.includes('emura_redeem_customer_reward'), true);
+});
+
+test('Nama Saldo Deposit di POS: tampilkan nama saldo dan abaikan nomor chip / nilai 0', () => {
+  const deposits = [
+    { id: 'd1', code: 'DEP-01', provider: 'Dompet Pulsa Utama', accountName: '0' },
+    { id: 'd2', code: 'DEP-02', provider: 'Digipos Telkomsel', accountName: '08123456789' },
+    { id: 'd3', code: 'DEP-03', provider: '0', accountName: 'Saldo Mitra Bukalapak' },
+    { id: 'd4', code: 'DEP-04', provider: 'Dompet Pulsa Utama', accountName: 'Chip Cabang B' },
+  ];
+
+  assert.equal(resolveDepositBalanceName(deposits[0]), 'Dompet Pulsa Utama');
+  assert.equal(resolveDepositBalanceName(deposits[1]), 'Digipos Telkomsel');
+  assert.equal(resolveDepositBalanceName(deposits[2]), 'Saldo Mitra Bukalapak');
+
+  assert.equal(formatDepositDropdownLabel(deposits[1], deposits), 'Digipos Telkomsel');
+  assert.equal(formatDepositDropdownLabel(deposits[0], deposits), 'Dompet Pulsa Utama · DEP-01');
+  assert.equal(
+    formatDepositDropdownLabel(deposits[3], deposits),
+    'Dompet Pulsa Utama · Chip Cabang B'
+  );
+});
+
+test('RBAC Mutasi Barang Gudang -> Toko: semua level akun kecuali KASIR & KEUANGAN', () => {
+  assert.equal(canManageStockTransfer('MASTER'), true);
+  assert.equal(canManageStockTransfer('OWNER'), true);
+  assert.equal(canManageStockTransfer('ADMIN'), true);
+  assert.equal(canManageStockTransfer('GUDANG'), true);
+  assert.equal(canManageStockTransfer('KASIR'), false);
+  assert.equal(canManageStockTransfer('KEUANGAN'), false);
+});
+
+test('Kode Promo Penjualan Barang: Berlaku Umum vs Ketentuan Berlaku (Barang Fisik & Level Pelanggan)', () => {
+  const physicalProduct = DEMO_PRODUCTS.find((p) => p.productType === 'FISIK') ?? DEMO_PRODUCTS[0];
+  const digitalDummy = DEMO_PRODUCTS.find((p) => p.productType === 'SALDO_DIGITAL') ?? {
+    ...physicalProduct,
+    id: 'dep-dummy',
+    productType: 'SALDO_DIGITAL' as const,
+  };
+  const physicalCart: CartItem[] = [
+    {
+      lineId: 'l-phys',
+      product: physicalProduct,
+      qty: 2,
+      discountPerUnit: 0,
+    },
+  ];
+  const depositCart: CartItem[] = [
+    {
+      lineId: 'l-dep',
+      isDirectDeposit: true,
+      product: digitalDummy,
+      depositAccountId: DEMO_DEPOSIT_ACCOUNTS[0].id,
+      customItemName: 'Pulsa 50k',
+      customPurchasePrice: 49000,
+      customSellingPrice: 51000,
+      qty: 1,
+      discountPerUnit: 0,
+    },
+  ];
+
+  const generalPromo: DiscountCodeRecord = {
+    id: 'pr-umum',
+    code: 'UMUM5K',
+    name: 'Promo Berlaku Umum',
+    promoMode: 'UMUM',
+    discountType: 'NOMINAL',
+    discountValue: 5000,
+    maxDiscountAmount: null,
+    targetScope: 'ALL_ITEMS',
+    targetProductIds: [],
+    customerScope: 'ALL_CUSTOMERS',
+    allowedCustomerLevels: [],
+    scheduleScope: 'ANY_DAY',
+    allowedDays: [],
+    minSpend: 0,
+    isActive: true,
+  };
+  assert.match(formatPromoTermsSummary(generalPromo), /^Berlaku Umum/);
+  const okGeneral = resolvePromoCodeDiscount({
+    codeInput: 'umum5k',
+    promoCodes: [generalPromo],
+    items: depositCart,
+    customer: DEMO_CUSTOMERS.find((c) => c.code === 'UMUM') ?? null,
+  });
+  assert.equal(okGeneral.valid, true);
+  assert.equal(okGeneral.discountAmount, 5000);
+
+  const conditionalPromo: DiscountCodeRecord = {
+    id: 'pr-vip-phys',
+    code: 'FISIKVIP10',
+    name: 'Diskon Barang Fisik VIP',
+    promoMode: 'BERSYARAT',
+    discountType: 'PERCENT',
+    discountValue: 10,
+    maxDiscountAmount: 20000,
+    targetScope: 'PHYSICAL_ONLY',
+    targetProductIds: [],
+    customerScope: 'SPECIFIC_LEVELS',
+    allowedCustomerLevels: ['VIP'],
+    scheduleScope: 'ANY_DAY',
+    allowedDays: [],
+    minSpend: 0,
+    isActive: true,
+  };
+  assert.match(formatPromoTermsSummary(conditionalPromo), /Ketentuan Berlaku/);
+  assert.match(formatPromoTermsSummary(conditionalPromo), /Khusus Barang Fisik/);
+  assert.match(formatPromoTermsSummary(conditionalPromo), /Level VIP/);
+
+  const vipCustomer = DEMO_CUSTOMERS.find((c) => c.level === 'VIP') ?? {
+    ...DEMO_CUSTOMERS[0],
+    code: 'CUST-VIP',
+    level: 'VIP' as const,
+  };
+  const baruCustomer = DEMO_CUSTOMERS.find((c) => c.code === 'UMUM') ?? DEMO_CUSTOMERS[0];
+
+  const rejectBaru = resolvePromoCodeDiscount({
+    codeInput: 'FISIKVIP10',
+    promoCodes: [conditionalPromo],
+    items: physicalCart,
+    customer: baruCustomer,
+  });
+  assert.equal(rejectBaru.valid, false);
+  assert.match(rejectBaru.reason ?? '', /level/i);
+
+  const rejectDepositOnly = resolvePromoCodeDiscount({
+    codeInput: 'FISIKVIP10',
+    promoCodes: [conditionalPromo],
+    items: depositCart,
+    customer: vipCustomer,
+  });
+  assert.equal(rejectDepositOnly.valid, false);
+  assert.match(rejectDepositOnly.reason ?? '', /barang fisik/i);
+
+  const acceptMixed = resolvePromoCodeDiscount({
+    codeInput: 'FISIKVIP10',
+    promoCodes: [conditionalPromo],
+    items: [...physicalCart, ...depositCart],
+    customer: vipCustomer,
+  });
+  assert.equal(acceptMixed.valid, true);
+  assert.equal(acceptMixed.eligibleSubtotal, physicalProduct.sellingPrice * 2);
+});
+
+test('SQL Migrasi 0013: nama saldo deposit, RBAC mutasi, dan ketentuan promo', () => {
+  const sqlPath = path.resolve(
+    process.cwd(),
+    'supabase',
+    'migrations',
+    '0013_deposit_name_transfer_rbac_promo_terms.sql'
+  );
+  const sql = fs.readFileSync(sqlPath, 'utf8');
+  assert.equal(sql.includes('emura_resolve_deposit_label'), true);
+  assert.equal(sql.includes("NOT IN ('MASTER', 'OWNER', 'ADMIN', 'GUDANG')"), true);
+  assert.equal(sql.includes('promo_mode'), true);
+  assert.equal(sql.includes('customer_scope'), true);
+  assert.equal(sql.includes('allowed_customer_levels'), true);
+  assert.equal(sql.includes('PHYSICAL_ONLY'), true);
+});
+
+
 
 
 

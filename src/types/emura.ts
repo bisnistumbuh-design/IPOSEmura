@@ -137,19 +137,24 @@ export interface CustomerDiscountRule {
   isActive: boolean;
 }
 
-export type PromoTargetScope = 'ALL_ITEMS' | 'SPECIFIC_PRODUCTS';
+export type PromoTargetScope = 'ALL_ITEMS' | 'PHYSICAL_ONLY' | 'SPECIFIC_PRODUCTS';
 export type PromoScheduleScope = 'ANY_DAY' | 'SPECIFIC_DAYS' | 'DATE_RANGE';
+export type PromoMode = 'UMUM' | 'BERSYARAT';
+export type PromoCustomerScope = 'ALL_CUSTOMERS' | 'MEMBERS_ONLY' | 'SPECIFIC_LEVELS';
 
 export interface DiscountCodeRecord {
   id: string;
   code: string;
   name: string;
+  promoMode?: PromoMode;
   discountType: DiscountType;
   discountValue: number;
   minSpend: number;
   maxDiscountAmount: number | null;
   targetScope: PromoTargetScope;
   targetProductIds: string[];
+  customerScope?: PromoCustomerScope;
+  allowedCustomerLevels?: CustomerLevel[];
   scheduleScope: PromoScheduleScope;
   allowedDays: number[]; // 0 = Minggu ... 6 = Sabtu (Asia/Jakarta)
   startDate?: string; // YYYY-MM-DD
@@ -314,6 +319,10 @@ export interface StockTransferItemRecord {
   sku: string;
   itemName: string;
   qty: number;
+  beforeGudang?: number;
+  afterGudang?: number;
+  beforeToko?: number;
+  afterToko?: number;
 }
 
 export interface StockTransferRecord {
@@ -324,6 +333,9 @@ export interface StockTransferRecord {
   toLocation: StockLocation;
   notes: string;
   createdBy: string;
+  createdByUsername?: string;
+  createdByRole?: EmuraRole;
+  totalQty?: number;
   createdAt: string;
   items: StockTransferItemRecord[];
 }

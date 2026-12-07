@@ -55,6 +55,14 @@ function AppRoutes() {
         }
       />
       <Route
+        path="/mutasi"
+        element={
+          <ProtectedRoute>
+            <PembelianPage initialTab="mutasi" />
+          </ProtectedRoute>
+        }
+      />
+      <Route
         path="/master"
         element={
           <ProtectedRoute>

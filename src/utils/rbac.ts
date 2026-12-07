@@ -38,7 +38,7 @@ export const ACCESS_CHECKLIST_ITEMS: AccessChecklistItem[] = [
   {
     key: 'pembelian',
     label: 'Pembelian & Mutasi Gudang→Toko',
-    description: 'Input faktur pembelian barang serta pindah stok Gudang ke Toko.',
+    description: 'Input faktur pembelian barang serta Mutasi Gudang ke Toko (kecuali Kasir & Keuangan).',
     isModule: true,
     moduleId: 'pembelian',
   },
@@ -267,6 +267,10 @@ export function canManageCustomersAndDiscounts(role: EmuraRole): boolean {
 
 export function canManageAppUsers(role: EmuraRole): boolean {
   return role === 'MASTER';
+}
+
+export function canManageStockTransfer(role: EmuraRole): boolean {
+  return role !== 'KASIR' && role !== 'KEUANGAN';
 }
 
 export function canResetMasterData(role: EmuraRole): boolean {

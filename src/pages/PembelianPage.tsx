@@ -3,28 +3,36 @@ import {
   ArrowRightLeft,
   CalendarClock,
   CheckCircle2,
+  Download,
+  FileSpreadsheet,
   Plus,
+  Search,
   ShieldCheck,
   Trash2,
   Wallet,
 } from 'lucide-react';
-import { Link } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import { AccessDeniedView } from '../components/AccessDeniedView';
 import { useAuth } from '../context/AuthContext';
 import { useEmuraData } from '../context/EmuraDataContext';
 import type { PurchasePaymentMethod, StockLocation } from '../types/emura';
 import { formatJakartaDateTime, formatNumberId, formatRupiah } from '../utils/formatters';
 import {
+  aggregateStockTransferItems,
   buildDepositTopupJournalLines,
   buildPurchaseJournalLines,
   calculatePurchaseSummary,
   computeWarrantyUntil,
+  formatDepositDropdownLabel,
   getExpiryStatus,
+  resolveDepositBalanceName,
   resolveProductLifecycleType,
   resolveProductStocks,
 } from '../utils/purchaseAndAccounting';
+import { downloadCsvFile, downloadXlsxFile, type SpreadsheetCell } from '../utils/reportExporter';
 import {
   canManageFinanceAccounts,
+  canManageStockTransfer,
   canPerformAction,
   canViewFullCashAccounts,
 } from '../utils/rbac';
@@ -55,7 +63,11 @@ function createDraftKey(): string {
   return `row-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
 }
 
-export function PembelianPage() {
+export function PembelianPage({
+  initialTab,
+}: {
+  initialTab?: 'barang' | 'mutasi' | 'deposit';
+}) {
   const { user } = useAuth();
   const {
     suppliers,
@@ -75,7 +87,14 @@ export function PembelianPage() {
     submitDepositTopup,
   } = useEmuraData();
 
-  const [tab, setTab] = useState<'barang' | 'mutasi' | 'deposit'>('barang');
+  const [searchParams, setSearchParams] = useSearchParams();
+  const initialQueryTab = searchParams.get('tab');
+  const [tab, setTab] = useState<'barang' | 'mutasi' | 'deposit'>(() => {
+    if (initialQueryTab === 'mutasi' || initialQueryTab === 'deposit' || initialQueryTab === 'barang') {
+      return initialQueryTab;
+    }
+    return initialTab ?? 'barang';
+  });
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
@@ -94,6 +113,7 @@ export function PembelianPage() {
   const [transferDate, setTransferDate] = useState(() => getTodayLocalYmd());
   const [transferNotes, setTransferNotes] = useState('');
   const [transferLines, setTransferLines] = useState<TransferDraftLine[]>([]);
+  const [transferHistoryQuery, setTransferHistoryQuery] = useState('');
 
   // State Pelunasan Utang Supplier
   const [settlingId, setSettlingId] = useState<string | null>(null);
@@ -162,17 +182,43 @@ export function PembelianPage() {
   }, [physicalProducts, draftLines.length]);
 
   useEffect(() => {
-    if (transferLines.length === 0 && warehouseProducts.length > 0) {
-      const first = warehouseProducts[0];
-      setTransferLines([
-        {
-          rowKey: createDraftKey(),
-          productId: first.id,
-          qty: '1',
-        },
-      ]);
+    const queryTab = searchParams.get('tab');
+    if (queryTab === 'mutasi' || queryTab === 'deposit' || queryTab === 'barang') {
+      setTab(queryTab);
+    } else if (initialTab) {
+      setTab(initialTab);
     }
-  }, [warehouseProducts, transferLines.length]);
+  }, [searchParams, initialTab]);
+
+  useEffect(() => {
+    if (warehouseProducts.length === 0) {
+      if (transferLines.length > 0) setTransferLines([]);
+      return;
+    }
+    const validIds = new Set(warehouseProducts.map((p) => p.id));
+    const requestedProductId = searchParams.get('productId');
+    const requestedSku = searchParams.get('sku')?.trim().toUpperCase();
+    const preferred =
+      (requestedProductId && validIds.has(requestedProductId)
+        ? warehouseProducts.find((p) => p.id === requestedProductId)
+        : undefined) ??
+      (requestedSku
+        ? warehouseProducts.find((p) => p.sku.toUpperCase() === requestedSku)
+        : undefined) ??
+      warehouseProducts[0];
+
+    setTransferLines((prev) => {
+      if (prev.length === 0) {
+        return [{ rowKey: createDraftKey(), productId: preferred.id, qty: '1' }];
+      }
+      const cleaned = prev.filter((row) => validIds.has(row.productId));
+      if (cleaned.length === prev.length) return prev;
+      if (cleaned.length === 0) {
+        return [{ rowKey: createDraftKey(), productId: preferred.id, qty: '1' }];
+      }
+      return cleaned;
+    });
+  }, [warehouseProducts, searchParams, transferLines.length]);
 
   const productLookup = useMemo(() => new Map(physicalProducts.map((p) => [p.id, p])), [physicalProducts]);
 
@@ -252,7 +298,9 @@ export function PembelianPage() {
     () =>
       buildDepositTopupJournalLines({
         idPrefix: 'topup-preview',
-        depositLabel: selectedTopupDeposit?.accountName || 'Saldo Deposit',
+        depositLabel: selectedTopupDeposit
+          ? resolveDepositBalanceName(selectedTopupDeposit)
+          : 'Saldo Deposit',
         cashAccount: selectedTopupCash,
         nominal: Math.max(0, Number(nominalDeposit) || 0),
         adminFee: Math.max(0, Number(biayaBank) || 0),
@@ -284,12 +332,78 @@ export function PembelianPage() {
     [physicalProducts, productCategories]
   );
 
+  const transferStats = useMemo(() => {
+    const totalUnitsMutated = stockTransfers.reduce(
+      (sum, tr) =>
+        sum +
+        (typeof tr.totalQty === 'number' && tr.totalQty > 0
+          ? tr.totalQty
+          : tr.items.reduce((s, it) => s + it.qty, 0)),
+      0
+    );
+    const totalWarehouseUnits = warehouseProducts.reduce(
+      (sum, p) => sum + resolveProductStocks(p).stockGudang,
+      0
+    );
+    return {
+      totalDocs: stockTransfers.length,
+      totalUnitsMutated: Math.round(totalUnitsMutated * 1000) / 1000,
+      totalWarehouseUnits: Math.round(totalWarehouseUnits * 1000) / 1000,
+      warehouseSkuCount: warehouseProducts.length,
+    };
+  }, [stockTransfers, warehouseProducts]);
+
+  const transferValidationPreview = useMemo(() => {
+    if (transferLines.length === 0) {
+      return aggregateStockTransferItems([], products);
+    }
+    return aggregateStockTransferItems(
+      transferLines.map((l) => ({
+        productId: l.productId,
+        qty: Number(l.qty) || 0,
+      })),
+      products
+    );
+  }, [transferLines, products]);
+
+  const filteredStockTransfers = useMemo(() => {
+    const q = transferHistoryQuery.trim().toLowerCase();
+    if (!q) return stockTransfers;
+    return stockTransfers.filter((tr) => {
+      if (
+        tr.transferNumber.toLowerCase().includes(q) ||
+        tr.transferDate.toLowerCase().includes(q) ||
+        tr.createdBy.toLowerCase().includes(q) ||
+        (tr.createdByUsername ?? '').toLowerCase().includes(q) ||
+        tr.notes.toLowerCase().includes(q)
+      ) {
+        return true;
+      }
+      return tr.items.some(
+        (it) => it.sku.toLowerCase().includes(q) || it.itemName.toLowerCase().includes(q)
+      );
+    });
+  }, [stockTransfers, transferHistoryQuery]);
+
   if (!user || !canAccessModule('pembelian')) {
     return (
       <AccessDeniedView
         moduleName="Pembelian Barang, Mutasi Stok & Top Up Deposit"
         currentRole={user?.role ?? 'KASIR'}
         allowedRolesHint="MASTER, OWNER, ADMIN, KEUANGAN, GUDANG"
+      />
+    );
+  }
+
+  const canUseStockTransfer = canManageStockTransfer(user.role);
+  const requestedMutasiRoute =
+    tab === 'mutasi' || initialTab === 'mutasi' || searchParams.get('tab') === 'mutasi';
+  if (!canUseStockTransfer && requestedMutasiRoute) {
+    return (
+      <AccessDeniedView
+        moduleName="Mutasi Barang Gudang → Toko"
+        currentRole={user.role}
+        allowedRolesHint="Semua peran kecuali Kasir dan Keuangan (MASTER, OWNER, ADMIN, GUDANG)"
       />
     );
   }
@@ -405,7 +519,7 @@ export function PembelianPage() {
       notes: transferNotes,
       items: transferLines.map((l) => ({
         productId: l.productId,
-        qty: Math.max(0, Math.floor(Number(l.qty) || 0)),
+        qty: Math.max(0, Number(l.qty) || 0),
       })),
     });
 
@@ -414,6 +528,63 @@ export function PembelianPage() {
     if (res.ok) {
       setTransferNotes('');
     }
+  };
+
+  const handleExportTransfers = (format: 'csv' | 'xlsx') => {
+    const headers = [
+      'No. Mutasi',
+      'Tanggal Mutasi',
+      'Waktu Dicatat (WIB)',
+      'Dari Lokasi',
+      'Ke Lokasi',
+      'Total Unit',
+      'Rincian Barang & Stok (Sebelum -> Sesudah)',
+      'Akun Pelaksana',
+      'Username',
+      'Peran',
+      'Catatan',
+    ];
+    const rows: SpreadsheetCell[][] = filteredStockTransfers.map((tr) => {
+      const totalQty =
+        typeof tr.totalQty === 'number' && tr.totalQty > 0
+          ? tr.totalQty
+          : tr.items.reduce((s, it) => s + it.qty, 0);
+      const detail = tr.items
+        .map((it) => {
+          const snap =
+            typeof it.beforeGudang === 'number' &&
+            typeof it.afterGudang === 'number' &&
+            typeof it.beforeToko === 'number' &&
+            typeof it.afterToko === 'number'
+              ? ` [Gudang ${it.beforeGudang}->${it.afterGudang}, Toko ${it.beforeToko}->${it.afterToko}]`
+              : '';
+          return `${it.sku} ${it.itemName} (${it.qty} unit)${snap}`;
+        })
+        .join('; ');
+      return [
+        tr.transferNumber,
+        tr.transferDate,
+        formatJakartaDateTime(tr.createdAt),
+        tr.fromLocation,
+        tr.toLocation,
+        totalQty,
+        detail,
+        tr.createdBy,
+        tr.createdByUsername ?? '-',
+        tr.createdByRole ?? '-',
+        tr.notes || '-',
+      ];
+    });
+    const base = `emura_mutasi_gudang_ke_toko_${getTodayLocalYmd()}`;
+    if (format === 'csv') {
+      downloadCsvFile(`${base}.csv`, headers, rows);
+    } else {
+      downloadXlsxFile(`${base}.xlsx`, [{ name: 'Mutasi Gudang ke Toko', headers, rows }]);
+    }
+    setFeedback({
+      ok: true,
+      text: `Ekspor ${format.toUpperCase()} Riwayat Mutasi Gudang → Toko berhasil diunduh (${filteredStockTransfers.length} dokumen).`,
+    });
   };
 
   const handleSettleDebt = async (purchaseId: string) => {
@@ -463,25 +634,36 @@ export function PembelianPage() {
         <div className="flex flex-wrap items-center gap-1 rounded-lg bg-slate-100 p-1 shrink-0">
           <button
             type="button"
-            onClick={() => setTab('barang')}
+            onClick={() => {
+              setTab('barang');
+              setSearchParams({ tab: 'barang' }, { replace: true });
+            }}
             className={`rounded-md px-3 py-2 text-xs font-semibold whitespace-nowrap ${
               tab === 'barang' ? 'bg-[#0B5B43] text-white' : 'text-slate-600 hover:text-slate-900'
             }`}
           >
             Pembelian Barang ({purchases.length})
           </button>
+          {canUseStockTransfer && (
+            <button
+              type="button"
+              onClick={() => {
+                setTab('mutasi');
+                setSearchParams({ tab: 'mutasi' }, { replace: true });
+              }}
+              className={`rounded-md px-3 py-2 text-xs font-semibold whitespace-nowrap ${
+                tab === 'mutasi' ? 'bg-[#0B5B43] text-white' : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Mutasi Gudang → Toko ({stockTransfers.length})
+            </button>
+          )}
           <button
             type="button"
-            onClick={() => setTab('mutasi')}
-            className={`rounded-md px-3 py-2 text-xs font-semibold whitespace-nowrap ${
-              tab === 'mutasi' ? 'bg-[#0B5B43] text-white' : 'text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            Mutasi Gudang → Toko ({stockTransfers.length})
-          </button>
-          <button
-            type="button"
-            onClick={() => setTab('deposit')}
+            onClick={() => {
+              setTab('deposit');
+              setSearchParams({ tab: 'deposit' }, { replace: true });
+            }}
             className={`rounded-md px-3 py-2 text-xs font-semibold whitespace-nowrap ${
               tab === 'deposit' ? 'bg-[#0B5B43] text-white' : 'text-slate-600 hover:text-slate-900'
             }`}
@@ -677,6 +859,27 @@ export function PembelianPage() {
                 </select>
               </div>
             </div>
+
+            {targetLocation === 'GUDANG' && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50/70 px-3.5 py-2.5 text-xs text-amber-950">
+                <span>
+                  Stok yang masuk ke <strong>Gudang</strong> tidak dapat dijual langsung di Kasir POS sebelum dilakukan{' '}
+                  <strong>Mutasi Gudang → Toko</strong>.
+                </span>
+                {canUseStockTransfer && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTab('mutasi');
+                      setSearchParams({ tab: 'mutasi' }, { replace: true });
+                    }}
+                    className="font-bold text-[#0B5B43] hover:underline whitespace-nowrap"
+                  >
+                    Buka Mutasi Gudang → Toko
+                  </button>
+                )}
+              </div>
+            )}
 
             {paymentMethod === 'TUNAI_KAS' && (
               <div className="rounded-lg border border-emerald-200 bg-emerald-50/40 p-3.5 text-xs">
@@ -1162,8 +1365,45 @@ export function PembelianPage() {
         </div>
       )}
 
-      {tab === 'mutasi' && (
+      {tab === 'mutasi' && canUseStockTransfer && (
         <div className="space-y-6">
+          {/* Ringkasan Mutasi Gudang -> Toko */}
+          <div className="grid gap-4 sm:grid-cols-3">
+            <div className="rounded-xl border border-slate-200 bg-white p-4">
+              <span className="text-xs font-semibold text-slate-500">Dokumen Mutasi Tercatat</span>
+              <div className="mt-2 font-mono text-xl font-bold text-[#0B5B43] tabular-nums">
+                {formatNumberId(transferStats.totalDocs)} Dokumen
+              </div>
+              <span className="mt-1 block text-[11px] text-slate-500">
+                Audit lengkap kapan, berapa, dan oleh akun mana
+              </span>
+            </div>
+
+            <div className="rounded-xl border border-slate-200 bg-white p-4">
+              <span className="text-xs font-semibold text-slate-500">
+                Total Unit Dimutasikan ke Toko
+              </span>
+              <div className="mt-2 font-mono text-xl font-bold text-slate-900 tabular-nums">
+                {formatNumberId(transferStats.totalUnitsMutated)} Unit
+              </div>
+              <span className="mt-1 block text-[11px] text-slate-500">
+                Akumulasi perpindahan Gudang → Stok Toko
+              </span>
+            </div>
+
+            <div className="rounded-xl border border-slate-200 bg-white p-4">
+              <span className="text-xs font-semibold text-slate-500">
+                Stok Tersedia di Gudang Saat Ini
+              </span>
+              <div className="mt-2 font-mono text-xl font-bold text-amber-700 tabular-nums">
+                {formatNumberId(transferStats.totalWarehouseUnits)} Unit
+              </div>
+              <span className="mt-1 block text-[11px] text-slate-500">
+                Tersebar di {formatNumberId(transferStats.warehouseSkuCount)} SKU fisik siap dimutasi
+              </span>
+            </div>
+          </div>
+
           <form
             onSubmit={handleSubmitTransfer}
             className="rounded-xl border border-slate-200 bg-white p-6 space-y-5"
@@ -1171,13 +1411,13 @@ export function PembelianPage() {
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
               <div>
                 <h2 className="text-base font-bold text-slate-900">
-                  Mutasi Stok Barang (Gudang → Toko)
+                  Formulir Mutasi Barang (Gudang → Toko)
                 </h2>
                 <p className="mt-0.5 text-xs text-slate-500">
-                  Pindahkan stok fisik dari Gudang ke etalase Toko agar siap dijual dan dipotong otomatis di Kasir POS.
+                  Penjualan POS hanya boleh menggunakan <strong>Stok Toko</strong>. Pindahkan stok dari Gudang ke Toko di sini agar siap dijual.
                 </p>
               </div>
-              {warehouseProducts.length > 0 && (
+              {warehouseProducts.length > 0 && canCreatePurchase && (
                 <button
                   type="button"
                   onClick={handleAddTransferLine}
@@ -1205,7 +1445,7 @@ export function PembelianPage() {
               </div>
               <div>
                 <label htmlFor="mut-notes" className="block font-semibold text-slate-700">
-                  Catatan Mutasi
+                  Catatan / Keterangan Mutasi
                 </label>
                 <input
                   id="mut-notes"
@@ -1223,157 +1463,332 @@ export function PembelianPage() {
                 Belum ada barang fisik dengan stok Gudang &gt; 0. Catat pembelian masuk Gudang terlebih dahulu.
               </div>
             ) : (
-              <div className="overflow-x-auto rounded-lg border border-slate-200">
-                <table className="w-full text-left text-xs">
-                  <thead className="border-b border-slate-200 bg-slate-50 text-slate-600">
-                    <tr>
-                      <th className="px-3 py-3 font-semibold">SKU Barang</th>
-                      <th className="px-3 py-3 font-semibold text-right">Stok Gudang</th>
-                      <th className="px-3 py-3 font-semibold text-right">Stok Toko</th>
-                      <th className="w-32 px-3 py-3 font-semibold text-right">Qty Pindah</th>
-                      <th className="w-16 px-3 py-3 text-center font-semibold">Hapus</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100">
-                    {transferLines.map((row, idx) => {
-                      const prod = productLookup.get(row.productId);
-                      const stocks = prod
-                        ? resolveProductStocks(prod)
-                        : { stockGudang: 0, stockToko: 0 };
-                      return (
-                        <tr key={row.rowKey}>
-                          <td className="px-3 py-2.5">
-                            <select
-                              aria-label={`SKU Mutasi baris ${idx + 1}`}
-                              value={row.productId}
-                              onChange={(e) =>
-                                setTransferLines((prev) =>
-                                  prev.map((l) =>
-                                    l.rowKey === row.rowKey ? { ...l, productId: e.target.value } : l
-                                  )
-                                )
-                              }
-                              className="h-9 w-full rounded-lg border border-slate-200 bg-white px-2.5 text-xs font-medium"
-                            >
-                              {warehouseProducts.map((p) => {
-                                const st = resolveProductStocks(p);
-                                return (
-                                  <option key={p.id} value={p.id}>
-                                    {p.sku} — {p.name} (Gudang: {st.stockGudang})
-                                  </option>
-                                );
-                              })}
-                            </select>
-                          </td>
-                          <td className="px-3 py-2.5 text-right font-mono font-semibold text-slate-800 tabular-nums">
-                            {formatNumberId(stocks.stockGudang)}
-                          </td>
-                          <td className="px-3 py-2.5 text-right font-mono font-semibold text-[#0B5B43] tabular-nums">
-                            {formatNumberId(stocks.stockToko)}
-                          </td>
-                          <td className="px-3 py-2.5">
-                            <input
-                              aria-label={`Qty mutasi baris ${idx + 1}`}
-                              type="number"
-                              min={1}
-                              max={Math.max(1, stocks.stockGudang)}
-                              value={row.qty}
-                              onChange={(e) =>
-                                setTransferLines((prev) =>
-                                  prev.map((l) =>
-                                    l.rowKey === row.rowKey ? { ...l, qty: e.target.value } : l
-                                  )
-                                )
-                              }
-                              className="h-9 w-full rounded-lg border border-slate-200 px-2.5 text-right font-mono tabular-nums focus:border-[#0B5B43] focus:outline-none"
-                            />
-                          </td>
-                          <td className="px-3 py-2.5 text-center">
-                            <button
-                              type="button"
-                              aria-label={`Hapus baris mutasi ${idx + 1}`}
-                              disabled={transferLines.length <= 1}
-                              onClick={() =>
-                                setTransferLines((prev) =>
-                                  prev.length > 1 ? prev.filter((l) => l.rowKey !== row.rowKey) : prev
-                                )
-                              }
-                              className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-slate-200 text-slate-500 hover:border-rose-300 hover:bg-rose-50 hover:text-rose-600 disabled:opacity-30"
-                            >
-                              <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                            </button>
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
-            )}
+              <>
+                <div className="overflow-x-auto rounded-lg border border-slate-200">
+                  <table className="w-full text-left text-xs">
+                    <thead className="border-b border-slate-200 bg-slate-50 text-slate-600">
+                      <tr>
+                        <th className="px-3 py-3 font-semibold">SKU Barang di Gudang</th>
+                        <th className="px-3 py-3 font-semibold text-right whitespace-nowrap">
+                          Stok Gudang
+                        </th>
+                        <th className="px-3 py-3 font-semibold text-right whitespace-nowrap">
+                          Stok Toko
+                        </th>
+                        <th className="w-40 px-3 py-3 font-semibold text-right whitespace-nowrap">
+                          Qty Pindah
+                        </th>
+                        <th className="px-3 py-3 font-semibold whitespace-nowrap">
+                          Pratinjau Dampak Stok
+                        </th>
+                        <th className="w-16 px-3 py-3 text-center font-semibold">Hapus</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {transferLines.map((row, idx) => {
+                        const prod = productLookup.get(row.productId);
+                        const stocks = prod
+                          ? resolveProductStocks(prod)
+                          : { stockGudang: 0, stockToko: 0 };
+                        const rowQty = Math.max(0, Number(row.qty) || 0);
+                        const nextGudang = Math.max(
+                          0,
+                          Math.round((stocks.stockGudang - rowQty) * 1000) / 1000
+                        );
+                        const nextToko = Math.round((stocks.stockToko + rowQty) * 1000) / 1000;
+                        const exceedsRow = rowQty > stocks.stockGudang;
 
-            <div className="flex justify-end">
-              <button
-                type="submit"
-                disabled={submitting || !canCreatePurchase || warehouseProducts.length === 0}
-                className="inline-flex h-10 items-center gap-2 rounded-lg bg-[#0B5B43] px-5 text-xs font-bold text-white hover:bg-[#084432] disabled:opacity-50"
-              >
-                <ArrowRightLeft className="h-4 w-4" aria-hidden="true" />
-                <span>{submitting ? 'Memproses Mutasi...' : 'Simpan Mutasi Gudang → Toko'}</span>
-              </button>
-            </div>
+                        return (
+                          <tr key={row.rowKey} className="align-middle">
+                            <td className="px-3 py-2.5">
+                              <select
+                                aria-label={`SKU Mutasi baris ${idx + 1}`}
+                                value={row.productId}
+                                onChange={(e) =>
+                                  setTransferLines((prev) =>
+                                    prev.map((l) =>
+                                      l.rowKey === row.rowKey
+                                        ? { ...l, productId: e.target.value }
+                                        : l
+                                    )
+                                  )
+                                }
+                                className="h-9 w-full min-w-[230px] rounded-lg border border-slate-200 bg-white px-2.5 text-xs font-medium focus:border-[#0B5B43] focus:outline-none"
+                              >
+                                {warehouseProducts.map((p) => {
+                                  const st = resolveProductStocks(p);
+                                  return (
+                                    <option key={p.id} value={p.id}>
+                                      {p.sku} — {p.name} (Gudang: {st.stockGudang} · Toko:{' '}
+                                      {st.stockToko})
+                                    </option>
+                                  );
+                                })}
+                              </select>
+                            </td>
+                            <td className="px-3 py-2.5 text-right font-mono font-semibold text-slate-800 tabular-nums whitespace-nowrap">
+                              {formatNumberId(stocks.stockGudang)} {prod?.unitName ?? ''}
+                            </td>
+                            <td className="px-3 py-2.5 text-right font-mono font-semibold text-[#0B5B43] tabular-nums whitespace-nowrap">
+                              {formatNumberId(stocks.stockToko)} {prod?.unitName ?? ''}
+                            </td>
+                            <td className="px-3 py-2.5">
+                              <div className="flex items-center justify-end gap-1.5">
+                                <input
+                                  aria-label={`Qty mutasi baris ${idx + 1}`}
+                                  type="number"
+                                  min={0.001}
+                                  step="any"
+                                  max={Math.max(0.001, stocks.stockGudang)}
+                                  value={row.qty}
+                                  onChange={(e) =>
+                                    setTransferLines((prev) =>
+                                      prev.map((l) =>
+                                        l.rowKey === row.rowKey ? { ...l, qty: e.target.value } : l
+                                      )
+                                    )
+                                  }
+                                  className={`h-9 w-24 rounded-lg border px-2.5 text-right font-mono tabular-nums focus:outline-none ${
+                                    exceedsRow
+                                      ? 'border-rose-400 bg-rose-50 text-rose-800 focus:border-rose-600'
+                                      : 'border-slate-200 focus:border-[#0B5B43]'
+                                  }`}
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setTransferLines((prev) =>
+                                      prev.map((l) =>
+                                        l.rowKey === row.rowKey
+                                          ? { ...l, qty: String(stocks.stockGudang) }
+                                          : l
+                                      )
+                                    )
+                                  }
+                                  title="Isi seluruh stok Gudang untuk baris ini"
+                                  className="h-9 rounded-lg border border-slate-200 bg-slate-50 px-2 text-[11px] font-semibold text-slate-700 hover:bg-slate-100 whitespace-nowrap"
+                                >
+                                  Maks
+                                </button>
+                              </div>
+                            </td>
+                            <td className="px-3 py-2.5 font-mono text-[11px] tabular-nums whitespace-nowrap">
+                              {exceedsRow ? (
+                                <span className="font-semibold text-rose-700">
+                                  Melebihi stok Gudang ({formatNumberId(stocks.stockGudang)})
+                                </span>
+                              ) : (
+                                <div className="space-y-0.5">
+                                  <div className="text-slate-600">
+                                    Gudang: {formatNumberId(stocks.stockGudang)} →{' '}
+                                    <strong className="text-slate-900">
+                                      {formatNumberId(nextGudang)}
+                                    </strong>
+                                  </div>
+                                  <div className="text-[#0B5B43]">
+                                    Toko: {formatNumberId(stocks.stockToko)} →{' '}
+                                    <strong>{formatNumberId(nextToko)}</strong>
+                                  </div>
+                                </div>
+                              )}
+                            </td>
+                            <td className="px-3 py-2.5 text-center">
+                              <button
+                                type="button"
+                                aria-label={`Hapus baris mutasi ${idx + 1}`}
+                                disabled={transferLines.length <= 1}
+                                onClick={() =>
+                                  setTransferLines((prev) =>
+                                    prev.length > 1
+                                      ? prev.filter((l) => l.rowKey !== row.rowKey)
+                                      : prev
+                                  )
+                                }
+                                className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-slate-200 text-slate-500 hover:border-rose-300 hover:bg-rose-50 hover:text-rose-600 disabled:opacity-30"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                              </button>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+
+                {!transferValidationPreview.ok && (
+                  <div className="rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs font-medium text-rose-800">
+                    {transferValidationPreview.message}
+                  </div>
+                )}
+
+                <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-200 bg-slate-50 px-4 py-3 text-xs">
+                  <div className="space-y-0.5 text-slate-600">
+                    <div>
+                      Akun Pelaksana Tercatat:{' '}
+                      <strong className="text-slate-900">
+                        {user.fullName} ({user.username} · {user.role})
+                      </strong>
+                    </div>
+                    <div className="font-mono text-[11px] tabular-nums text-slate-500">
+                      {transferValidationPreview.ok
+                        ? `Total dipindahkan: ${formatNumberId(transferValidationPreview.totalQty)} unit (${transferValidationPreview.items.length} SKU)`
+                        : 'Perbaiki jumlah mutasi di atas sebelum menyimpan.'}
+                    </div>
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={
+                      submitting ||
+                      !canCreatePurchase ||
+                      warehouseProducts.length === 0 ||
+                      !transferValidationPreview.ok
+                    }
+                    className="inline-flex h-10 items-center gap-2 rounded-lg bg-[#0B5B43] px-5 text-xs font-bold text-white hover:bg-[#084432] disabled:opacity-50"
+                  >
+                    <ArrowRightLeft className="h-4 w-4" aria-hidden="true" />
+                    <span>{submitting ? 'Memproses Mutasi...' : 'Simpan Mutasi Gudang → Toko'}</span>
+                  </button>
+                </div>
+              </>
+            )}
           </form>
 
           <section className="rounded-xl border border-slate-200 bg-white">
-            <div className="border-b border-slate-200 p-5">
-              <h2 className="text-base font-bold text-slate-900">
-                Riwayat Mutasi Barang Gudang → Toko ({stockTransfers.length})
-              </h2>
+            <div className="flex flex-col gap-3 border-b border-slate-200 p-5 sm:flex-row sm:items-center sm:justify-between">
+              <div>
+                <h2 className="text-base font-bold text-slate-900">
+                  Riwayat Mutasi Barang Gudang → Toko ({filteredStockTransfers.length})
+                </h2>
+                <p className="mt-0.5 text-xs text-slate-500">
+                  Audit lengkap kapan mutasi dilakukan (WIB), jumlah unit &amp; stok sebelum/sesudah, dan akun pelaksana.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="relative">
+                  <Search
+                    className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400"
+                    aria-hidden="true"
+                  />
+                  <input
+                    type="text"
+                    value={transferHistoryQuery}
+                    onChange={(e) => setTransferHistoryQuery(e.target.value)}
+                    placeholder="Cari No. Mutasi, SKU, barang, akun..."
+                    aria-label="Cari riwayat mutasi"
+                    className="h-9 w-56 rounded-lg border border-slate-200 pl-8 pr-3 text-xs focus:border-[#0B5B43] focus:outline-none"
+                  />
+                </div>
+                <button
+                  type="button"
+                  onClick={() => handleExportTransfers('xlsx')}
+                  disabled={filteredStockTransfers.length === 0}
+                  className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#0B5B43] px-3 text-xs font-semibold text-white hover:bg-[#084432] disabled:opacity-40 whitespace-nowrap"
+                >
+                  <FileSpreadsheet className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>XLSX</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleExportTransfers('csv')}
+                  disabled={filteredStockTransfers.length === 0}
+                  className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-40 whitespace-nowrap"
+                >
+                  <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>CSV</span>
+                </button>
+              </div>
             </div>
             <div className="overflow-x-auto">
               <table className="w-full text-left text-xs">
                 <thead className="border-b border-slate-200 bg-slate-50 text-slate-600">
                   <tr>
-                    <th className="px-4 py-3 font-semibold">No. Mutasi &amp; Tanggal</th>
-                    <th className="px-4 py-3 font-semibold">Rute</th>
-                    <th className="px-4 py-3 font-semibold">Item Dipindahkan</th>
-                    <th className="px-4 py-3 font-semibold">Catatan / Operator</th>
+                    <th className="px-4 py-3 font-semibold">No. Mutasi &amp; Waktu (WIB)</th>
+                    <th className="px-4 py-3 font-semibold">Rute &amp; Total Unit</th>
+                    <th className="px-4 py-3 font-semibold">Rincian Barang &amp; Perubahan Stok</th>
+                    <th className="px-4 py-3 font-semibold">Oleh Akun &amp; Catatan</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {stockTransfers.length === 0 ? (
+                  {filteredStockTransfers.length === 0 ? (
                     <tr>
                       <td colSpan={4} className="px-4 py-8 text-center text-slate-500">
-                        Belum ada riwayat mutasi barang dari Gudang ke Toko.
+                        {stockTransfers.length === 0
+                          ? 'Belum ada riwayat mutasi barang dari Gudang ke Toko.'
+                          : 'Tidak ada riwayat mutasi yang cocok dengan kata kunci pencarian.'}
                       </td>
                     </tr>
                   ) : (
-                    stockTransfers.map((tr) => (
-                      <tr key={tr.id} className="align-top hover:bg-slate-50/50">
-                        <td className="px-4 py-3 whitespace-nowrap">
-                          <div className="font-mono font-bold text-slate-900">
-                            {tr.transferNumber}
-                          </div>
-                          <div className="text-[11px] text-slate-500">{tr.transferDate}</div>
-                        </td>
-                        <td className="px-4 py-3 font-mono font-semibold text-[#0B5B43] whitespace-nowrap">
-                          {tr.fromLocation} → {tr.toLocation}
-                        </td>
-                        <td className="px-4 py-3 space-y-1">
-                          {tr.items.map((it) => (
-                            <div key={it.id} className="font-medium text-slate-800">
-                              {it.sku} — {it.itemName}{' '}
-                              <span className="font-mono font-bold text-[#0B5B43]">
-                                ({formatNumberId(it.qty)} unit)
-                              </span>
+                    filteredStockTransfers.map((tr) => {
+                      const docTotalQty =
+                        typeof tr.totalQty === 'number' && tr.totalQty > 0
+                          ? tr.totalQty
+                          : tr.items.reduce((s, it) => s + it.qty, 0);
+                      return (
+                        <tr key={tr.id} className="align-top hover:bg-slate-50/50">
+                          <td className="px-4 py-3 whitespace-nowrap">
+                            <div className="font-mono font-bold text-slate-900">
+                              {tr.transferNumber}
                             </div>
-                          ))}
-                        </td>
-                        <td className="px-4 py-3 text-slate-600">
-                          <div>{tr.notes || '-'}</div>
-                          <div className="text-[11px] text-slate-400">Oleh: {tr.createdBy}</div>
-                        </td>
-                      </tr>
-                    ))
+                            <div className="text-[11px] font-medium text-slate-600">
+                              Tanggal: {tr.transferDate}
+                            </div>
+                            <div className="font-mono text-[10px] text-slate-500 tabular-nums">
+                              {formatJakartaDateTime(tr.createdAt)}
+                            </div>
+                          </td>
+                          <td className="px-4 py-3 whitespace-nowrap">
+                            <div className="font-mono font-semibold text-[#0B5B43]">
+                              {tr.fromLocation} → {tr.toLocation}
+                            </div>
+                            <span className="mt-1 inline-block rounded bg-emerald-100 px-2 py-0.5 font-mono text-[11px] font-bold text-[#0B5B43] tabular-nums">
+                              {formatNumberId(docTotalQty)} unit
+                            </span>
+                          </td>
+                          <td className="px-4 py-3 space-y-1.5">
+                            {tr.items.map((it) => (
+                              <div key={it.id}>
+                                <div className="font-medium text-slate-800">
+                                  {it.sku} — {it.itemName}{' '}
+                                  <span className="font-mono font-bold text-[#0B5B43]">
+                                    ({formatNumberId(it.qty)} unit)
+                                  </span>
+                                </div>
+                                {typeof it.beforeGudang === 'number' &&
+                                  typeof it.afterGudang === 'number' &&
+                                  typeof it.beforeToko === 'number' &&
+                                  typeof it.afterToko === 'number' && (
+                                    <div className="font-mono text-[10px] text-slate-500 tabular-nums">
+                                      Gudang: {formatNumberId(it.beforeGudang)} →{' '}
+                                      {formatNumberId(it.afterGudang)} · Toko:{' '}
+                                      {formatNumberId(it.beforeToko)} →{' '}
+                                      {formatNumberId(it.afterToko)}
+                                    </div>
+                                  )}
+                              </div>
+                            ))}
+                          </td>
+                          <td className="px-4 py-3 text-slate-700">
+                            <div className="font-semibold text-slate-900">
+                              {tr.createdBy}
+                              {tr.createdByRole ? (
+                                <span className="ml-1.5 rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-slate-700">
+                                  {tr.createdByRole}
+                                </span>
+                              ) : null}
+                            </div>
+                            {tr.createdByUsername && (
+                              <div className="font-mono text-[10px] text-slate-500">
+                                @{tr.createdByUsername}
+                              </div>
+                            )}
+                            <div className="mt-0.5 text-[11px] text-slate-500">
+                              Catatan: {tr.notes || '-'}
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })
                   )}
                 </tbody>
               </table>
@@ -1413,7 +1828,7 @@ export function PembelianPage() {
                     ) : (
                       depositAccounts.map((dep) => (
                         <option key={dep.id} value={dep.id}>
-                          {dep.provider} — {dep.accountName} ({formatRupiah(dep.balance)})
+                          {formatDepositDropdownLabel(dep, depositAccounts)} ({formatRupiah(dep.balance)})
                         </option>
                       ))
                     )}

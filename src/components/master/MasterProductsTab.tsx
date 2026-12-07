@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import { FolderPlus, Pencil, Plus, Search, Trash2, X } from 'lucide-react';
+import { Link } from 'react-router-dom';
 import { useAuth } from '../../context/AuthContext';
 import {
   useEmuraData,
@@ -18,8 +19,13 @@ import {
   normalizeCategoryCode,
   resolveProductLifecycleType,
   resolveProductStocks,
+  summarizeStockTransfersByProduct,
 } from '../../utils/purchaseAndAccounting';
-import { canManageCatalogAndSuppliers, canViewCostAndProfit } from '../../utils/rbac';
+import {
+  canManageCatalogAndSuppliers,
+  canManageStockTransfer,
+  canViewCostAndProfit,
+} from '../../utils/rbac';
 
 const EMPTY_PRODUCT_FORM: ProductInput = {
   sku: '',
@@ -70,6 +76,7 @@ export function MasterProductsTab() {
     productCategories,
     depositAccounts,
     suppliers,
+    stockTransfers,
     currentUserOverride,
     canAccessModule,
     addProductKind,
@@ -132,6 +139,30 @@ export function MasterProductsTab() {
     }
     return counts;
   }, [products]);
+
+  const transferSummaryByProduct = useMemo(
+    () => summarizeStockTransfersByProduct(stockTransfers),
+    [stockTransfers]
+  );
+
+  const stockAggregateTotals = useMemo(() => {
+    let gudang = 0;
+    let toko = 0;
+    let mutated = 0;
+    for (const p of products) {
+      if (p.productType === 'FISIK') {
+        const s = resolveProductStocks(p);
+        gudang += s.stockGudang;
+        toko += s.stockToko;
+      }
+      mutated += transferSummaryByProduct.get(p.id)?.totalMutatedQty ?? 0;
+    }
+    return {
+      gudang: Math.round(gudang * 1000) / 1000,
+      toko: Math.round(toko * 1000) / 1000,
+      mutated: Math.round(mutated * 1000) / 1000,
+    };
+  }, [products, transferSummaryByProduct]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -1160,6 +1191,31 @@ export function MasterProductsTab() {
           </div>
         </div>
 
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 bg-slate-50/70 px-5 py-2.5 text-xs">
+          <div className="flex flex-wrap items-center gap-4 font-mono tabular-nums text-slate-700">
+            <span>
+              Stok Toko (Siap POS):{' '}
+              <strong className="text-[#0B5B43]">{formatNumberId(stockAggregateTotals.toko)}</strong>
+            </span>
+            <span>
+              Stok Gudang:{' '}
+              <strong className="text-slate-900">{formatNumberId(stockAggregateTotals.gudang)}</strong>
+            </span>
+            <span>
+              Total Dimutasikan ke Toko:{' '}
+              <strong className="text-amber-800">{formatNumberId(stockAggregateTotals.mutated)}</strong>
+            </span>
+          </div>
+          {canAccessModule('pembelian') && user && canManageStockTransfer(user.role) && (
+            <Link
+              to="/mutasi"
+              className="font-semibold text-[#0B5B43] hover:underline whitespace-nowrap"
+            >
+              Kelola Mutasi Gudang → Toko
+            </Link>
+          )}
+        </div>
+
         <div className="overflow-x-auto">
           <table className="w-full text-left text-xs">
             <thead className="border-b border-slate-200 bg-slate-50 text-slate-600">
@@ -1273,6 +1329,15 @@ export function MasterProductsTab() {
                             <div className="text-[11px] text-slate-500">
                               Gudang: {formatNumberId(stockGudang)} · Tot: {formatNumberId(stockTotal)}
                             </div>
+                            {(transferSummaryByProduct.get(item.id)?.totalMutatedQty ?? 0) > 0 && (
+                              <div className="text-[10px] font-semibold text-amber-800">
+                                Mutasi ke Toko:{' '}
+                                {formatNumberId(
+                                  transferSummaryByProduct.get(item.id)?.totalMutatedQty ?? 0
+                                )}{' '}
+                                {item.unitName}
+                              </div>
+                            )}
                           </div>
                         )}
                       </td>

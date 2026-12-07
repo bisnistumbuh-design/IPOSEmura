@@ -14,11 +14,14 @@ import type {
   CustomerRecord,
   DiscountCodeRecord,
   DiscountType,
+  PromoCustomerScope,
+  PromoMode,
   PromoScheduleScope,
   PromoTargetScope,
 } from '../../types/emura';
 import { formatRupiah } from '../../utils/formatters';
 import {
+  formatPromoTermsSummary,
   JAKARTA_WEEKDAY_LABELS,
   normalizePromoCode,
   resolveCustomerDiscount,
@@ -56,6 +59,9 @@ const EMPTY_PROMO_CODE: DiscountCodeInput = {
   discountValue: 10,
   minSpend: 0,
   maxDiscountAmount: null,
+  promoMode: 'UMUM',
+  customerScope: 'ALL_CUSTOMERS',
+  allowedCustomerLevels: [],
   targetScope: 'ALL_ITEMS',
   targetProductIds: [],
   scheduleScope: 'ANY_DAY',
@@ -66,7 +72,11 @@ const EMPTY_PROMO_CODE: DiscountCodeInput = {
   isActive: true,
 };
 
-export function MasterCustomersDiscountsTab() {
+export function MasterCustomersDiscountsTab({
+  sectionMode = 'all',
+}: {
+  sectionMode?: 'all' | 'customers' | 'promo';
+}) {
   const { user } = useAuth();
   const {
     products,
@@ -221,6 +231,15 @@ export function MasterCustomersDiscountsTab() {
   };
 
   const openEditPromo = (promo: DiscountCodeRecord) => {
+    const inferredMode: PromoMode =
+      promo.promoMode ??
+      (promo.targetScope === 'ALL_ITEMS' &&
+      promo.scheduleScope === 'ANY_DAY' &&
+      (promo.minSpend ?? 0) === 0 &&
+      (promo.customerScope ?? 'ALL_CUSTOMERS') === 'ALL_CUSTOMERS'
+        ? 'UMUM'
+        : 'BERSYARAT');
+
     setEditingPromoId(promo.id);
     setPromoForm({
       code: promo.code,
@@ -229,6 +248,9 @@ export function MasterCustomersDiscountsTab() {
       discountValue: promo.discountValue,
       minSpend: promo.minSpend,
       maxDiscountAmount: promo.maxDiscountAmount,
+      promoMode: inferredMode,
+      customerScope: promo.customerScope ?? 'ALL_CUSTOMERS',
+      allowedCustomerLevels: [...(promo.allowedCustomerLevels ?? [])],
       targetScope: promo.targetScope,
       targetProductIds: [...promo.targetProductIds],
       scheduleScope: promo.scheduleScope,
@@ -267,19 +289,79 @@ export function MasterCustomersDiscountsTab() {
     });
   };
 
+  const togglePromoCustomerLevel = (lvl: CustomerLevel) => {
+    setPromoForm((f) => {
+      const current = f.allowedCustomerLevels ?? [];
+      const exists = current.includes(lvl);
+      return {
+        ...f,
+        allowedCustomerLevels: exists
+          ? current.filter((item) => item !== lvl)
+          : [...current, lvl],
+      };
+    });
+  };
+
   const handleSubmitPromo = async (e: React.FormEvent) => {
     e.preventDefault();
+    const isUmum = promoForm.promoMode === 'UMUM';
+    if (!isUmum && promoForm.customerScope === 'SPECIFIC_LEVELS') {
+      if ((promoForm.allowedCustomerLevels ?? []).length === 0) {
+        setFeedback({
+          ok: false,
+          text: 'Pilih minimal 1 level pelanggan (BARU / LOYAL / VIP) pada ketentuan promo.',
+        });
+        return;
+      }
+    }
+    if (!isUmum && promoForm.targetScope === 'SPECIFIC_PRODUCTS' && promoForm.targetProductIds.length === 0) {
+      setFeedback({
+        ok: false,
+        text: 'Pilih minimal 1 SKU barang untuk promo barang tertentu.',
+      });
+      return;
+    }
+    if (!isUmum && promoForm.scheduleScope === 'SPECIFIC_DAYS' && promoForm.allowedDays.length === 0) {
+      setFeedback({
+        ok: false,
+        text: 'Pilih minimal 1 hari berlaku pada jadwal promo.',
+      });
+      return;
+    }
+
     setSubmitting(true);
-    const payload: DiscountCodeInput = {
-      ...promoForm,
-      code: normalizePromoCode(promoForm.code),
-      name: promoForm.name.trim(),
-      targetProductIds:
-        promoForm.targetScope === 'SPECIFIC_PRODUCTS' ? promoForm.targetProductIds : [],
-      allowedDays: promoForm.scheduleScope === 'SPECIFIC_DAYS' ? promoForm.allowedDays : [],
-      startDate: promoForm.scheduleScope === 'DATE_RANGE' ? promoForm.startDate : undefined,
-      endDate: promoForm.scheduleScope === 'DATE_RANGE' ? promoForm.endDate : undefined,
-    };
+    const payload: DiscountCodeInput = isUmum
+      ? {
+          ...promoForm,
+          code: normalizePromoCode(promoForm.code),
+          name: promoForm.name.trim(),
+          promoMode: 'UMUM',
+          minSpend: 0,
+          targetScope: 'ALL_ITEMS',
+          targetProductIds: [],
+          customerScope: 'ALL_CUSTOMERS',
+          allowedCustomerLevels: [],
+          scheduleScope: 'ANY_DAY',
+          allowedDays: [],
+          startDate: undefined,
+          endDate: undefined,
+        }
+      : {
+          ...promoForm,
+          code: normalizePromoCode(promoForm.code),
+          name: promoForm.name.trim(),
+          promoMode: 'BERSYARAT',
+          customerScope: promoForm.customerScope ?? 'ALL_CUSTOMERS',
+          allowedCustomerLevels:
+            promoForm.customerScope === 'SPECIFIC_LEVELS'
+              ? promoForm.allowedCustomerLevels ?? []
+              : [],
+          targetProductIds:
+            promoForm.targetScope === 'SPECIFIC_PRODUCTS' ? promoForm.targetProductIds : [],
+          allowedDays: promoForm.scheduleScope === 'SPECIFIC_DAYS' ? promoForm.allowedDays : [],
+          startDate: promoForm.scheduleScope === 'DATE_RANGE' ? promoForm.startDate : undefined,
+          endDate: promoForm.scheduleScope === 'DATE_RANGE' ? promoForm.endDate : undefined,
+        };
     const res = editingPromoId
       ? await updateDiscountCode(editingPromoId, payload)
       : await addDiscountCode(payload);
@@ -290,6 +372,9 @@ export function MasterCustomersDiscountsTab() {
       setEditingPromoId(null);
     }
   };
+
+  const showCustomersSection = sectionMode === 'all' || sectionMode === 'customers';
+  const showPromoSection = sectionMode === 'all' || sectionMode === 'promo';
 
   return (
     <div className="space-y-6">
@@ -307,7 +392,7 @@ export function MasterCustomersDiscountsTab() {
       )}
 
       {/* Bagian 1: Manajemen Aturan Diskon 3 Level (Baru, Loyal, VIP) */}
-      {ruleFormOpen && (
+      {showCustomersSection && ruleFormOpen && (
         <form
           onSubmit={handleSubmitRule}
           className="rounded-xl border border-slate-200 bg-white p-5 space-y-4"
@@ -482,7 +567,8 @@ export function MasterCustomersDiscountsTab() {
         </form>
       )}
 
-      <div className="grid gap-6 xl:grid-cols-12">
+      {showCustomersSection && (
+        <div className="grid gap-6 xl:grid-cols-12">
         <section className="rounded-xl border border-slate-200 bg-white xl:col-span-8">
           <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 p-5">
             <div>
@@ -670,10 +756,11 @@ export function MasterCustomersDiscountsTab() {
             </div>
           </div>
         </aside>
-      </div>
+        </div>
+      )}
 
-      {/* Bagian 1B: Kode Diskon Promo (Barang Tertentu &/atau Hari Tertentu) */}
-      {promoFormOpen && (
+      {/* Bagian 1B: Kode Diskon Promo (Berlaku Umum / Ketentuan Berlaku) */}
+      {showPromoSection && promoFormOpen && (
         <form
           onSubmit={handleSubmitPromo}
           className="rounded-xl border border-emerald-200 bg-white p-5 space-y-4"
@@ -682,11 +769,11 @@ export function MasterCustomersDiscountsTab() {
             <div>
               <h2 className="text-sm font-bold text-slate-900">
                 {editingPromoId
-                  ? 'Edit Kode Diskon Promo'
-                  : 'Buat Kode Diskon Promo (Barang Tertentu / Hari Tertentu)'}
+                  ? 'Edit Kode Promo Penjualan'
+                  : 'Buat Kode Promo Penjualan'}
               </h2>
               <p className="mt-0.5 text-[11px] text-slate-500">
-                Kasir cukup memasukkan kode promo saat transaksi POS. Validasi barang dan hari berlaku (Asia/Jakarta) dicek otomatis oleh sistem.
+                Pilih sifat promo <strong>Berlaku Umum</strong> atau atur <strong>Ketentuan Berlaku</strong> (barang, level pelanggan, hari/tanggal, min. belanja).
               </p>
             </div>
             <button
@@ -713,7 +800,7 @@ export function MasterCustomersDiscountsTab() {
                 onChange={(e) =>
                   setPromoForm((f) => ({ ...f, code: normalizePromoCode(e.target.value) }))
                 }
-                placeholder="Misal: JUMATHEMAT"
+                placeholder="Misal: HEMAT10"
                 className="mt-1 h-9 w-full rounded-lg border border-slate-200 px-3 font-mono uppercase focus:border-[#0B5B43] focus:outline-none"
               />
             </div>
@@ -728,7 +815,7 @@ export function MasterCustomersDiscountsTab() {
                 required
                 value={promoForm.name}
                 onChange={(e) => setPromoForm((f) => ({ ...f, name: e.target.value }))}
-                placeholder="Misal: Promo Jumat Aksesoris"
+                placeholder="Misal: Promo Akhir Pekan / Promo Umum"
                 className="mt-1 h-9 w-full rounded-lg border border-slate-200 px-3 focus:border-[#0B5B43] focus:outline-none"
               />
             </div>
@@ -771,209 +858,321 @@ export function MasterCustomersDiscountsTab() {
             </div>
 
             <div>
-              <label htmlFor="promo-min" className="block font-semibold text-slate-700">
-                Min. Belanja Promo (Rp)
+              <label htmlFor="promo-max" className="block font-semibold text-slate-700">
+                Maks. Potongan (Rp)
               </label>
               <input
-                id="promo-min"
+                id="promo-max"
                 type="number"
                 min={0}
-                value={promoForm.minSpend}
+                value={promoForm.maxDiscountAmount ?? ''}
                 onChange={(e) =>
                   setPromoForm((f) => ({
                     ...f,
-                    minSpend: Math.max(0, Number(e.target.value) || 0),
+                    maxDiscountAmount:
+                      e.target.value === '' ? null : Math.max(0, Number(e.target.value) || 0),
                   }))
                 }
+                placeholder="Tanpa batas"
                 className="mt-1 h-9 w-full rounded-lg border border-slate-200 px-3 font-mono tabular-nums focus:border-[#0B5B43] focus:outline-none"
               />
             </div>
           </div>
 
-          <div className="grid gap-4 lg:grid-cols-2 text-xs">
-            {/* Target Barang */}
-            <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-4 space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <label htmlFor="promo-target-scope" className="font-bold text-slate-800">
-                  Target Barang Promo
-                </label>
-                <select
-                  id="promo-target-scope"
-                  value={promoForm.targetScope}
-                  onChange={(e) =>
+          {/* Pemilih Sifat Promo: Berlaku Umum vs Ketentuan Berlaku */}
+          <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-4 space-y-3 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <span className="font-bold text-slate-900">Sifat &amp; Ketentuan Promo</span>
+                <p className="text-[11px] text-slate-500">
+                  Pilih apakah kode promo bebas dipakai siapa saja atau mengikuti ketentuan tertentu.
+                </p>
+              </div>
+              <div
+                role="group"
+                aria-label="Pilih sifat promo"
+                className="inline-flex rounded-lg bg-slate-200/80 p-1"
+              >
+                <button
+                  type="button"
+                  onClick={() =>
                     setPromoForm((f) => ({
                       ...f,
-                      targetScope: e.target.value as PromoTargetScope,
+                      promoMode: 'UMUM',
+                      targetScope: 'ALL_ITEMS',
+                      customerScope: 'ALL_CUSTOMERS',
+                      scheduleScope: 'ANY_DAY',
+                      minSpend: 0,
                     }))
                   }
-                  className="h-8 rounded-lg border border-slate-200 bg-white px-2.5 text-xs font-semibold focus:border-[#0B5B43] focus:outline-none"
+                  className={`rounded-md px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
+                    promoForm.promoMode === 'UMUM'
+                      ? 'bg-[#0B5B43] text-white'
+                      : 'text-slate-700 hover:text-slate-900'
+                  }`}
                 >
-                  <option value="ALL_ITEMS">Semua Barang &amp; Saldo di Nota</option>
-                  <option value="SPECIFIC_PRODUCTS">Hanya Barang Tertentu (Checklist SKU)</option>
-                </select>
+                  Berlaku Umum
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPromoForm((f) => ({ ...f, promoMode: 'BERSYARAT' }))}
+                  className={`rounded-md px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
+                    promoForm.promoMode === 'BERSYARAT'
+                      ? 'bg-[#F99B17] text-slate-950'
+                      : 'text-slate-700 hover:text-slate-900'
+                  }`}
+                >
+                  Ketentuan Berlaku
+                </button>
               </div>
+            </div>
 
-              {promoForm.targetScope === 'SPECIFIC_PRODUCTS' && (
-                <div className="space-y-2">
-                  <input
-                    type="text"
-                    aria-label="Cari SKU barang promo"
-                    value={promoProductQuery}
-                    onChange={(e) => setPromoProductQuery(e.target.value)}
-                    placeholder="Cari nama barang / SKU untuk dicentang..."
-                    className="h-8 w-full rounded-lg border border-slate-200 bg-white px-2.5 text-xs focus:border-[#0B5B43] focus:outline-none"
-                  />
-                  {filteredPromoProducts.length === 0 ? (
-                    <div className="rounded border border-dashed border-slate-300 bg-white p-3 text-center text-[11px] text-slate-500">
-                      Belum ada SKU barang aktif di Katalog Produk.
+            {promoForm.promoMode === 'UMUM' ? (
+              <div className="rounded-lg border border-emerald-200 bg-emerald-50/80 px-3.5 py-2.5 text-xs text-emerald-950">
+                <strong>Berlaku Umum:</strong> Dapat dimasukkan kasir untuk <strong>semua pelanggan</strong> (termasuk UMUM / Cash), <strong>semua barang/item</strong>, <strong>setiap hari</strong>, dan <strong>tanpa minimal belanja</strong>.
+              </div>
+            ) : (
+              <div className="grid gap-4 lg:grid-cols-2">
+                {/* Ketentuan Barang & Minimal Belanja */}
+                <div className="rounded-lg border border-slate-200 bg-white p-3.5 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label htmlFor="promo-target-scope" className="font-bold text-slate-800">
+                      Ketentuan Barang
+                    </label>
+                    <select
+                      id="promo-target-scope"
+                      value={promoForm.targetScope}
+                      onChange={(e) =>
+                        setPromoForm((f) => ({
+                          ...f,
+                          targetScope: e.target.value as PromoTargetScope,
+                        }))
+                      }
+                      className="h-8 rounded-lg border border-slate-200 bg-white px-2.5 text-xs font-semibold focus:border-[#0B5B43] focus:outline-none"
+                    >
+                      <option value="ALL_ITEMS">Semua Item Nota</option>
+                      <option value="PHYSICAL_ONLY">Khusus Penjualan Barang Fisik</option>
+                      <option value="SPECIFIC_PRODUCTS">Hanya SKU Barang Tertentu</option>
+                    </select>
+                  </div>
+
+                  {promoForm.targetScope === 'SPECIFIC_PRODUCTS' && (
+                    <div className="space-y-2">
+                      <input
+                        type="text"
+                        aria-label="Cari SKU barang promo"
+                        value={promoProductQuery}
+                        onChange={(e) => setPromoProductQuery(e.target.value)}
+                        placeholder="Cari nama barang / SKU untuk dicentang..."
+                        className="h-8 w-full rounded-lg border border-slate-200 bg-white px-2.5 text-xs focus:border-[#0B5B43] focus:outline-none"
+                      />
+                      {filteredPromoProducts.length === 0 ? (
+                        <div className="rounded border border-dashed border-slate-300 bg-white p-3 text-center text-[11px] text-slate-500">
+                          Belum ada SKU barang aktif di Katalog Produk.
+                        </div>
+                      ) : (
+                        <div className="max-h-36 overflow-y-auto rounded-lg border border-slate-200 bg-white divide-y divide-slate-100">
+                          {filteredPromoProducts.map((prod) => {
+                            const checked = promoForm.targetProductIds.includes(prod.id);
+                            return (
+                              <label
+                                key={prod.id}
+                                className="flex cursor-pointer items-center justify-between gap-2 px-3 py-1.5 hover:bg-emerald-50/50"
+                              >
+                                <span className="flex items-center gap-2 min-w-0">
+                                  <input
+                                    type="checkbox"
+                                    checked={checked}
+                                    onChange={() => togglePromoProduct(prod.id)}
+                                    className="h-3.5 w-3.5 rounded border-slate-300 text-[#0B5B43]"
+                                  />
+                                  <span className="truncate font-medium text-slate-800">
+                                    {prod.name}
+                                  </span>
+                                </span>
+                                <span className="shrink-0 font-mono text-[10px] text-slate-500">
+                                  {prod.sku} · {formatRupiah(prod.sellingPrice)}
+                                </span>
+                              </label>
+                            );
+                          })}
+                        </div>
+                      )}
+                      <div className="text-[11px] font-semibold text-[#0B5B43]">
+                        {promoForm.targetProductIds.length} barang terpilih
+                      </div>
                     </div>
-                  ) : (
-                    <div className="max-h-40 overflow-y-auto rounded-lg border border-slate-200 bg-white divide-y divide-slate-100">
-                      {filteredPromoProducts.map((prod) => {
-                        const checked = promoForm.targetProductIds.includes(prod.id);
+                  )}
+
+                  <div>
+                    <label htmlFor="promo-min" className="block text-[11px] font-semibold text-slate-600">
+                      Minimal Belanja Item Promo (Rp)
+                    </label>
+                    <input
+                      id="promo-min"
+                      type="number"
+                      min={0}
+                      value={promoForm.minSpend}
+                      onChange={(e) =>
+                        setPromoForm((f) => ({
+                          ...f,
+                          minSpend: Math.max(0, Number(e.target.value) || 0),
+                        }))
+                      }
+                      className="mt-1 h-8 w-full rounded-lg border border-slate-200 px-2.5 font-mono tabular-nums focus:border-[#0B5B43] focus:outline-none"
+                    />
+                  </div>
+                </div>
+
+                {/* Ketentuan Pelanggan & Jadwal Berlaku */}
+                <div className="rounded-lg border border-slate-200 bg-white p-3.5 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label htmlFor="promo-cust-scope" className="font-bold text-slate-800">
+                      Ketentuan Pelanggan
+                    </label>
+                    <select
+                      id="promo-cust-scope"
+                      value={promoForm.customerScope ?? 'ALL_CUSTOMERS'}
+                      onChange={(e) =>
+                        setPromoForm((f) => ({
+                          ...f,
+                          customerScope: e.target.value as PromoCustomerScope,
+                        }))
+                      }
+                      className="h-8 rounded-lg border border-slate-200 bg-white px-2.5 text-xs font-semibold focus:border-[#0B5B43] focus:outline-none"
+                    >
+                      <option value="ALL_CUSTOMERS">Semua Pelanggan (Termasuk UMUM)</option>
+                      <option value="MEMBERS_ONLY">Hanya Member Terdaftar (Selain UMUM)</option>
+                      <option value="SPECIFIC_LEVELS">Level Pelanggan Tertentu (BARU / LOYAL / VIP)</option>
+                    </select>
+                  </div>
+
+                  {promoForm.customerScope === 'SPECIFIC_LEVELS' && (
+                    <div className="flex flex-wrap gap-1.5">
+                      {LEVELS.map((lvl) => {
+                        const active = (promoForm.allowedCustomerLevels ?? []).includes(lvl);
                         return (
-                          <label
-                            key={prod.id}
-                            className="flex cursor-pointer items-center justify-between gap-2 px-3 py-1.5 hover:bg-emerald-50/50"
+                          <button
+                            key={lvl}
+                            type="button"
+                            onClick={() => togglePromoCustomerLevel(lvl)}
+                            className={`rounded-lg px-2.5 py-1 text-[11px] font-bold transition-colors ${
+                              active
+                                ? 'bg-[#0B5B43] text-white'
+                                : 'border border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100'
+                            }`}
                           >
-                            <span className="flex items-center gap-2 min-w-0">
-                              <input
-                                type="checkbox"
-                                checked={checked}
-                                onChange={() => togglePromoProduct(prod.id)}
-                                className="h-3.5 w-3.5 rounded border-slate-300 text-[#0B5B43]"
-                              />
-                              <span className="truncate font-medium text-slate-800">
-                                {prod.name}
-                              </span>
-                            </span>
-                            <span className="shrink-0 font-mono text-[10px] text-slate-500">
-                              {prod.sku} · {formatRupiah(prod.sellingPrice)}
-                            </span>
-                          </label>
+                            {CUSTOMER_LEVEL_LABELS[lvl]} ({lvl})
+                          </button>
                         );
                       })}
                     </div>
                   )}
-                  <div className="text-[11px] font-semibold text-[#0B5B43]">
-                    {promoForm.targetProductIds.length} barang terpilih
-                  </div>
-                </div>
-              )}
-            </div>
 
-            {/* Jadwal Hari / Tanggal Berlaku */}
-            <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-4 space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <label htmlFor="promo-sched-scope" className="font-bold text-slate-800">
-                  Jadwal Berlaku (Hari / Tanggal)
-                </label>
-                <select
-                  id="promo-sched-scope"
-                  value={promoForm.scheduleScope}
-                  onChange={(e) =>
-                    setPromoForm((f) => ({
-                      ...f,
-                      scheduleScope: e.target.value as PromoScheduleScope,
-                    }))
-                  }
-                  className="h-8 rounded-lg border border-slate-200 bg-white px-2.5 text-xs font-semibold focus:border-[#0B5B43] focus:outline-none"
-                >
-                  <option value="ANY_DAY">Berlaku Setiap Hari</option>
-                  <option value="SPECIFIC_DAYS">Hari Tertentu (Senin - Minggu)</option>
-                  <option value="DATE_RANGE">Rentang Tanggal Tertentu</option>
-                </select>
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-2.5">
+                    <label htmlFor="promo-sched-scope" className="font-bold text-slate-800">
+                      Jadwal Berlaku (WIB)
+                    </label>
+                    <select
+                      id="promo-sched-scope"
+                      value={promoForm.scheduleScope}
+                      onChange={(e) =>
+                        setPromoForm((f) => ({
+                          ...f,
+                          scheduleScope: e.target.value as PromoScheduleScope,
+                        }))
+                      }
+                      className="h-8 rounded-lg border border-slate-200 bg-white px-2.5 text-xs font-semibold focus:border-[#0B5B43] focus:outline-none"
+                    >
+                      <option value="ANY_DAY">Berlaku Setiap Hari</option>
+                      <option value="SPECIFIC_DAYS">Hari Tertentu (Senin - Minggu)</option>
+                      <option value="DATE_RANGE">Rentang Tanggal Tertentu</option>
+                    </select>
+                  </div>
+
+                  {promoForm.scheduleScope === 'SPECIFIC_DAYS' && (
+                    <div className="flex flex-wrap gap-1.5">
+                      {JAKARTA_DAY_ORDER.map((dayIdx) => {
+                        const active = promoForm.allowedDays.includes(dayIdx);
+                        return (
+                          <button
+                            key={dayIdx}
+                            type="button"
+                            onClick={() => togglePromoDay(dayIdx)}
+                            className={`rounded-lg px-2.5 py-1 text-[11px] font-bold transition-colors ${
+                              active
+                                ? 'bg-[#0B5B43] text-white'
+                                : 'border border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100'
+                            }`}
+                          >
+                            {JAKARTA_WEEKDAY_LABELS[dayIdx]}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {promoForm.scheduleScope === 'DATE_RANGE' && (
+                    <div className="grid grid-cols-2 gap-3">
+                      <div>
+                        <label htmlFor="promo-start" className="block text-[11px] font-semibold text-slate-600">
+                          Mulai Tanggal
+                        </label>
+                        <input
+                          id="promo-start"
+                          type="date"
+                          value={promoForm.startDate ?? ''}
+                          onChange={(e) => setPromoForm((f) => ({ ...f, startDate: e.target.value }))}
+                          className="mt-1 h-8 w-full rounded-lg border border-slate-200 bg-white px-2.5 font-mono text-xs"
+                        />
+                      </div>
+                      <div>
+                        <label htmlFor="promo-end" className="block text-[11px] font-semibold text-slate-600">
+                          Sampai Tanggal
+                        </label>
+                        <input
+                          id="promo-end"
+                          type="date"
+                          value={promoForm.endDate ?? ''}
+                          onChange={(e) => setPromoForm((f) => ({ ...f, endDate: e.target.value }))}
+                          className="mt-1 h-8 w-full rounded-lg border border-slate-200 bg-white px-2.5 font-mono text-xs"
+                        />
+                      </div>
+                    </div>
+                  )}
+                </div>
               </div>
+            )}
 
-              {promoForm.scheduleScope === 'SPECIFIC_DAYS' && (
-                <div className="space-y-2">
-                  <span className="block text-[11px] text-slate-600">
-                    Pilih hari berlaku (zona waktu WIB / Asia/Jakarta):
-                  </span>
-                  <div className="flex flex-wrap gap-1.5">
-                    {JAKARTA_DAY_ORDER.map((dayIdx) => {
-                      const active = promoForm.allowedDays.includes(dayIdx);
-                      return (
-                        <button
-                          key={dayIdx}
-                          type="button"
-                          onClick={() => togglePromoDay(dayIdx)}
-                          className={`rounded-lg px-2.5 py-1.5 text-[11px] font-bold transition-colors ${
-                            active
-                              ? 'bg-[#0B5B43] text-white'
-                              : 'border border-slate-200 bg-white text-slate-600 hover:bg-slate-100'
-                          }`}
-                        >
-                          {JAKARTA_WEEKDAY_LABELS[dayIdx]}
-                        </button>
-                      );
-                    })}
-                  </div>
+            <div className="grid gap-3 sm:grid-cols-2 pt-1">
+              <div>
+                <label htmlFor="promo-desc" className="block text-[11px] font-semibold text-slate-600">
+                  Catatan / Keterangan Promo
+                </label>
+                <input
+                  id="promo-desc"
+                  type="text"
+                  value={promoForm.description ?? ''}
+                  onChange={(e) => setPromoForm((f) => ({ ...f, description: e.target.value }))}
+                  placeholder="Misal: Syarat & ketentuan tambahan untuk kasir"
+                  className="mt-1 h-8 w-full rounded-lg border border-slate-200 bg-white px-2.5 text-xs"
+                />
+              </div>
+              <div className="rounded-lg border border-slate-200 bg-white px-3 py-2">
+                <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-400">
+                  Ringkasan Ketentuan di Kasir POS
                 </div>
-              )}
-
-              {promoForm.scheduleScope === 'DATE_RANGE' && (
-                <div className="grid grid-cols-2 gap-3">
-                  <div>
-                    <label htmlFor="promo-start" className="block text-[11px] font-semibold text-slate-600">
-                      Mulai Tanggal
-                    </label>
-                    <input
-                      id="promo-start"
-                      type="date"
-                      value={promoForm.startDate ?? ''}
-                      onChange={(e) => setPromoForm((f) => ({ ...f, startDate: e.target.value }))}
-                      className="mt-1 h-8 w-full rounded-lg border border-slate-200 bg-white px-2.5 font-mono text-xs"
-                    />
-                  </div>
-                  <div>
-                    <label htmlFor="promo-end" className="block text-[11px] font-semibold text-slate-600">
-                      Sampai Tanggal
-                    </label>
-                    <input
-                      id="promo-end"
-                      type="date"
-                      value={promoForm.endDate ?? ''}
-                      onChange={(e) => setPromoForm((f) => ({ ...f, endDate: e.target.value }))}
-                      className="mt-1 h-8 w-full rounded-lg border border-slate-200 bg-white px-2.5 font-mono text-xs"
-                    />
-                  </div>
-                </div>
-              )}
-
-              <div className="grid gap-3 sm:grid-cols-2 pt-1">
-                <div>
-                  <label htmlFor="promo-max" className="block text-[11px] font-semibold text-slate-600">
-                    Maks. Potongan (Rp, opsional)
-                  </label>
-                  <input
-                    id="promo-max"
-                    type="number"
-                    min={0}
-                    value={promoForm.maxDiscountAmount ?? ''}
-                    onChange={(e) =>
-                      setPromoForm((f) => ({
-                        ...f,
-                        maxDiscountAmount:
-                          e.target.value === '' ? null : Math.max(0, Number(e.target.value) || 0),
-                      }))
-                    }
-                    placeholder="Tanpa batas"
-                    className="mt-1 h-8 w-full rounded-lg border border-slate-200 bg-white px-2.5 font-mono text-xs"
-                  />
-                </div>
-                <div>
-                  <label htmlFor="promo-desc" className="block text-[11px] font-semibold text-slate-600">
-                    Keterangan Promo
-                  </label>
-                  <input
-                    id="promo-desc"
-                    type="text"
-                    value={promoForm.description ?? ''}
-                    onChange={(e) => setPromoForm((f) => ({ ...f, description: e.target.value }))}
-                    placeholder="Catatan syarat kode promo"
-                    className="mt-1 h-8 w-full rounded-lg border border-slate-200 bg-white px-2.5 text-xs"
-                  />
+                <div className="mt-0.5 text-[11px] font-medium text-slate-800">
+                  {formatPromoTermsSummary({
+                    id: 'preview',
+                    ...promoForm,
+                    targetScope: promoForm.promoMode === 'UMUM' ? 'ALL_ITEMS' : promoForm.targetScope,
+                    customerScope:
+                      promoForm.promoMode === 'UMUM' ? 'ALL_CUSTOMERS' : promoForm.customerScope,
+                    scheduleScope:
+                      promoForm.promoMode === 'UMUM' ? 'ANY_DAY' : promoForm.scheduleScope,
+                    minSpend: promoForm.promoMode === 'UMUM' ? 0 : promoForm.minSpend,
+                  })}
                 </div>
               </div>
             </div>
@@ -1002,178 +1201,198 @@ export function MasterCustomersDiscountsTab() {
                 disabled={submitting}
                 className="h-9 rounded-lg bg-[#0B5B43] px-4 text-xs font-semibold text-white hover:bg-[#084432] disabled:opacity-50"
               >
-                {submitting ? 'Menyimpan...' : editingPromoId ? 'Simpan Kode Promo' : 'Simpan Kode Diskon'}
+                {submitting ? 'Menyimpan...' : editingPromoId ? 'Simpan Kode Promo' : 'Simpan Kode Promo'}
               </button>
             </div>
           </div>
         </form>
       )}
 
-      <section className="rounded-xl border border-slate-200 bg-white">
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 p-5">
-          <div>
-            <h2 className="flex items-center gap-2 text-sm font-bold text-slate-900">
-              <Tag className="h-4 w-4 text-[#0B5B43]" aria-hidden="true" />
-              <span>Kode Diskon Promo — Barang Tertentu &amp; Hari Tertentu ({discountCodes.length})</span>
-            </h2>
-            <p className="mt-0.5 text-xs text-slate-500">
-              Buat kode promo khusus produk tertentu, hari tertentu (Senin–Minggu), atau rentang tanggal tertentu yang divalidasi langsung di Kasir POS.
-            </p>
+      {showPromoSection && (
+        <section className="rounded-xl border border-slate-200 bg-white">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 p-5">
+            <div>
+              <h2 className="flex items-center gap-2 text-sm font-bold text-slate-900">
+                <Tag className="h-4 w-4 text-[#0B5B43]" aria-hidden="true" />
+                <span>Kode Promo Penjualan ({discountCodes.length})</span>
+              </h2>
+              <p className="mt-0.5 text-xs text-slate-500">
+                Buat kode promo <strong>Berlaku Umum</strong> atau dengan <strong>Ketentuan Berlaku</strong> (barang tertentu, pelanggan, hari/tanggal, min. belanja) yang langsung divalidasi di Kasir POS.
+              </p>
+            </div>
+            {canManage && (
+              <button
+                type="button"
+                onClick={openAddPromo}
+                className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#0B5B43] px-3.5 text-xs font-semibold text-white hover:bg-[#084432]"
+              >
+                <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Buat Kode Promo</span>
+              </button>
+            )}
           </div>
-          {canManage && (
-            <button
-              type="button"
-              onClick={openAddPromo}
-              className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#0B5B43] px-3.5 text-xs font-semibold text-white hover:bg-[#084432]"
-            >
-              <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>Tambah Kode Diskon</span>
-            </button>
-          )}
-        </div>
 
-        <div className="overflow-x-auto">
-          <table className="w-full text-left text-xs">
-            <thead className="border-b border-slate-200 bg-slate-50 text-slate-600">
-              <tr>
-                <th className="px-4 py-3 font-semibold">Kode Promo</th>
-                <th className="px-4 py-3 font-semibold">Nama &amp; Target Barang</th>
-                <th className="px-4 py-3 font-semibold">Jadwal Berlaku</th>
-                <th className="px-4 py-3 font-semibold text-right">Potongan</th>
-                <th className="px-4 py-3 font-semibold">Status</th>
-                {canManage && <th className="px-4 py-3 font-semibold text-right">Aksi</th>}
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100">
-              {discountCodes.length === 0 ? (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead className="border-b border-slate-200 bg-slate-50 text-slate-600">
                 <tr>
-                  <td colSpan={6} className="px-4 py-6 text-center text-slate-500">
-                    Belum ada kode diskon promo. Klik &quot;Tambah Kode Diskon&quot; untuk membuat promo barang atau hari tertentu.
-                  </td>
+                  <th className="px-4 py-3 font-semibold">Kode Promo</th>
+                  <th className="px-4 py-3 font-semibold">Nama &amp; Sifat</th>
+                  <th className="px-4 py-3 font-semibold">Ketentuan Berlaku / Umum</th>
+                  <th className="px-4 py-3 font-semibold text-right">Potongan</th>
+                  <th className="px-4 py-3 font-semibold">Status</th>
+                  {canManage && <th className="px-4 py-3 font-semibold text-right">Aksi</th>}
                 </tr>
-              ) : (
-                discountCodes.map((promo) => {
-                  const targetPreview =
-                    promo.targetScope === 'ALL_ITEMS'
-                      ? 'Semua item nota'
-                      : promo.targetProductIds.length === 0
-                      ? 'Belum ada barang dipilih'
-                      : promo.targetProductIds
-                          .slice(0, 3)
-                          .map((id) => productNameMap.get(id) ?? id)
-                          .join(', ') +
-                        (promo.targetProductIds.length > 3
-                          ? ` (+${promo.targetProductIds.length - 3} lagi)`
-                          : '');
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {discountCodes.length === 0 ? (
+                  <tr>
+                    <td colSpan={6} className="px-4 py-6 text-center text-slate-500">
+                      Belum ada kode promo penjualan. Klik &quot;Buat Kode Promo&quot; untuk membuat promo umum atau bersyarat.
+                    </td>
+                  </tr>
+                ) : (
+                  discountCodes.map((promo) => {
+                    const targetPreview =
+                      promo.targetScope === 'ALL_ITEMS'
+                        ? 'Semua item nota'
+                        : promo.targetScope === 'PHYSICAL_ONLY'
+                        ? 'Khusus barang fisik'
+                        : promo.targetProductIds.length === 0
+                        ? 'Belum ada barang dipilih'
+                        : promo.targetProductIds
+                            .slice(0, 3)
+                            .map((id) => productNameMap.get(id) ?? id)
+                            .join(', ') +
+                          (promo.targetProductIds.length > 3
+                            ? ` (+${promo.targetProductIds.length - 3} lagi)`
+                            : '');
 
-                  const scheduleText =
-                    promo.scheduleScope === 'ANY_DAY'
-                      ? 'Setiap Hari'
-                      : promo.scheduleScope === 'SPECIFIC_DAYS'
-                      ? `Hari: ${promo.allowedDays
-                          .slice()
-                          .sort((a, b) => a - b)
-                          .map((d) => JAKARTA_WEEKDAY_LABELS[d] ?? String(d))
-                          .join(', ')}`
-                      : `${promo.startDate || '...'} s.d. ${promo.endDate || '...'}`;
+                    const isUmum =
+                      promo.promoMode === 'UMUM' ||
+                      (promo.promoMode !== 'BERSYARAT' &&
+                        promo.targetScope === 'ALL_ITEMS' &&
+                        promo.scheduleScope === 'ANY_DAY' &&
+                        (promo.minSpend ?? 0) === 0 &&
+                        (promo.customerScope ?? 'ALL_CUSTOMERS') === 'ALL_CUSTOMERS');
 
-                  return (
-                    <tr key={promo.id} className="hover:bg-slate-50/60">
-                      <td className="px-4 py-2.5 font-mono font-bold text-[#0B5B43] whitespace-nowrap">
-                        {promo.code}
-                      </td>
-                      <td className="px-4 py-2.5">
-                        <div className="font-semibold text-slate-900">{promo.name}</div>
-                        <div className="text-[11px] text-slate-500">
-                          Target: <strong className="text-slate-700">{targetPreview}</strong>
-                        </div>
-                      </td>
-                      <td className="px-4 py-2.5 text-slate-700">
-                        <span className="inline-flex items-center gap-1">
-                          <CalendarDays className="h-3.5 w-3.5 text-slate-400" aria-hidden="true" />
-                          <span>{scheduleText}</span>
-                        </span>
-                      </td>
-                      <td className="px-4 py-2.5 text-right font-mono tabular-nums whitespace-nowrap">
-                        <div className="font-bold text-slate-900">
-                          {promo.discountType === 'PERCENT'
-                            ? `${promo.discountValue}%`
-                            : formatRupiah(promo.discountValue)}
-                        </div>
-                        <div className="text-[10px] text-slate-500">
-                          Min. {formatRupiah(promo.minSpend)}
-                          {promo.maxDiscountAmount
-                            ? ` · Maks ${formatRupiah(promo.maxDiscountAmount)}`
-                            : ''}
-                        </div>
-                      </td>
-                      <td className="px-4 py-2.5 whitespace-nowrap">
-                        <span
-                          className={`rounded px-2 py-0.5 text-[11px] font-semibold ${
-                            promo.isActive
-                              ? 'bg-emerald-100 text-[#0B5B43]'
-                              : 'bg-slate-200 text-slate-600'
-                          }`}
-                        >
-                          {promo.isActive ? 'Aktif' : 'Nonaktif'}
-                        </span>
-                      </td>
-                      {canManage && (
-                        <td className="px-4 py-2.5 text-right whitespace-nowrap">
-                          {confirmDelPromoId === promo.id ? (
-                            <span className="inline-flex items-center gap-1.5">
-                              <button
-                                type="button"
-                                onClick={async () => {
-                                  const res = await deleteDiscountCode(promo.id);
-                                  setConfirmDelPromoId(null);
-                                  setFeedback({ ok: res.ok, text: res.message });
-                                }}
-                                className="rounded bg-rose-600 px-2 py-1 text-[11px] font-semibold text-white"
-                              >
-                                Ya, Hapus
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => setConfirmDelPromoId(null)}
-                                className="rounded border border-slate-200 px-2 py-1 text-[11px] text-slate-600"
-                              >
-                                Batal
-                              </button>
+                    return (
+                      <tr key={promo.id} className="hover:bg-slate-50/60">
+                        <td className="px-4 py-2.5 font-mono font-bold text-[#0B5B43] whitespace-nowrap">
+                          {promo.code}
+                        </td>
+                        <td className="px-4 py-2.5">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="font-semibold text-slate-900">{promo.name}</span>
+                            <span
+                              className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                                isUmum
+                                  ? 'bg-emerald-100 text-[#0B5B43]'
+                                  : 'bg-amber-100 text-amber-900'
+                              }`}
+                            >
+                              {isUmum ? 'Umum' : 'Ketentuan Berlaku'}
                             </span>
-                          ) : (
-                            <span className="inline-flex items-center gap-1">
-                              <button
-                                type="button"
-                                aria-label={`Edit kode promo ${promo.code}`}
-                                onClick={() => openEditPromo(promo)}
-                                className="inline-flex h-7 w-7 items-center justify-center rounded border border-slate-200 text-slate-600 hover:border-[#0B5B43] hover:text-[#0B5B43]"
-                              >
-                                <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
-                              </button>
-                              <button
-                                type="button"
-                                aria-label={`Hapus kode promo ${promo.code}`}
-                                onClick={() => setConfirmDelPromoId(promo.id)}
-                                className="inline-flex h-7 w-7 items-center justify-center rounded border border-slate-200 text-slate-500 hover:border-rose-300 hover:bg-rose-50 hover:text-rose-600"
-                              >
-                                <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                              </button>
-                            </span>
+                          </div>
+                          <div className="text-[11px] text-slate-500">
+                            Target: <strong className="text-slate-700">{targetPreview}</strong>
+                          </div>
+                        </td>
+                        <td className="px-4 py-2.5 text-slate-700">
+                          <div className="flex items-start gap-1.5 text-[11px]">
+                            <CalendarDays
+                              className="mt-0.5 h-3.5 w-3.5 shrink-0 text-slate-400"
+                              aria-hidden="true"
+                            />
+                            <span>{formatPromoTermsSummary(promo)}</span>
+                          </div>
+                          {promo.description && (
+                            <div className="mt-0.5 text-[10px] text-slate-500">
+                              {promo.description}
+                            </div>
                           )}
                         </td>
-                      )}
-                    </tr>
-                  );
-                })
-              )}
-            </tbody>
-          </table>
-        </div>
-      </section>
+                        <td className="px-4 py-2.5 text-right font-mono tabular-nums whitespace-nowrap">
+                          <div className="font-bold text-slate-900">
+                            {promo.discountType === 'PERCENT'
+                              ? `${promo.discountValue}%`
+                              : formatRupiah(promo.discountValue)}
+                          </div>
+                          <div className="text-[10px] text-slate-500">
+                            Min. {formatRupiah(promo.minSpend)}
+                            {promo.maxDiscountAmount
+                              ? ` · Maks ${formatRupiah(promo.maxDiscountAmount)}`
+                              : ''}
+                          </div>
+                        </td>
+                        <td className="px-4 py-2.5 whitespace-nowrap">
+                          <span
+                            className={`rounded px-2 py-0.5 text-[11px] font-semibold ${
+                              promo.isActive
+                                ? 'bg-emerald-100 text-[#0B5B43]'
+                                : 'bg-slate-200 text-slate-600'
+                            }`}
+                          >
+                            {promo.isActive ? 'Aktif' : 'Nonaktif'}
+                          </span>
+                        </td>
+                        {canManage && (
+                          <td className="px-4 py-2.5 text-right whitespace-nowrap">
+                            {confirmDelPromoId === promo.id ? (
+                              <span className="inline-flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={async () => {
+                                    const res = await deleteDiscountCode(promo.id);
+                                    setConfirmDelPromoId(null);
+                                    setFeedback({ ok: res.ok, text: res.message });
+                                  }}
+                                  className="rounded bg-rose-600 px-2 py-1 text-[11px] font-semibold text-white"
+                                >
+                                  Ya, Hapus
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDelPromoId(null)}
+                                  className="rounded border border-slate-200 px-2 py-1 text-[11px] text-slate-600"
+                                >
+                                  Batal
+                                </button>
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  aria-label={`Edit kode promo ${promo.code}`}
+                                  onClick={() => openEditPromo(promo)}
+                                  className="inline-flex h-7 w-7 items-center justify-center rounded border border-slate-200 text-slate-600 hover:border-[#0B5B43] hover:text-[#0B5B43]"
+                                >
+                                  <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+                                </button>
+                                <button
+                                  type="button"
+                                  aria-label={`Hapus kode promo ${promo.code}`}
+                                  onClick={() => setConfirmDelPromoId(promo.id)}
+                                  className="inline-flex h-7 w-7 items-center justify-center rounded border border-slate-200 text-slate-500 hover:border-rose-300 hover:bg-rose-50 hover:text-rose-600"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                                </button>
+                              </span>
+                            )}
+                          </td>
+                        )}
+                      </tr>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
 
       {/* Bagian 2: Daftar & Form Pelanggan */}
-      {custFormOpen && (
+      {showCustomersSection && custFormOpen && (
         <form
           onSubmit={handleSubmitCustomer}
           className="rounded-xl border border-slate-200 bg-white p-5 space-y-4"
@@ -1308,112 +1527,114 @@ export function MasterCustomersDiscountsTab() {
         </form>
       )}
 
-      <section className="rounded-xl border border-slate-200 bg-white">
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 p-5">
-          <div>
-            <h2 className="text-sm font-bold text-slate-900">
-              Daftar Pelanggan ({customers.length} pelanggan)
-            </h2>
-            <p className="mt-0.5 text-xs text-slate-500">
-              Terintegrasi dengan halaman Pelanggan &amp; Poin serta perhitungan diskon otomatis di Kasir POS.
-            </p>
+      {showCustomersSection && (
+        <section className="rounded-xl border border-slate-200 bg-white">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 p-5">
+            <div>
+              <h2 className="text-sm font-bold text-slate-900">
+                Daftar Pelanggan ({customers.length} pelanggan)
+              </h2>
+              <p className="mt-0.5 text-xs text-slate-500">
+                Terintegrasi dengan halaman Pelanggan &amp; Poin serta perhitungan diskon otomatis di Kasir POS.
+              </p>
+            </div>
+            {canManage && (
+              <button
+                type="button"
+                onClick={openAddCustomer}
+                className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#0B5B43] px-3.5 text-xs font-semibold text-white hover:bg-[#084432]"
+              >
+                <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Tambah Pelanggan</span>
+              </button>
+            )}
           </div>
-          {canManage && (
-            <button
-              type="button"
-              onClick={openAddCustomer}
-              className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#0B5B43] px-3.5 text-xs font-semibold text-white hover:bg-[#084432]"
-            >
-              <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>Tambah Pelanggan</span>
-            </button>
-          )}
-        </div>
 
-        <div className="overflow-x-auto">
-          <table className="w-full text-left text-xs">
-            <thead className="border-b border-slate-200 bg-slate-50 text-slate-600">
-              <tr>
-                <th className="px-4 py-3 font-semibold">Kode</th>
-                <th className="px-4 py-3 font-semibold">Nama Pelanggan</th>
-                <th className="px-4 py-3 font-semibold">Level</th>
-                <th className="px-4 py-3 font-semibold text-right">Diskon Tambahan</th>
-                <th className="px-4 py-3 font-semibold text-right">Piutang</th>
-                {canManage && <th className="px-4 py-3 font-semibold text-right">Aksi</th>}
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100">
-              {customers.map((cust) => (
-                <tr key={cust.id} className="hover:bg-slate-50/60">
-                  <td className="px-4 py-2.5 font-mono text-slate-600 whitespace-nowrap">
-                    {cust.code}
-                  </td>
-                  <td className="px-4 py-2.5">
-                    <div className="font-medium text-slate-900">{cust.name}</div>
-                    <div className="text-[11px] text-slate-500">{cust.phone}</div>
-                  </td>
-                  <td className="px-4 py-2.5 font-mono font-semibold text-[#0B5B43] whitespace-nowrap">
-                    {CUSTOMER_LEVEL_LABELS[cust.level]}
-                  </td>
-                  <td className="px-4 py-2.5 text-right font-mono tabular-nums whitespace-nowrap">
-                    {cust.customDiscountPercent}%
-                  </td>
-                  <td className="px-4 py-2.5 text-right font-mono tabular-nums whitespace-nowrap">
-                    {formatRupiah(cust.receivableBalance)}
-                  </td>
-                  {canManage && (
-                    <td className="px-4 py-2.5 text-right whitespace-nowrap">
-                      {cust.code === 'UMUM' ? (
-                        <span className="text-[11px] text-slate-400">Sistem</span>
-                      ) : confirmDelCustId === cust.id ? (
-                        <span className="inline-flex items-center gap-1.5">
-                          <button
-                            type="button"
-                            onClick={async () => {
-                              const res = await deleteCustomer(cust.id);
-                              setConfirmDelCustId(null);
-                              setFeedback({ ok: res.ok, text: res.message });
-                            }}
-                            className="rounded bg-rose-600 px-2 py-1 text-[11px] font-semibold text-white"
-                          >
-                            Ya, Hapus
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setConfirmDelCustId(null)}
-                            className="rounded border border-slate-200 px-2 py-1 text-[11px] text-slate-600"
-                          >
-                            Batal
-                          </button>
-                        </span>
-                      ) : (
-                        <span className="inline-flex items-center gap-1">
-                          <button
-                            type="button"
-                            aria-label={`Edit pelanggan ${cust.code}`}
-                            onClick={() => openEditCustomer(cust)}
-                            className="inline-flex h-7 w-7 items-center justify-center rounded border border-slate-200 text-slate-600 hover:border-[#0B5B43] hover:text-[#0B5B43]"
-                          >
-                            <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
-                          </button>
-                          <button
-                            type="button"
-                            aria-label={`Hapus pelanggan ${cust.code}`}
-                            onClick={() => setConfirmDelCustId(cust.id)}
-                            className="inline-flex h-7 w-7 items-center justify-center rounded border border-slate-200 text-slate-500 hover:border-rose-300 hover:bg-rose-50 hover:text-rose-600"
-                          >
-                            <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                          </button>
-                        </span>
-                      )}
-                    </td>
-                  )}
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead className="border-b border-slate-200 bg-slate-50 text-slate-600">
+                <tr>
+                  <th className="px-4 py-3 font-semibold">Kode</th>
+                  <th className="px-4 py-3 font-semibold">Nama Pelanggan</th>
+                  <th className="px-4 py-3 font-semibold">Level</th>
+                  <th className="px-4 py-3 font-semibold text-right">Diskon Tambahan</th>
+                  <th className="px-4 py-3 font-semibold text-right">Piutang</th>
+                  {canManage && <th className="px-4 py-3 font-semibold text-right">Aksi</th>}
                 </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      </section>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {customers.map((cust) => (
+                  <tr key={cust.id} className="hover:bg-slate-50/60">
+                    <td className="px-4 py-2.5 font-mono text-slate-600 whitespace-nowrap">
+                      {cust.code}
+                    </td>
+                    <td className="px-4 py-2.5">
+                      <div className="font-medium text-slate-900">{cust.name}</div>
+                      <div className="text-[11px] text-slate-500">{cust.phone}</div>
+                    </td>
+                    <td className="px-4 py-2.5 font-mono font-semibold text-[#0B5B43] whitespace-nowrap">
+                      {CUSTOMER_LEVEL_LABELS[cust.level]}
+                    </td>
+                    <td className="px-4 py-2.5 text-right font-mono tabular-nums whitespace-nowrap">
+                      {cust.customDiscountPercent}%
+                    </td>
+                    <td className="px-4 py-2.5 text-right font-mono tabular-nums whitespace-nowrap">
+                      {formatRupiah(cust.receivableBalance)}
+                    </td>
+                    {canManage && (
+                      <td className="px-4 py-2.5 text-right whitespace-nowrap">
+                        {cust.code === 'UMUM' ? (
+                          <span className="text-[11px] text-slate-400">Sistem</span>
+                        ) : confirmDelCustId === cust.id ? (
+                          <span className="inline-flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                const res = await deleteCustomer(cust.id);
+                                setConfirmDelCustId(null);
+                                setFeedback({ ok: res.ok, text: res.message });
+                              }}
+                              className="rounded bg-rose-600 px-2 py-1 text-[11px] font-semibold text-white"
+                            >
+                              Ya, Hapus
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDelCustId(null)}
+                              className="rounded border border-slate-200 px-2 py-1 text-[11px] text-slate-600"
+                            >
+                              Batal
+                            </button>
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center gap-1">
+                            <button
+                              type="button"
+                              aria-label={`Edit pelanggan ${cust.code}`}
+                              onClick={() => openEditCustomer(cust)}
+                              className="inline-flex h-7 w-7 items-center justify-center rounded border border-slate-200 text-slate-600 hover:border-[#0B5B43] hover:text-[#0B5B43]"
+                            >
+                              <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+                            </button>
+                            <button
+                              type="button"
+                              aria-label={`Hapus pelanggan ${cust.code}`}
+                              onClick={() => setConfirmDelCustId(cust.id)}
+                              className="inline-flex h-7 w-7 items-center justify-center rounded border border-slate-200 text-slate-500 hover:border-rose-300 hover:bg-rose-50 hover:text-rose-600"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                            </button>
+                          </span>
+                        )}
+                      </td>
+                    )}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
     </div>
   );
 }
