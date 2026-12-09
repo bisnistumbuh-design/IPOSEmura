@@ -2,7 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import {
+  aggregateAndValidateStockAdjustments,
   aggregateStockTransferItems,
   buildBalanceSheetReport,
   buildCashLedgerReport,
@@ -12,6 +14,7 @@ import {
   buildPosSaleJournalLines,
   buildProfitLossReport,
   buildRewardRedemptionJournalLines,
+  buildStockAdjustmentJournalLines,
   findCanonicalCategory,
   formatDepositDropdownLabel,
   resolveDepositBalanceName,
@@ -21,9 +24,12 @@ import {
   validatePhysicalStoreStockAvailability,
 } from '../src/utils/purchaseAndAccounting';
 import {
+  IMPORT_ENTITY_CONFIG,
   mapMatrixToImportRecords,
   parseCsvMatrix,
+  parseSpreadsheetFile,
   parseXlsxMatrix,
+  type ImportEntityType,
 } from '../src/utils/spreadsheetImporter';
 import { buildXlsxUint8Array } from '../src/utils/reportExporter';
 import {
@@ -1134,6 +1140,397 @@ test('SQL Migrasi 0013: nama saldo deposit, RBAC mutasi, dan ketentuan promo', (
   assert.equal(sql.includes('allowed_customer_levels'), true);
   assert.equal(sql.includes('PHYSICAL_ONLY'), true);
 });
+
+test('Import Excel/CSV: delimiter titik koma, banner judul, serial tanggal Excel, & cell kosong XLSX', async () => {
+  const csvWithBanner = [
+    'LAPORAN MASTER BARANG EMURA APP;;',
+    'SKU;Nama Barang;Kategori;Harga Beli;Harga Jual;Stok Gudang;Stok Toko;Masa Aktif (YYYY-MM-DD)',
+    'IMP-SEM-01;Perdana XL Xtra Combo;PERDANA (PRD);Rp 42.500;Rp 49.000;12;8;46660',
+    'IMP-SEM-02;Kabel Data Type-C;;15000;25000;5;10;',
+  ].join('\n');
+
+  const matrix = parseCsvMatrix(csvWithBanner);
+  const parsed = mapMatrixToImportRecords('barang', matrix);
+
+  assert.equal(parsed.entity, 'barang');
+  if (parsed.entity !== 'barang') return;
+  assert.equal(parsed.errors.length, 0);
+  assert.equal(parsed.records.length, 2);
+  assert.equal(parsed.records[0].sku, 'IMP-SEM-01');
+  assert.equal(parsed.records[0].purchasePrice, 42500);
+  assert.equal(parsed.records[0].sellingPrice, 49000);
+  assert.equal(parsed.records[0].stockGudang, 12);
+  assert.equal(parsed.records[0].stockToko, 8);
+  assert.equal(parsed.records[0].expiryDate, '2027-09-30');
+  assert.equal(parsed.records[1].stockToko, 10);
+
+  // Deposit import fallback ke Provider saat Nama Akun kosong
+  const depositMatrix = parseCsvMatrix(
+    'Kode,Provider,Saldo Awal\nDEP-CSV-1,Dompet Pulsa Cepat,2500000'
+  );
+  const parsedDep = mapMatrixToImportRecords('deposit', depositMatrix);
+  assert.equal(parsedDep.entity, 'deposit');
+  if (parsedDep.entity !== 'deposit') return;
+  assert.equal(parsedDep.errors.length, 0);
+  assert.equal(parsedDep.records.length, 1);
+  assert.equal(parsedDep.records[0].accountName, 'Dompet Pulsa Cepat');
+  assert.equal(parsedDep.records[0].balance, 2500000);
+
+  // XLSX round-trip termasuk sel kosong di tengah kolom
+  const xlsxBytes = buildXlsxUint8Array([
+    {
+      name: 'Data Barang',
+      headers: ['SKU', 'Barcode', 'Nama Barang', 'Harga Beli', 'Harga Jual', 'Stok Gudang', 'Stok Toko'],
+      rows: [
+        ['XLSX-EMPTY-01', '', 'Voucher Tri 3GB', 18000, 22000, 15, 5],
+      ],
+    },
+  ]);
+  const xlsxMatrix = await parseXlsxMatrix(xlsxBytes);
+  const xlsxParsed = mapMatrixToImportRecords('barang', xlsxMatrix);
+  assert.equal(xlsxParsed.entity, 'barang');
+  if (xlsxParsed.entity !== 'barang') return;
+  assert.equal(xlsxParsed.errors.length, 0);
+  assert.equal(xlsxParsed.records.length, 1);
+  assert.equal(xlsxParsed.records[0].sku, 'XLSX-EMPTY-01');
+  assert.equal(xlsxParsed.records[0].name, 'Voucher Tri 3GB');
+  assert.equal(xlsxParsed.records[0].sellingPrice, 22000);
+  assert.equal(xlsxParsed.records[0].stockToko, 5);
+});
+
+test('Stok Opname: validasi selisih Minus/Lebih, duplikat, jurnal GL seimbang & Neraca tetap balance', () => {
+  const physProducts = DEMO_PRODUCTS.filter((p) => p.productType === 'FISIK');
+  assert.ok(physProducts.length >= 2);
+  const prodA = physProducts[0];
+  const prodB = physProducts[1];
+  const stocksA = resolveProductStocks(prodA);
+  const stocksB = resolveProductStocks(prodB);
+
+  // Tolak jika tidak ada selisih (actual == sistem)
+  const noDiff = aggregateAndValidateStockAdjustments(
+    'TOKO',
+    [{ productId: prodA.id, actualQty: stocksA.stockToko }],
+    DEMO_PRODUCTS
+  );
+  assert.equal(noDiff.ok, false);
+
+  // Tolak duplikat SKU
+  const dupReject = aggregateAndValidateStockAdjustments(
+    'TOKO',
+    [
+      { productId: prodA.id, actualQty: Math.max(0, stocksA.stockToko - 1) },
+      { productId: prodA.id, actualQty: stocksA.stockToko + 1 },
+    ],
+    DEMO_PRODUCTS
+  );
+  assert.equal(dupReject.ok, false);
+
+  // Tolak qty negatif
+  const negReject = aggregateAndValidateStockAdjustments(
+    'GUDANG',
+    [{ productId: prodA.id, actualQty: -2 }],
+    DEMO_PRODUCTS
+  );
+  assert.equal(negReject.ok, false);
+
+  // Campuran Stok Minus (-2) & Stok Lebih (+3) di TOKO
+  const actualA = Math.max(0, stocksA.stockToko - 2);
+  const minusQty = stocksA.stockToko - actualA;
+  const actualB = stocksB.stockToko + 3;
+  const mixed = aggregateAndValidateStockAdjustments(
+    'TOKO',
+    [
+      { productId: prodA.id, actualQty: actualA, reason: 'Kartu rusak' },
+      { productId: prodB.id, actualQty: actualB, reason: 'Bonus fisik ditemukan' },
+    ],
+    DEMO_PRODUCTS
+  );
+  assert.equal(mixed.ok, true);
+  if (!mixed.ok) return;
+
+  assert.equal(mixed.totalMinusQty, minusQty);
+  assert.equal(mixed.totalPlusQty, 3);
+  assert.equal(mixed.totalLossValue, minusQty * prodA.purchasePrice);
+  assert.equal(mixed.totalGainValue, 3 * prodB.purchasePrice);
+
+  const journal = buildStockAdjustmentJournalLines({
+    idPrefix: 'test-opn',
+    location: 'TOKO',
+    totalGainValue: mixed.totalGainValue,
+    totalLossValue: mixed.totalLossValue,
+  });
+  assert.equal(journal.isBalanced, true);
+  assert.equal(journal.totalDebit, mixed.totalGainValue + mixed.totalLossValue);
+  assert.equal(journal.totalCredit, mixed.totalGainValue + mixed.totalLossValue);
+  assert.equal(journal.lines.some((l) => l.accountCode === '5102' && l.debit === mixed.totalLossValue), true);
+  assert.equal(journal.lines.some((l) => l.accountCode === '4109' && l.credit === mixed.totalGainValue), true);
+
+  // Verifikasi Laba/Rugi & Neraca tetap seimbang dan Modal Disetor tidak bergeser
+  const basePL = buildProfitLossReport({
+    sales: [],
+    expenses: [],
+    depositTopups: [],
+    purchases: [],
+    rewardRedemptions: [],
+    stockAdjustments: [],
+  });
+  const baseBS = buildBalanceSheetReport({
+    asOfDate: '2026-12-07',
+    cashAccounts: DEMO_CASH_ACCOUNTS,
+    depositAccounts: DEMO_DEPOSIT_ACCOUNTS,
+    customers: DEMO_CUSTOMERS,
+    products: DEMO_PRODUCTS,
+    purchases: [],
+    expenses: [],
+    profitLoss: basePL,
+  });
+
+  const updatedProducts = DEMO_PRODUCTS.map((p) => {
+    if (p.id === prodA.id) {
+      return { ...p, stockToko: actualA, stockQty: stocksA.stockGudang + actualA };
+    }
+    if (p.id === prodB.id) {
+      return { ...p, stockToko: actualB, stockQty: stocksB.stockGudang + actualB };
+    }
+    return p;
+  });
+
+  const afterPL = buildProfitLossReport({
+    sales: [],
+    expenses: [],
+    depositTopups: [],
+    purchases: [],
+    rewardRedemptions: [],
+    stockAdjustments: [
+      {
+        id: 'adj-1',
+        adjustmentNumber: 'OPN-20261207-001',
+        adjustmentDate: '2026-12-07',
+        location: 'TOKO',
+        totalPlusQty: mixed.totalPlusQty,
+        totalMinusQty: mixed.totalMinusQty,
+        netValueDelta: mixed.netValueDelta,
+        notes: 'Test opname',
+        createdBy: 'Master Sistem',
+        createdAt: '2026-12-07T08:00:00.000Z',
+        items: mixed.items.map((it, idx) => ({
+          id: `item-${idx}`,
+          productId: it.product.id,
+          sku: it.product.sku,
+          itemName: it.product.name,
+          location: 'TOKO',
+          systemQty: it.systemQty,
+          actualQty: it.actualQty,
+          diffQty: it.diffQty,
+          unitCost: it.unitCost,
+          valueDelta: it.valueDelta,
+          reason: it.reason,
+        })),
+      },
+    ],
+  });
+
+  assert.equal(afterPL.stockOpnameGain, mixed.totalGainValue);
+  assert.equal(afterPL.stockOpnameLoss, mixed.totalLossValue);
+  assert.equal(afterPL.netProfit, mixed.totalGainValue - mixed.totalLossValue);
+
+  const afterBS = buildBalanceSheetReport({
+    asOfDate: '2026-12-07',
+    cashAccounts: DEMO_CASH_ACCOUNTS,
+    depositAccounts: DEMO_DEPOSIT_ACCOUNTS,
+    customers: DEMO_CUSTOMERS,
+    products: updatedProducts,
+    purchases: [],
+    expenses: [],
+    profitLoss: afterPL,
+  });
+
+  assert.equal(afterBS.isBalanced, true);
+  assert.equal(afterBS.capitalPaidIn, baseBS.capitalPaidIn);
+});
+
+test('SQL Migrasi 0014: tabel stock_adjustments, RPC emura_post_stock_adjustment, & reset', () => {
+  const sqlPath = path.resolve(
+    process.cwd(),
+    'supabase',
+    'migrations',
+    '0014_stock_opname_and_bulk_import_fixes.sql'
+  );
+  const sql = fs.readFileSync(sqlPath, 'utf8');
+  assert.equal(sql.includes('CREATE TABLE IF NOT EXISTS public.stock_adjustments'), true);
+  assert.equal(sql.includes('CREATE TABLE IF NOT EXISTS public.stock_adjustment_items'), true);
+  assert.equal(sql.includes('CREATE OR REPLACE FUNCTION public.emura_post_stock_adjustment'), true);
+  assert.equal(sql.includes("NOT IN ('MASTER', 'OWNER', 'ADMIN', 'GUDANG')"), true);
+  assert.equal(sql.includes("'STOCK_OPNAME'"), true);
+  assert.equal(sql.includes('DELETE FROM public.stock_adjustments'), true);
+});
+
+function buildDeflateZipForTest(entries: Array<{ name: string; data: Buffer }>): Uint8Array {
+  const localParts: Buffer[] = [];
+  const centralParts: Buffer[] = [];
+  let offset = 0;
+
+  for (const entry of entries) {
+    const nameBuf = Buffer.from(entry.name, 'utf8');
+    const compressed = zlib.deflateRawSync(entry.data);
+    const crc = zlib.crc32(entry.data) >>> 0;
+
+    const localHeader = Buffer.alloc(30 + nameBuf.length);
+    localHeader.writeUInt32LE(0x04034b50, 0);
+    localHeader.writeUInt16LE(20, 4);
+    localHeader.writeUInt16LE(0x0800, 6);
+    localHeader.writeUInt16LE(8, 8); // DEFLATE
+    localHeader.writeUInt32LE(crc, 14);
+    localHeader.writeUInt32LE(compressed.length, 18);
+    localHeader.writeUInt32LE(entry.data.length, 22);
+    localHeader.writeUInt16LE(nameBuf.length, 26);
+    nameBuf.copy(localHeader, 30);
+    localParts.push(localHeader, compressed);
+
+    const centralHeader = Buffer.alloc(46 + nameBuf.length);
+    centralHeader.writeUInt32LE(0x02014b50, 0);
+    centralHeader.writeUInt16LE(20, 4);
+    centralHeader.writeUInt16LE(20, 6);
+    centralHeader.writeUInt16LE(0x0800, 8);
+    centralHeader.writeUInt16LE(8, 10); // DEFLATE
+    centralHeader.writeUInt32LE(crc, 16);
+    centralHeader.writeUInt32LE(compressed.length, 20);
+    centralHeader.writeUInt32LE(entry.data.length, 24);
+    centralHeader.writeUInt16LE(nameBuf.length, 28);
+    centralHeader.writeUInt32LE(offset, 42);
+    nameBuf.copy(centralHeader, 46);
+    centralParts.push(centralHeader);
+
+    offset += localHeader.length + compressed.length;
+  }
+
+  const centralBuf = Buffer.concat(centralParts);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(centralBuf.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+
+  return new Uint8Array(Buffer.concat([...localParts, centralBuf, eocd]));
+}
+
+test('Impor XLSX DEFLATE (>130KB sharedStrings) & 5 template resmi berjalan tanpa deadlock', async () => {
+  // 1. Uji semua 5 template resmi IMPORT_ENTITY_CONFIG round-trip melalui parseSpreadsheetFile
+  const entities: ImportEntityType[] = ['barang', 'deposit', 'kas', 'supplier', 'pelanggan'];
+  for (const entity of entities) {
+    const cfg = IMPORT_ENTITY_CONFIG[entity];
+    const xlsxBytes = buildXlsxUint8Array([
+      {
+        name: cfg.label.slice(0, 31),
+        headers: cfg.headers,
+        rows: cfg.sampleRows,
+      },
+    ]);
+    const parsed = await parseSpreadsheetFile(entity, {
+      name: `template-impor-${entity}-emura (1).xlsx`,
+      arrayBuffer: async () => new Uint8Array(xlsxBytes).buffer,
+    });
+    assert.equal(parsed.entity, entity);
+    assert.equal(parsed.errors.length, 0, `Errors pada template ${entity}: ${parsed.errors.join(', ')}`);
+    assert.equal(parsed.records.length, cfg.sampleRows.length);
+  }
+
+  // 2. Uji file XLSX terkompresi DEFLATE ukuran besar (>130KB XML) + rPh phonetic + formula str + notasi ilmiah barcode
+  const fillerSi = Array.from({ length: 4000 }, (_, i) => `<si><t>Dummy_${i}_PaddingText</t></si>`).join('');
+  const sharedStringsXml =
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+    '<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">' +
+    '<si><t>SKU</t></si>' +
+    '<si><t>Barcode</t></si>' +
+    '<si><t>Nama Barang</t></si>' +
+    '<si><t>Harga Beli</t></si>' +
+    '<si><t>Harga Jual</t></si>' +
+    '<si><t>Stok Gudang</t></si>' +
+    '<si><t>Stok Toko</t></si>' +
+    '<si><t>PRD-DEF-99</t></si>' +
+    '<si><t>Perdana Sakti 20GB</t><rPh sb="0" eb="7"><t>perdana</t></rPh></si>' +
+    fillerSi +
+    '</sst>';
+
+  const workbookXml =
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+    '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">' +
+    '<sheets><sheet name="Barang" sheetId="1" r:id="rId1"/></sheets>' +
+    '</workbook>';
+
+  const relsXml =
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+    '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+    '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="/xl/worksheets/sheet1.xml"/>' +
+    '</Relationships>';
+
+  const sheetXml =
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+    '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>' +
+    '<row r="1"/>' +
+    '<row r="2">' +
+    '<c r="A2" t="s"><v>0</v></c>' +
+    '<c r="B2" t="s"><v>1</v></c>' +
+    '<c r="C2" t="s"><v>2</v></c>' +
+    '<c r="D2" t="s"><v>3</v></c>' +
+    '<c r="E2" t="s"><v>4</v></c>' +
+    '<c r="F2" t="s"><v>5</v></c>' +
+    '<c r="G2" t="s"><v>6</v></c>' +
+    '</row>' +
+    '<row r="3">' +
+    '<c r="A3" t="s"><v>7</v></c>' +
+    '<c r="B3" t="n"><v>8.99000112233E+11</v></c>' +
+    '<c r="C3" t="s"><v>8</v></c>' +
+    '<c r="D3" t="n"><v>35000</v></c>' +
+    '<c r="E3" t="n"><v>42000</v></c>' +
+    '<c r="F3" t="n"><v>15</v></c>' +
+    '<c r="G3" t="n"><v>5</v></c>' +
+    '</row>' +
+    '<row r="4">' +
+    '<c r="A4" t="str"><f>"PRD-FRM-01"</f><v>PRD-FRM-01</v></c>' +
+    '<c r="B4" t="str"><v>899777666555</v></c>' +
+    '<c r="C4" t="inlineStr"><is><t>Voucher Formula</t></is></c>' +
+    '<c r="D4"><v>12000</v></c>' +
+    '<c r="E4"><v>15000</v></c>' +
+    '<c r="F4"><v>0</v></c>' +
+    '<c r="G4"><v>10</v></c>' +
+    '</row>' +
+    '</sheetData></worksheet>';
+
+  const deflateXlsx = buildDeflateZipForTest([
+    { name: 'xl/sharedStrings.xml', data: Buffer.from(sharedStringsXml, 'utf8') },
+    { name: 'xl/workbook.xml', data: Buffer.from(workbookXml, 'utf8') },
+    { name: 'xl/_rels/workbook.xml.rels', data: Buffer.from(relsXml, 'utf8') },
+    { name: 'xl/worksheets/sheet1.xml', data: Buffer.from(sheetXml, 'utf8') },
+  ]);
+
+  const parsedDeflate = await parseSpreadsheetFile('barang', {
+    name: 'excel-compressed-template.xlsx',
+    arrayBuffer: async () => new Uint8Array(deflateXlsx).buffer,
+  });
+  assert.equal(parsedDeflate.entity, 'barang');
+  if (parsedDeflate.entity !== 'barang') return;
+  assert.equal(parsedDeflate.errors.length, 0);
+  assert.equal(parsedDeflate.records.length, 2);
+  assert.equal(parsedDeflate.records[0].sku, 'PRD-DEF-99');
+  assert.equal(parsedDeflate.records[0].barcode, '899000112233');
+  assert.equal(parsedDeflate.records[0].name, 'Perdana Sakti 20GB');
+  assert.equal(parsedDeflate.records[1].sku, 'PRD-FRM-01');
+  assert.equal(parsedDeflate.records[1].name, 'Voucher Formula');
+  assert.equal(parsedDeflate.records[1].stockToko, 10);
+
+  // 3. Tolak .xls lama dengan pesan jelas
+  const legacyXls = new Uint8Array([0xd0, 0xcf, 0x11, 0xe0, 0x00, 0x00]);
+  const legacyRes = await parseSpreadsheetFile('barang', {
+    name: 'data-lama.xls',
+    arrayBuffer: async () => legacyXls.buffer,
+  });
+  assert.equal(legacyRes.records.length, 0);
+  assert.equal(legacyRes.errors[0].includes('.xls'), true);
+});
+
+
 
 
 

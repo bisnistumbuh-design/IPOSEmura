@@ -55,6 +55,7 @@ export function LaporanPage() {
     expenses,
     purchases,
     stockTransfers,
+    stockAdjustments,
     cashAccounts,
     depositAccounts,
     depositTopups,
@@ -175,6 +176,15 @@ export function LaporanPage() {
     );
   }, [rewardRedemptions, resolvedRange]);
 
+  const periodStockAdjustments = useMemo(() => {
+    if (!resolvedRange.isValid) return stockAdjustments;
+    return stockAdjustments.filter(
+      (adj) =>
+        adj.adjustmentDate >= resolvedRange.startDate &&
+        adj.adjustmentDate <= resolvedRange.endDate
+    );
+  }, [stockAdjustments, resolvedRange]);
+
   const profitLossPeriod = useMemo(
     () =>
       buildProfitLossReport({
@@ -183,8 +193,16 @@ export function LaporanPage() {
         depositTopups: periodTopups,
         purchases: periodPurchases,
         rewardRedemptions: periodRewards,
+        stockAdjustments: periodStockAdjustments,
       }),
-    [periodSales, periodExpenses, periodTopups, periodPurchases, periodRewards]
+    [
+      periodSales,
+      periodExpenses,
+      periodTopups,
+      periodPurchases,
+      periodRewards,
+      periodStockAdjustments,
+    ]
   );
 
   const profitLossAllTime = useMemo(
@@ -195,8 +213,9 @@ export function LaporanPage() {
         depositTopups,
         purchases,
         rewardRedemptions,
+        stockAdjustments,
       }),
-    [salesTransactions, expenses, depositTopups, purchases, rewardRedemptions]
+    [salesTransactions, expenses, depositTopups, purchases, rewardRedemptions, stockAdjustments]
   );
 
   const balanceSheet = useMemo(
@@ -455,7 +474,9 @@ export function LaporanPage() {
         ['Beban Admin Bank', profitLossPeriod.adminBankExpenses],
         ['Biaya Lain Pembelian', profitLossPeriod.purchaseOtherCosts],
         ['Beban Promo & Reward Poin', profitLossPeriod.rewardPromoExpenses],
-        ['Total Beban', profitLossPeriod.totalExpenses],
+        ['Total Beban Operasional & Pembelian', profitLossPeriod.totalExpenses],
+        ['Pendapatan Penyesuaian Stok Opname (Stok Lebih) (+)', profitLossPeriod.stockOpnameGain],
+        ['Beban Selisih Stok Opname (Stok Minus) (-)', profitLossPeriod.stockOpnameLoss],
         ['Laba / Rugi Bersih', profitLossPeriod.netProfit],
       ];
       const base = buildExportFilename('emura_laporan_labarugi');
@@ -607,6 +628,40 @@ export function LaporanPage() {
         ];
       });
 
+      const opnameHeaders = [
+        'Waktu Opname (WIB)',
+        'Tanggal Opname',
+        'No. Opname',
+        'Lokasi',
+        'Stok Lebih (+)',
+        'Stok Minus (-)',
+        'Dampak Nilai HPP (Rp)',
+        'Rincian Penyesuaian SKU',
+        'Pelaksana',
+        'Peran',
+        'Catatan',
+      ];
+      const opnameRows: SpreadsheetCell[][] = stockAdjustments.map((adj) => [
+        formatJakartaDateTime(adj.createdAt),
+        adj.adjustmentDate,
+        adj.adjustmentNumber,
+        adj.location,
+        adj.totalPlusQty,
+        adj.totalMinusQty,
+        adj.netValueDelta,
+        adj.items
+          .map(
+            (it) =>
+              `${it.sku} ${it.itemName} (${it.systemQty}->${it.actualQty} | ${
+                it.diffQty > 0 ? `+${it.diffQty}` : it.diffQty
+              })`
+          )
+          .join('; '),
+        adj.createdBy,
+        adj.createdByRole ?? '-',
+        adj.notes || '-',
+      ]);
+
       const base = buildExportFilename('emura_laporan_stok_gudang_toko');
       if (format === 'csv') {
         downloadCsvFile(`${base}.csv`, headers, rows);
@@ -614,9 +669,10 @@ export function LaporanPage() {
         downloadXlsxFile(`${base}.xlsx`, [
           { name: 'Stok Gudang & Toko', headers, rows },
           { name: 'Riwayat Mutasi Gudang-Toko', headers: transferHeaders, rows: transferRows },
+          { name: 'Riwayat Stok Opname', headers: opnameHeaders, rows: opnameRows },
         ]);
       }
-      setExportNotice(`Ekspor ${format.toUpperCase()} Laporan Stok & Mutasi Barang berhasil diunduh.`);
+      setExportNotice(`Ekspor ${format.toUpperCase()} Laporan Stok, Mutasi & Opname Barang berhasil diunduh.`);
     }
   };
 
@@ -1327,6 +1383,22 @@ export function LaporanPage() {
                 ({formatRupiah(profitLossPeriod.purchaseOtherCosts + profitLossPeriod.rewardPromoExpenses)})
               </span>
             </div>
+            <div className="flex justify-between py-2.5">
+              <span className="text-slate-700">
+                Pendapatan Penyesuaian Stok Opname (Stok Lebih) (+)
+              </span>
+              <span className="font-mono font-semibold text-[#0B5B43] tabular-nums">
+                {formatRupiah(profitLossPeriod.stockOpnameGain)}
+              </span>
+            </div>
+            <div className="flex justify-between py-2.5">
+              <span className="text-slate-700">
+                Beban Selisih / Penyusutan Stok Opname (Stok Minus) (−)
+              </span>
+              <span className="font-mono text-rose-700 tabular-nums">
+                ({formatRupiah(profitLossPeriod.stockOpnameLoss)})
+              </span>
+            </div>
             <div className="flex justify-between pt-3 text-base font-bold">
               <span className="text-slate-900">LABA / RUGI BERSIH PERIODE</span>
               <span
@@ -1768,6 +1840,120 @@ export function LaporanPage() {
                         </tr>
                       );
                     })
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </section>
+
+          <section className="rounded-xl border border-slate-200 bg-white">
+            <div className="border-b border-slate-200 p-4">
+              <h2 className="text-base font-bold text-slate-900">
+                Riwayat Penyesuaian Stok / Stok Opname ({stockAdjustments.length})
+              </h2>
+              <p className="mt-0.5 text-xs text-slate-500">
+                Selisih stok fisik vs sistem (Lebih/Minus) pada Gudang atau Toko beserta dampak nilai persediaan dan akun pelaksana.
+              </p>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="border-b border-slate-200 bg-slate-50 text-slate-600">
+                  <tr>
+                    <th className="px-4 py-3 font-semibold">No. Opname &amp; Waktu (WIB)</th>
+                    <th className="px-4 py-3 font-semibold">Lokasi &amp; Ringkasan</th>
+                    <th className="px-4 py-3 font-semibold">Rincian Penyesuaian SKU</th>
+                    <th className="px-4 py-3 font-semibold">Oleh Akun &amp; Catatan</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {stockAdjustments.length === 0 ? (
+                    <tr>
+                      <td colSpan={4} className="px-4 py-8 text-center text-slate-500">
+                        Belum ada riwayat penyesuaian stok opname.
+                      </td>
+                    </tr>
+                  ) : (
+                    stockAdjustments.map((adj) => (
+                      <tr key={adj.id} className="align-top hover:bg-slate-50/60">
+                        <td className="px-4 py-3 whitespace-nowrap">
+                          <div className="font-mono font-bold text-slate-900">
+                            {adj.adjustmentNumber}
+                          </div>
+                          <div className="text-[11px] font-medium text-slate-600">
+                            Tgl: {adj.adjustmentDate}
+                          </div>
+                          <div className="font-mono text-[10px] text-slate-500 tabular-nums">
+                            {formatJakartaDateTime(adj.createdAt)}
+                          </div>
+                        </td>
+                        <td className="px-4 py-3 whitespace-nowrap space-y-1">
+                          <div className="font-mono font-bold text-[#0B5B43]">
+                            {adj.location}
+                          </div>
+                          <div className="flex flex-wrap gap-1 font-mono text-[10px]">
+                            {adj.totalPlusQty > 0 && (
+                              <span className="rounded bg-emerald-100 px-1.5 py-0.5 font-bold text-[#0B5B43]">
+                                +{formatNumberId(adj.totalPlusQty)} Lebih
+                              </span>
+                            )}
+                            {adj.totalMinusQty > 0 && (
+                              <span className="rounded bg-rose-100 px-1.5 py-0.5 font-bold text-rose-700">
+                                -{formatNumberId(adj.totalMinusQty)} Minus
+                              </span>
+                            )}
+                          </div>
+                          {allowSensitiveFinance && (
+                            <div
+                              className={`font-mono text-[11px] font-bold tabular-nums ${
+                                adj.netValueDelta >= 0 ? 'text-[#0B5B43]' : 'text-rose-700'
+                              }`}
+                            >
+                              {adj.netValueDelta >= 0 ? '+' : ''}
+                              {formatRupiah(adj.netValueDelta)}
+                            </div>
+                          )}
+                        </td>
+                        <td className="px-4 py-3 space-y-1">
+                          {adj.items.map((it) => (
+                            <div key={it.id}>
+                              <div className="font-medium text-slate-800">
+                                {it.sku} — {it.itemName}{' '}
+                                <span
+                                  className={`font-mono font-bold ${
+                                    it.diffQty > 0 ? 'text-[#0B5B43]' : 'text-rose-700'
+                                  }`}
+                                >
+                                  ({it.diffQty > 0 ? `+${formatNumberId(it.diffQty)}` : formatNumberId(it.diffQty)})
+                                </span>
+                              </div>
+                              <div className="font-mono text-[10px] text-slate-500 tabular-nums">
+                                Sistem: {formatNumberId(it.systemQty)} → Fisik:{' '}
+                                {formatNumberId(it.actualQty)}
+                                {it.reason ? ` · ${it.reason}` : ''}
+                              </div>
+                            </div>
+                          ))}
+                        </td>
+                        <td className="px-4 py-3 text-slate-700">
+                          <div className="font-semibold text-slate-900">
+                            {adj.createdBy}
+                            {adj.createdByRole ? (
+                              <span className="ml-1.5 rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-slate-700">
+                                {adj.createdByRole}
+                              </span>
+                            ) : null}
+                          </div>
+                          {adj.createdByUsername && (
+                            <div className="font-mono text-[10px] text-slate-500">
+                              @{adj.createdByUsername}
+                            </div>
+                          )}
+                          <div className="mt-0.5 text-[11px] text-slate-500">
+                            {adj.notes || '-'}
+                          </div>
+                        </td>
+                      </tr>
+                    ))
                   )}
                 </tbody>
               </table>

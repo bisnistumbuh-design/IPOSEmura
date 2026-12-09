@@ -19,6 +19,8 @@ import type {
   PurchaseRecord,
   RewardRedemptionRecord,
   SalesTransactionRecord,
+  StockAdjustmentRecord,
+  StockLocation,
   StockTransferRecord,
 } from '../types/emura';
 import { roundCurrency } from './posCalculator';
@@ -698,6 +700,8 @@ export interface ProfitLossReportSummary {
   discountTotal: number;
   cogsTotal: number;
   grossProfit: number;
+  stockOpnameGain: number;
+  stockOpnameLoss: number;
   operatingExpenses: number;
   customExpenses: number;
   adminBankExpenses: number;
@@ -713,6 +717,7 @@ export function buildProfitLossReport(params: {
   depositTopups: DepositTopupRecord[];
   purchases: PurchaseRecord[];
   rewardRedemptions: RewardRedemptionRecord[];
+  stockAdjustments?: StockAdjustmentRecord[];
 }): ProfitLossReportSummary {
   let revenuePhysical = 0;
   let revenueDigital = 0;
@@ -764,12 +769,24 @@ export function buildProfitLossReport(params: {
     return sum + (Number(r.discountAmount) || 0);
   }, 0);
 
+  let stockOpnameGain = 0;
+  let stockOpnameLoss = 0;
+  for (const adj of params.stockAdjustments ?? []) {
+    for (const item of adj.items) {
+      const delta = Number(item.valueDelta) || 0;
+      if (delta > 0) stockOpnameGain += delta;
+      else if (delta < 0) stockOpnameLoss += Math.abs(delta);
+    }
+  }
+  stockOpnameGain = roundCurrency(stockOpnameGain);
+  stockOpnameLoss = roundCurrency(stockOpnameLoss);
+
   const totalRevenue = roundCurrency(revenuePhysical + revenueDigital);
   const grossProfit = roundCurrency(totalRevenue - cogsTotal);
   const totalExpenses = roundCurrency(
     operatingExpenses + customExpenses + adminBankExpenses + purchaseOtherCosts + rewardPromoExpenses
   );
-  const netProfit = roundCurrency(grossProfit - totalExpenses);
+  const netProfit = roundCurrency(grossProfit + stockOpnameGain - totalExpenses - stockOpnameLoss);
 
   return {
     revenuePhysical: roundCurrency(revenuePhysical),
@@ -778,6 +795,8 @@ export function buildProfitLossReport(params: {
     discountTotal: roundCurrency(discountTotal),
     cogsTotal: roundCurrency(cogsTotal),
     grossProfit,
+    stockOpnameGain,
+    stockOpnameLoss,
     operatingExpenses: roundCurrency(operatingExpenses),
     customExpenses: roundCurrency(customExpenses),
     adminBankExpenses: roundCurrency(adminBankExpenses),
@@ -1311,4 +1330,186 @@ export function formatDepositDropdownLabel(
   return baseName;
 }
 
+export interface ResolvedStockAdjustmentLine {
+  product: ProductItem;
+  location: StockLocation;
+  systemQty: number;
+  actualQty: number;
+  diffQty: number;
+  unitCost: number;
+  valueDelta: number;
+  reason: string;
+  afterGudang: number;
+  afterToko: number;
+}
+
+export type StockAdjustmentValidationResult =
+  | {
+      ok: true;
+      items: ResolvedStockAdjustmentLine[];
+      totalPlusQty: number;
+      totalMinusQty: number;
+      totalGainValue: number;
+      totalLossValue: number;
+      netValueDelta: number;
+    }
+  | { ok: false; message: string };
+
+export function aggregateAndValidateStockAdjustments(
+  location: StockLocation,
+  rawItems: Array<{ productId: string; actualQty: number; reason?: string }>,
+  products: ProductItem[]
+): StockAdjustmentValidationResult {
+  if (!rawItems || rawItems.length === 0) {
+    return {
+      ok: false,
+      message: 'Pilih minimal 1 barang fisik untuk dilakukan Stok Opname / Penyesuaian Stok.',
+    };
+  }
+
+  const productById = new Map(products.map((p) => [p.id, p]));
+  const seen = new Set<string>();
+  const resolved: ResolvedStockAdjustmentLine[] = [];
+
+  let totalPlusQty = 0;
+  let totalMinusQty = 0;
+  let totalGainValue = 0;
+  let totalLossValue = 0;
+
+  for (const row of rawItems) {
+    const productId = (row.productId ?? '').trim();
+    if (!productId) {
+      return { ok: false, message: 'Setiap baris stok opname wajib memilih barang.' };
+    }
+    const product = productById.get(productId);
+    if (!product || product.productType === 'SALDO_DIGITAL') {
+      return {
+        ok: false,
+        message: 'Hanya barang fisik aktif yang dapat disesuaikan melalui Stok Opname.',
+      };
+    }
+    if (seen.has(productId)) {
+      return {
+        ok: false,
+        message: `Barang ${product.name} (${product.sku}) terduplikasi pada daftar stok opname.`,
+      };
+    }
+    seen.add(productId);
+
+    const actualQty = Math.round((Number(row.actualQty) || 0) * 1000) / 1000;
+    if (!Number.isFinite(actualQty) || actualQty < 0) {
+      return {
+        ok: false,
+        message: `Stok fisik opname untuk ${product.name} tidak boleh bernilai negatif.`,
+      };
+    }
+
+    const { stockGudang, stockToko } = resolveProductStocks(product);
+    const systemQty = location === 'GUDANG' ? stockGudang : stockToko;
+    const diffQty = Math.round((actualQty - systemQty) * 1000) / 1000;
+
+    // Abaikan baris yang tidak memiliki selisih (stok sesuai sistem)
+    if (Math.abs(diffQty) < 0.0001) {
+      continue;
+    }
+
+    const unitCost = roundCurrency(Math.max(0, Number(product.purchasePrice) || 0));
+    const valueDelta = roundCurrency(diffQty * unitCost);
+    const afterGudang = location === 'GUDANG' ? actualQty : stockGudang;
+    const afterToko = location === 'TOKO' ? actualQty : stockToko;
+    const reason = (row.reason ?? '').trim() || (diffQty < 0 ? 'Stok Minus Opname' : 'Stok Lebih Opname');
+
+    if (diffQty > 0) {
+      totalPlusQty = Math.round((totalPlusQty + diffQty) * 1000) / 1000;
+      totalGainValue = roundCurrency(totalGainValue + valueDelta);
+    } else {
+      totalMinusQty = Math.round((totalMinusQty + Math.abs(diffQty)) * 1000) / 1000;
+      totalLossValue = roundCurrency(totalLossValue + Math.abs(valueDelta));
+    }
+
+    resolved.push({
+      product,
+      location,
+      systemQty,
+      actualQty,
+      diffQty,
+      unitCost,
+      valueDelta,
+      reason,
+      afterGudang,
+      afterToko,
+    });
+  }
+
+  if (resolved.length === 0) {
+    return {
+      ok: false,
+      message:
+        'Tidak ada selisih stok (Stok Fisik Opname sama dengan Stok Sistem). Ubah jumlah fisik minimal 1 barang untuk memposting penyesuaian.',
+    };
+  }
+
+  return {
+    ok: true,
+    items: resolved,
+    totalPlusQty,
+    totalMinusQty,
+    totalGainValue,
+    totalLossValue,
+    netValueDelta: roundCurrency(totalGainValue - totalLossValue),
+  };
+}
+
+export function buildStockAdjustmentJournalLines(params: {
+  idPrefix: string;
+  location: StockLocation;
+  totalGainValue: number;
+  totalLossValue: number;
+}) {
+  const lines: Array<{
+    accountCode: string;
+    accountName: string;
+    debit: number;
+    credit: number;
+  }> = [];
+
+  const loss = roundCurrency(Math.max(0, params.totalLossValue));
+  const gain = roundCurrency(Math.max(0, params.totalGainValue));
+
+  if (loss > 0) {
+    lines.push(
+      {
+        accountCode: '5102',
+        accountName: `Beban Selisih / Penyusutan Stok Opname (${params.location})`,
+        debit: loss,
+        credit: 0,
+      },
+      {
+        accountCode: '1301',
+        accountName: `Persediaan Barang Dagang (${params.location})`,
+        debit: 0,
+        credit: loss,
+      }
+    );
+  }
+
+  if (gain > 0) {
+    lines.push(
+      {
+        accountCode: '1301',
+        accountName: `Persediaan Barang Dagang (${params.location})`,
+        debit: gain,
+        credit: 0,
+      },
+      {
+        accountCode: '4109',
+        accountName: `Pendapatan Penyesuaian Stok Opname (${params.location})`,
+        debit: 0,
+        credit: gain,
+      }
+    );
+  }
+
+  return finalizeJournalLines(params.idPrefix, lines);
+}
 

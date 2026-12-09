@@ -3,6 +3,7 @@ import {
   ArrowRightLeft,
   CalendarClock,
   CheckCircle2,
+  ClipboardCheck,
   Download,
   FileSpreadsheet,
   Plus,
@@ -18,9 +19,11 @@ import { useEmuraData } from '../context/EmuraDataContext';
 import type { PurchasePaymentMethod, StockLocation } from '../types/emura';
 import { formatJakartaDateTime, formatNumberId, formatRupiah } from '../utils/formatters';
 import {
+  aggregateAndValidateStockAdjustments,
   aggregateStockTransferItems,
   buildDepositTopupJournalLines,
   buildPurchaseJournalLines,
+  buildStockAdjustmentJournalLines,
   calculatePurchaseSummary,
   computeWarrantyUntil,
   formatDepositDropdownLabel,
@@ -52,6 +55,13 @@ interface TransferDraftLine {
   qty: string;
 }
 
+interface OpnameDraftLine {
+  rowKey: string;
+  productId: string;
+  actualQty: string;
+  reason: string;
+}
+
 function getTodayLocalYmd(): string {
   const now = new Date();
   return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(
@@ -77,12 +87,14 @@ export function PembelianPage({
     productCategories,
     purchases,
     stockTransfers,
+    stockAdjustments,
     depositTopups,
     currentUserOverride,
     canAccessModule,
     canViewSensitiveFinance,
     submitPurchase,
     submitStockTransfer,
+    submitStockAdjustment,
     payPurchaseDebt,
     submitDepositTopup,
   } = useEmuraData();
@@ -95,6 +107,9 @@ export function PembelianPage({
     }
     return initialTab ?? 'barang';
   });
+  const [mutasiMode, setMutasiMode] = useState<'transfer' | 'opname'>(() =>
+    searchParams.get('mode') === 'opname' ? 'opname' : 'transfer'
+  );
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
@@ -114,6 +129,13 @@ export function PembelianPage({
   const [transferNotes, setTransferNotes] = useState('');
   const [transferLines, setTransferLines] = useState<TransferDraftLine[]>([]);
   const [transferHistoryQuery, setTransferHistoryQuery] = useState('');
+
+  // State Penyesuaian Stok (Stok Opname)
+  const [opnameDate, setOpnameDate] = useState(() => getTodayLocalYmd());
+  const [opnameLocation, setOpnameLocation] = useState<StockLocation>('TOKO');
+  const [opnameNotes, setOpnameNotes] = useState('');
+  const [opnameLines, setOpnameLines] = useState<OpnameDraftLine[]>([]);
+  const [opnameHistoryQuery, setOpnameHistoryQuery] = useState('');
 
   // State Pelunasan Utang Supplier
   const [settlingId, setSettlingId] = useState<string | null>(null);
@@ -188,7 +210,49 @@ export function PembelianPage({
     } else if (initialTab) {
       setTab(initialTab);
     }
+    const queryMode = searchParams.get('mode');
+    if (queryMode === 'opname') {
+      setMutasiMode('opname');
+    } else if (queryMode === 'transfer') {
+      setMutasiMode('transfer');
+    }
   }, [searchParams, initialTab]);
+
+  useEffect(() => {
+    if (physicalProducts.length === 0) {
+      if (opnameLines.length > 0) setOpnameLines([]);
+      return;
+    }
+    const validIds = new Set(physicalProducts.map((p) => p.id));
+    setOpnameLines((prev) => {
+      if (prev.length === 0) {
+        const first = physicalProducts[0];
+        const stocks = resolveProductStocks(first);
+        const sysQty = opnameLocation === 'GUDANG' ? stocks.stockGudang : stocks.stockToko;
+        return [
+          {
+            rowKey: createDraftKey(),
+            productId: first.id,
+            actualQty: String(sysQty),
+            reason: '',
+          },
+        ];
+      }
+      const cleaned = prev.filter((row) => validIds.has(row.productId));
+      if (cleaned.length > 0) return cleaned;
+      const first = physicalProducts[0];
+      const stocks = resolveProductStocks(first);
+      const sysQty = opnameLocation === 'GUDANG' ? stocks.stockGudang : stocks.stockToko;
+      return [
+        {
+          rowKey: createDraftKey(),
+          productId: first.id,
+          actualQty: String(sysQty),
+          reason: '',
+        },
+      ];
+    });
+  }, [physicalProducts, opnameLocation, opnameLines.length]);
 
   useEffect(() => {
     if (warehouseProducts.length === 0) {
@@ -385,6 +449,77 @@ export function PembelianPage({
     });
   }, [stockTransfers, transferHistoryQuery]);
 
+  const opnameValidationPreview = useMemo(() => {
+    if (opnameLines.length === 0) {
+      return aggregateAndValidateStockAdjustments(opnameLocation, [], products);
+    }
+    return aggregateAndValidateStockAdjustments(
+      opnameLocation,
+      opnameLines.map((l) => ({
+        productId: l.productId,
+        actualQty: l.actualQty === '' ? -1 : Number(l.actualQty),
+        reason: l.reason,
+      })),
+      products
+    );
+  }, [opnameLines, opnameLocation, products]);
+
+  const opnameJournalPreview = useMemo(() => {
+    if (!opnameValidationPreview.ok) {
+      return { lines: [], totalDebit: 0, totalCredit: 0, isBalanced: true };
+    }
+    return buildStockAdjustmentJournalLines({
+      idPrefix: 'opname-preview',
+      location: opnameLocation,
+      totalGainValue: opnameValidationPreview.totalGainValue,
+      totalLossValue: opnameValidationPreview.totalLossValue,
+    });
+  }, [opnameValidationPreview, opnameLocation]);
+
+  const opnameStats = useMemo(() => {
+    let totalPlusUnits = 0;
+    let totalMinusUnits = 0;
+    let totalGainVal = 0;
+    let totalLossVal = 0;
+    for (const adj of stockAdjustments) {
+      totalPlusUnits += adj.totalPlusQty;
+      totalMinusUnits += adj.totalMinusQty;
+      for (const it of adj.items) {
+        if (it.valueDelta > 0) totalGainVal += it.valueDelta;
+        else if (it.valueDelta < 0) totalLossVal += Math.abs(it.valueDelta);
+      }
+    }
+    return {
+      totalDocs: stockAdjustments.length,
+      totalPlusUnits: Math.round(totalPlusUnits * 1000) / 1000,
+      totalMinusUnits: Math.round(totalMinusUnits * 1000) / 1000,
+      netValueDelta: totalGainVal - totalLossVal,
+    };
+  }, [stockAdjustments]);
+
+  const filteredStockAdjustments = useMemo(() => {
+    const q = opnameHistoryQuery.trim().toLowerCase();
+    if (!q) return stockAdjustments;
+    return stockAdjustments.filter((adj) => {
+      if (
+        adj.adjustmentNumber.toLowerCase().includes(q) ||
+        adj.adjustmentDate.toLowerCase().includes(q) ||
+        adj.location.toLowerCase().includes(q) ||
+        adj.createdBy.toLowerCase().includes(q) ||
+        (adj.createdByUsername ?? '').toLowerCase().includes(q) ||
+        adj.notes.toLowerCase().includes(q)
+      ) {
+        return true;
+      }
+      return adj.items.some(
+        (it) =>
+          it.sku.toLowerCase().includes(q) ||
+          it.itemName.toLowerCase().includes(q) ||
+          (it.reason ?? '').toLowerCase().includes(q)
+      );
+    });
+  }, [stockAdjustments, opnameHistoryQuery]);
+
   if (!user || !canAccessModule('pembelian')) {
     return (
       <AccessDeniedView
@@ -401,7 +536,7 @@ export function PembelianPage({
   if (!canUseStockTransfer && requestedMutasiRoute) {
     return (
       <AccessDeniedView
-        moduleName="Mutasi Barang Gudang → Toko"
+        moduleName="Mutasi Barang & Penyesuaian Stok (Stok Opname)"
         currentRole={user.role}
         allowedRolesHint="Semua peran kecuali Kasir dan Keuangan (MASTER, OWNER, ADMIN, GUDANG)"
       />
@@ -587,6 +722,140 @@ export function PembelianPage({
     });
   };
 
+  // Handler Penyesuaian Stok (Stok Opname)
+  const handleChangeOpnameLocation = (nextLocation: StockLocation) => {
+    setOpnameLocation(nextLocation);
+    setOpnameLines((prev) =>
+      prev.map((row) => {
+        const prod = productLookup.get(row.productId);
+        if (!prod) return row;
+        const stocks = resolveProductStocks(prod);
+        const sysQty = nextLocation === 'GUDANG' ? stocks.stockGudang : stocks.stockToko;
+        return { ...row, actualQty: String(sysQty) };
+      })
+    );
+  };
+
+  const handleAddOpnameLine = () => {
+    const used = new Set(opnameLines.map((l) => l.productId));
+    const candidate = physicalProducts.find((p) => !used.has(p.id)) ?? physicalProducts[0];
+    if (!candidate) return;
+    const stocks = resolveProductStocks(candidate);
+    const sysQty = opnameLocation === 'GUDANG' ? stocks.stockGudang : stocks.stockToko;
+    setOpnameLines((prev) => [
+      ...prev,
+      {
+        rowKey: createDraftKey(),
+        productId: candidate.id,
+        actualQty: String(sysQty),
+        reason: '',
+      },
+    ]);
+  };
+
+  const handleLoadAllPhysicalForOpname = () => {
+    if (physicalProducts.length === 0) return;
+    setOpnameLines(
+      physicalProducts.map((p) => {
+        const stocks = resolveProductStocks(p);
+        const sysQty = opnameLocation === 'GUDANG' ? stocks.stockGudang : stocks.stockToko;
+        return {
+          rowKey: createDraftKey(),
+          productId: p.id,
+          actualQty: String(sysQty),
+          reason: '',
+        };
+      })
+    );
+  };
+
+  const handleSubmitOpname = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setFeedback(null);
+    setSubmitting(true);
+
+    const res = await submitStockAdjustment({
+      adjustmentDate: opnameDate,
+      location: opnameLocation,
+      notes: opnameNotes,
+      items: opnameLines.map((l) => ({
+        productId: l.productId,
+        actualQty: l.actualQty === '' ? -1 : Number(l.actualQty),
+        reason: l.reason,
+      })),
+    });
+
+    setSubmitting(false);
+    setFeedback({ ok: res.ok, text: res.message });
+    if (res.ok) {
+      setOpnameNotes('');
+      const first = physicalProducts[0];
+      if (first) {
+        const stocks = resolveProductStocks(first);
+        const nextSys = opnameLocation === 'GUDANG' ? stocks.stockGudang : stocks.stockToko;
+        setOpnameLines([
+          {
+            rowKey: createDraftKey(),
+            productId: first.id,
+            actualQty: String(nextSys),
+            reason: '',
+          },
+        ]);
+      }
+    }
+  };
+
+  const handleExportOpname = (format: 'csv' | 'xlsx') => {
+    const headers = [
+      'No. Opname',
+      'Tanggal Opname',
+      'Waktu Dicatat (WIB)',
+      'Lokasi',
+      'Stok Lebih (+)',
+      'Stok Minus (-)',
+      'Dampak Nilai HPP (Rp)',
+      'Rincian SKU (Sistem -> Fisik | Selisih)',
+      'Pelaksana',
+      'Username',
+      'Peran',
+      'Catatan',
+    ];
+    const rows: SpreadsheetCell[][] = filteredStockAdjustments.map((adj) => {
+      const detail = adj.items
+        .map((it) => {
+          const sign = it.diffQty > 0 ? `+${it.diffQty}` : `${it.diffQty}`;
+          return `${it.sku} ${it.itemName} (${it.systemQty}->${it.actualQty} | ${sign}${
+            it.reason ? ` · ${it.reason}` : ''
+          })`;
+        })
+        .join('; ');
+      return [
+        adj.adjustmentNumber,
+        adj.adjustmentDate,
+        formatJakartaDateTime(adj.createdAt),
+        adj.location,
+        adj.totalPlusQty,
+        adj.totalMinusQty,
+        adj.netValueDelta,
+        detail,
+        adj.createdBy,
+        adj.createdByUsername ?? '-',
+        adj.createdByRole ?? '-',
+        adj.notes || '-',
+      ];
+    });
+    const base = `emura_stok_opname_${getTodayLocalYmd()}`;
+    if (format === 'csv') {
+      downloadCsvFile(`${base}.csv`, headers, rows);
+    } else {
+      downloadXlsxFile(`${base}.xlsx`, [{ name: 'Penyesuaian Stok Opname', headers, rows }]);
+    }
+    setFeedback({
+      ok: true,
+      text: `Ekspor ${format.toUpperCase()} Riwayat Stok Opname berhasil diunduh (${filteredStockAdjustments.length} dokumen).`,
+    });
+  };
+
   const handleSettleDebt = async (purchaseId: string) => {
     if (!settleCashId) return;
     setSubmitting(true);
@@ -655,7 +924,7 @@ export function PembelianPage({
                 tab === 'mutasi' ? 'bg-[#0B5B43] text-white' : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              Mutasi Gudang → Toko ({stockTransfers.length})
+              Mutasi &amp; Opname Stok ({stockTransfers.length + stockAdjustments.length})
             </button>
           )}
           <button
@@ -1367,42 +1636,92 @@ export function PembelianPage({
 
       {tab === 'mutasi' && canUseStockTransfer && (
         <div className="space-y-6">
-          {/* Ringkasan Mutasi Gudang -> Toko */}
-          <div className="grid gap-4 sm:grid-cols-3">
-            <div className="rounded-xl border border-slate-200 bg-white p-4">
-              <span className="text-xs font-semibold text-slate-500">Dokumen Mutasi Tercatat</span>
-              <div className="mt-2 font-mono text-xl font-bold text-[#0B5B43] tabular-nums">
-                {formatNumberId(transferStats.totalDocs)} Dokumen
-              </div>
-              <span className="mt-1 block text-[11px] text-slate-500">
-                Audit lengkap kapan, berapa, dan oleh akun mana
-              </span>
+          {/* Sub-mode Switcher: Mutasi Gudang -> Toko vs Penyesuaian Stok (Stok Opname) */}
+          <div className="flex flex-col gap-3 rounded-xl border border-slate-200 bg-white p-4 sm:flex-row sm:items-center sm:justify-between">
+            <div>
+              <h2 className="text-sm font-bold text-slate-900">
+                {mutasiMode === 'transfer'
+                  ? 'Mutasi Barang (Gudang → Toko)'
+                  : 'Penyesuaian Stok (Stok Opname Fisik vs Sistem)'}
+              </h2>
+              <p className="mt-0.5 text-xs text-slate-500">
+                {mutasiMode === 'transfer'
+                  ? 'Pindahkan stok Gudang ke Stok Toko agar siap dijual di Kasir POS.'
+                  : 'Sesuaikan stok Gudang atau Toko berdasarkan hasil hitung fisik; selisih minus/lebih otomatis memengaruhi persediaan, GL, dan Laba/Rugi.'}
+              </p>
             </div>
-
-            <div className="rounded-xl border border-slate-200 bg-white p-4">
-              <span className="text-xs font-semibold text-slate-500">
-                Total Unit Dimutasikan ke Toko
-              </span>
-              <div className="mt-2 font-mono text-xl font-bold text-slate-900 tabular-nums">
-                {formatNumberId(transferStats.totalUnitsMutated)} Unit
-              </div>
-              <span className="mt-1 block text-[11px] text-slate-500">
-                Akumulasi perpindahan Gudang → Stok Toko
-              </span>
-            </div>
-
-            <div className="rounded-xl border border-slate-200 bg-white p-4">
-              <span className="text-xs font-semibold text-slate-500">
-                Stok Tersedia di Gudang Saat Ini
-              </span>
-              <div className="mt-2 font-mono text-xl font-bold text-amber-700 tabular-nums">
-                {formatNumberId(transferStats.totalWarehouseUnits)} Unit
-              </div>
-              <span className="mt-1 block text-[11px] text-slate-500">
-                Tersebar di {formatNumberId(transferStats.warehouseSkuCount)} SKU fisik siap dimutasi
-              </span>
+            <div className="flex flex-wrap items-center gap-1 rounded-lg bg-slate-100 p-1 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  setMutasiMode('transfer');
+                  setSearchParams({ tab: 'mutasi', mode: 'transfer' }, { replace: true });
+                }}
+                className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-semibold whitespace-nowrap ${
+                  mutasiMode === 'transfer'
+                    ? 'bg-[#0B5B43] text-white'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <ArrowRightLeft className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Mutasi Gudang → Toko ({stockTransfers.length})</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setMutasiMode('opname');
+                  setSearchParams({ tab: 'mutasi', mode: 'opname' }, { replace: true });
+                }}
+                className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-semibold whitespace-nowrap ${
+                  mutasiMode === 'opname'
+                    ? 'bg-[#0B5B43] text-white'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <ClipboardCheck className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Penyesuaian Stok / Stok Opname ({stockAdjustments.length})</span>
+              </button>
             </div>
           </div>
+
+          {mutasiMode === 'transfer' ? (
+            <>
+              {/* Ringkasan Mutasi Gudang -> Toko */}
+              <div className="grid gap-4 sm:grid-cols-3">
+                <div className="rounded-xl border border-slate-200 bg-white p-4">
+                  <span className="text-xs font-semibold text-slate-500">Dokumen Mutasi Tercatat</span>
+                  <div className="mt-2 font-mono text-xl font-bold text-[#0B5B43] tabular-nums">
+                    {formatNumberId(transferStats.totalDocs)} Dokumen
+                  </div>
+                  <span className="mt-1 block text-[11px] text-slate-500">
+                    Audit lengkap kapan, berapa, dan oleh akun mana
+                  </span>
+                </div>
+
+                <div className="rounded-xl border border-slate-200 bg-white p-4">
+                  <span className="text-xs font-semibold text-slate-500">
+                    Total Unit Dimutasikan ke Toko
+                  </span>
+                  <div className="mt-2 font-mono text-xl font-bold text-slate-900 tabular-nums">
+                    {formatNumberId(transferStats.totalUnitsMutated)} Unit
+                  </div>
+                  <span className="mt-1 block text-[11px] text-slate-500">
+                    Akumulasi perpindahan Gudang → Stok Toko
+                  </span>
+                </div>
+
+                <div className="rounded-xl border border-slate-200 bg-white p-4">
+                  <span className="text-xs font-semibold text-slate-500">
+                    Stok Tersedia di Gudang Saat Ini
+                  </span>
+                  <div className="mt-2 font-mono text-xl font-bold text-amber-700 tabular-nums">
+                    {formatNumberId(transferStats.totalWarehouseUnits)} Unit
+                  </div>
+                  <span className="mt-1 block text-[11px] text-slate-500">
+                    Tersebar di {formatNumberId(transferStats.warehouseSkuCount)} SKU fisik siap dimutasi
+                  </span>
+                </div>
+              </div>
 
           <form
             onSubmit={handleSubmitTransfer}
@@ -1794,6 +2113,611 @@ export function PembelianPage({
               </table>
             </div>
           </section>
+            </>
+          ) : (
+            <>
+              {/* Ringkasan Penyesuaian Stok (Stok Opname) */}
+              <div className="grid gap-4 sm:grid-cols-4">
+                <div className="rounded-xl border border-slate-200 bg-white p-4">
+                  <span className="text-xs font-semibold text-slate-500">Dokumen Stok Opname</span>
+                  <div className="mt-2 font-mono text-xl font-bold text-[#0B5B43] tabular-nums">
+                    {formatNumberId(opnameStats.totalDocs)} Dokumen
+                  </div>
+                  <span className="mt-1 block text-[11px] text-slate-500">
+                    Audit penyesuaian stok fisik Gudang &amp; Toko
+                  </span>
+                </div>
+                <div className="rounded-xl border border-slate-200 bg-white p-4">
+                  <span className="text-xs font-semibold text-slate-500">Total Stok Lebih (+)</span>
+                  <div className="mt-2 font-mono text-xl font-bold text-emerald-700 tabular-nums">
+                    +{formatNumberId(opnameStats.totalPlusUnits)} Unit
+                  </div>
+                  <span className="mt-1 block text-[11px] text-slate-500">
+                    Masuk ke Pendapatan Penyesuaian (4109)
+                  </span>
+                </div>
+                <div className="rounded-xl border border-slate-200 bg-white p-4">
+                  <span className="text-xs font-semibold text-slate-500">Total Stok Minus (−)</span>
+                  <div className="mt-2 font-mono text-xl font-bold text-rose-700 tabular-nums">
+                    -{formatNumberId(opnameStats.totalMinusUnits)} Unit
+                  </div>
+                  <span className="mt-1 block text-[11px] text-slate-500">
+                    Masuk ke Beban Selisih Opname (5102)
+                  </span>
+                </div>
+                <div className="rounded-xl border border-slate-200 bg-white p-4">
+                  <span className="text-xs font-semibold text-slate-500">Dampak Bersih Nilai HPP</span>
+                  <div
+                    className={`mt-2 font-mono text-xl font-bold tabular-nums ${
+                      opnameStats.netValueDelta >= 0 ? 'text-[#0B5B43]' : 'text-rose-700'
+                    }`}
+                  >
+                    {opnameStats.netValueDelta >= 0 ? '+' : ''}
+                    {formatRupiah(opnameStats.netValueDelta)}
+                  </div>
+                  <span className="mt-1 block text-[11px] text-slate-500">
+                    Terintegrasi ke Laba/Rugi &amp; Neraca
+                  </span>
+                </div>
+              </div>
+
+              {/* Form Stok Opname */}
+              <form
+                onSubmit={handleSubmitOpname}
+                className="rounded-xl border border-slate-200 bg-white p-6 space-y-5"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
+                  <div>
+                    <h2 className="text-base font-bold text-slate-900">
+                      Formulir Penyesuaian Stok (Stok Opname)
+                    </h2>
+                    <p className="mt-0.5 text-xs text-slate-500">
+                      Pilih lokasi stok (<strong>Toko</strong> atau <strong>Gudang</strong>), masukkan jumlah{' '}
+                      <strong>Stok Fisik Aktual</strong>, lalu simpan untuk menyelaraskan stok, Jurnal GL, dan laporan keuangan.
+                    </p>
+                  </div>
+                  {physicalProducts.length > 0 && canCreatePurchase && (
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={handleLoadAllPhysicalForOpname}
+                        className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                      >
+                        <span>Muat Semua Barang Fisik ({physicalProducts.length})</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleAddOpnameLine}
+                        className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#0B5B43] px-3 text-xs font-semibold text-[#0B5B43] hover:bg-emerald-50"
+                      >
+                        <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Tambah Baris Opname</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                <div className="grid gap-4 sm:grid-cols-3 text-xs">
+                  <div>
+                    <label htmlFor="opn-date" className="block font-semibold text-slate-700">
+                      Tanggal Stok Opname *
+                    </label>
+                    <input
+                      id="opn-date"
+                      type="date"
+                      required
+                      value={opnameDate}
+                      onChange={(e) => setOpnameDate(e.target.value)}
+                      className="mt-1.5 h-10 w-full rounded-lg border border-slate-200 px-3 font-mono text-xs focus:border-[#0B5B43] focus:outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="opn-location" className="block font-semibold text-[#0B5B43]">
+                      Lokasi Stok yang Diopname *
+                    </label>
+                    <select
+                      id="opn-location"
+                      value={opnameLocation}
+                      onChange={(e) => handleChangeOpnameLocation(e.target.value as StockLocation)}
+                      className="mt-1.5 h-10 w-full rounded-lg border border-emerald-200 bg-emerald-50/40 px-3 text-xs font-bold text-[#0B5B43] focus:border-[#0B5B43] focus:outline-none"
+                    >
+                      <option value="TOKO">Stok TOKO (Etalase Kasir POS)</option>
+                      <option value="GUDANG">Stok GUDANG (Penyimpanan Utama)</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label htmlFor="opn-notes" className="block font-semibold text-slate-700">
+                      Catatan Umum Opname
+                    </label>
+                    <input
+                      id="opn-notes"
+                      type="text"
+                      value={opnameNotes}
+                      onChange={(e) => setOpnameNotes(e.target.value)}
+                      placeholder="Misal: Opname rutin akhir bulan"
+                      className="mt-1.5 h-10 w-full rounded-lg border border-slate-200 px-3 text-xs focus:border-[#0B5B43] focus:outline-none"
+                    />
+                  </div>
+                </div>
+
+                {physicalProducts.length === 0 ? (
+                  <div className="rounded-lg border border-dashed border-slate-300 bg-slate-50 p-6 text-center text-xs text-slate-600">
+                    Belum ada SKU barang fisik aktif pada Master Data.
+                  </div>
+                ) : (
+                  <>
+                    <div className="overflow-x-auto rounded-lg border border-slate-200">
+                      <table className="w-full text-left text-xs">
+                        <thead className="border-b border-slate-200 bg-slate-50 text-slate-600">
+                          <tr>
+                            <th className="min-w-[230px] px-3 py-3 font-semibold">SKU Barang Fisik</th>
+                            <th className="px-3 py-3 font-semibold text-right whitespace-nowrap">
+                              Stok Sistem ({opnameLocation})
+                            </th>
+                            <th className="w-32 px-3 py-3 font-semibold text-right whitespace-nowrap">
+                              Stok Fisik Aktual
+                            </th>
+                            <th className="px-3 py-3 font-semibold text-right whitespace-nowrap">
+                              Selisih &amp; Status
+                            </th>
+                            <th className="px-3 py-3 font-semibold text-right whitespace-nowrap">
+                              Nilai Selisih (HPP)
+                            </th>
+                            <th className="min-w-[170px] px-3 py-3 font-semibold">Alasan Baris</th>
+                            <th className="w-14 px-3 py-3 text-center font-semibold">Hapus</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100">
+                          {opnameLines.map((row, idx) => {
+                            const prod = productLookup.get(row.productId);
+                            const stocks = prod
+                              ? resolveProductStocks(prod)
+                              : { stockGudang: 0, stockToko: 0 };
+                            const sysQty =
+                              opnameLocation === 'GUDANG' ? stocks.stockGudang : stocks.stockToko;
+                            const parsedActual = row.actualQty === '' ? NaN : Number(row.actualQty);
+                            const hasValidActual = Number.isFinite(parsedActual) && parsedActual >= 0;
+                            const diff = hasValidActual
+                              ? Math.round((parsedActual - sysQty) * 1000) / 1000
+                              : 0;
+                            const valueDelta = hasValidActual
+                              ? Math.round(diff * (prod?.purchasePrice ?? 0) * 100) / 100
+                              : 0;
+
+                            return (
+                              <tr key={row.rowKey} className="align-middle hover:bg-slate-50/50">
+                                <td className="px-3 py-2.5">
+                                  <select
+                                    aria-label={`Pilih SKU opname baris ${idx + 1}`}
+                                    value={row.productId}
+                                    onChange={(e) => {
+                                      const nextProd = productLookup.get(e.target.value);
+                                      const nextStocks = nextProd
+                                        ? resolveProductStocks(nextProd)
+                                        : { stockGudang: 0, stockToko: 0 };
+                                      const nextSys =
+                                        opnameLocation === 'GUDANG'
+                                          ? nextStocks.stockGudang
+                                          : nextStocks.stockToko;
+                                      setOpnameLines((prev) =>
+                                        prev.map((l) =>
+                                          l.rowKey === row.rowKey
+                                            ? {
+                                                ...l,
+                                                productId: e.target.value,
+                                                actualQty: String(nextSys),
+                                              }
+                                            : l
+                                        )
+                                      );
+                                    }}
+                                    className="h-9 w-full rounded-lg border border-slate-200 bg-white px-2.5 text-xs font-medium focus:border-[#0B5B43] focus:outline-none"
+                                  >
+                                    {physicalProducts.map((p) => {
+                                      const st = resolveProductStocks(p);
+                                      const locQty =
+                                        opnameLocation === 'GUDANG' ? st.stockGudang : st.stockToko;
+                                      return (
+                                        <option key={p.id} value={p.id}>
+                                          {p.sku} — {p.name} ({opnameLocation}: {locQty})
+                                        </option>
+                                      );
+                                    })}
+                                  </select>
+                                  {prod && (
+                                    <div className="mt-1 text-[11px] text-slate-500">
+                                      Harga Pokok (HPP): {formatRupiah(prod.purchasePrice)} ·{' '}
+                                      {prod.unitName}
+                                    </div>
+                                  )}
+                                </td>
+
+                                <td className="px-3 py-2.5 text-right font-mono font-semibold text-slate-800 tabular-nums whitespace-nowrap">
+                                  {formatNumberId(sysQty)} {prod?.unitName ?? ''}
+                                </td>
+
+                                <td className="px-3 py-2.5">
+                                  <input
+                                    aria-label={`Stok fisik aktual baris ${idx + 1}`}
+                                    type="number"
+                                    min={0}
+                                    step="any"
+                                    value={row.actualQty}
+                                    onChange={(e) =>
+                                      setOpnameLines((prev) =>
+                                        prev.map((l) =>
+                                          l.rowKey === row.rowKey
+                                            ? { ...l, actualQty: e.target.value }
+                                            : l
+                                        )
+                                      )
+                                    }
+                                    className={`h-9 w-28 rounded-lg border px-2.5 text-right font-mono tabular-nums focus:outline-none ${
+                                      !hasValidActual
+                                        ? 'border-rose-400 bg-rose-50 text-rose-800'
+                                        : diff < 0
+                                        ? 'border-rose-300 bg-rose-50/40 text-rose-900 focus:border-rose-500'
+                                        : diff > 0
+                                        ? 'border-emerald-300 bg-emerald-50/40 text-[#0B5B43] focus:border-[#0B5B43]'
+                                        : 'border-slate-200 focus:border-[#0B5B43]'
+                                    }`}
+                                  />
+                                </td>
+
+                                <td className="px-3 py-2.5 text-right whitespace-nowrap">
+                                  {!hasValidActual ? (
+                                    <span className="font-semibold text-rose-700">Tidak valid</span>
+                                  ) : diff === 0 ? (
+                                    <span className="rounded bg-slate-100 px-2 py-0.5 font-mono text-[11px] font-semibold text-slate-600">
+                                      0 (Sesuai)
+                                    </span>
+                                  ) : diff > 0 ? (
+                                    <span className="rounded bg-emerald-100 px-2 py-0.5 font-mono text-[11px] font-bold text-[#0B5B43] tabular-nums">
+                                      +{formatNumberId(diff)} Stok Lebih
+                                    </span>
+                                  ) : (
+                                    <span className="rounded bg-rose-100 px-2 py-0.5 font-mono text-[11px] font-bold text-rose-700 tabular-nums">
+                                      {formatNumberId(diff)} Stok Minus
+                                    </span>
+                                  )}
+                                </td>
+
+                                <td
+                                  className={`px-3 py-2.5 text-right font-mono font-semibold tabular-nums whitespace-nowrap ${
+                                    valueDelta > 0
+                                      ? 'text-[#0B5B43]'
+                                      : valueDelta < 0
+                                      ? 'text-rose-700'
+                                      : 'text-slate-500'
+                                  }`}
+                                >
+                                  {valueDelta > 0 ? '+' : ''}
+                                  {formatRupiah(valueDelta)}
+                                </td>
+
+                                <td className="px-3 py-2.5">
+                                  <input
+                                    aria-label={`Alasan opname baris ${idx + 1}`}
+                                    type="text"
+                                    value={row.reason}
+                                    onChange={(e) =>
+                                      setOpnameLines((prev) =>
+                                        prev.map((l) =>
+                                          l.rowKey === row.rowKey
+                                            ? { ...l, reason: e.target.value }
+                                            : l
+                                        )
+                                      )
+                                    }
+                                    placeholder="Misal: Rusak / Hilang / Bonus supplier"
+                                    className="h-9 w-full rounded-lg border border-slate-200 px-2.5 text-xs focus:border-[#0B5B43] focus:outline-none"
+                                  />
+                                </td>
+
+                                <td className="px-3 py-2.5 text-center">
+                                  <button
+                                    type="button"
+                                    aria-label={`Hapus baris opname ${idx + 1}`}
+                                    disabled={opnameLines.length <= 1}
+                                    onClick={() =>
+                                      setOpnameLines((prev) =>
+                                        prev.length > 1
+                                          ? prev.filter((l) => l.rowKey !== row.rowKey)
+                                          : prev
+                                      )
+                                    }
+                                    className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-slate-200 text-slate-500 hover:border-rose-300 hover:bg-rose-50 hover:text-rose-600 disabled:opacity-30"
+                                  >
+                                    <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                                  </button>
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+
+                    {!opnameValidationPreview.ok && (
+                      <div className="rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs font-medium text-amber-900">
+                        {opnameValidationPreview.message}
+                      </div>
+                    )}
+
+                    {/* Pratinjau Dampak GL & Submit */}
+                    <div className="grid gap-4 lg:grid-cols-12">
+                      <div className="rounded-lg border border-slate-200 bg-slate-50 p-4 text-xs space-y-2 lg:col-span-6">
+                        <div className="font-bold text-slate-900">
+                          Ringkasan Penyesuaian Stok Opname ({opnameLocation})
+                        </div>
+                        <div className="flex justify-between">
+                          <span className="text-slate-600">Item Diubah (Selisih ≠ 0)</span>
+                          <span className="font-mono font-bold text-slate-900 tabular-nums">
+                            {opnameValidationPreview.ok
+                              ? `${opnameValidationPreview.items.filter((i) => i.diffQty !== 0).length} SKU`
+                              : '0 SKU'}
+                          </span>
+                        </div>
+                        <div className="flex justify-between">
+                          <span className="text-slate-600">Stok Lebih (Bertambah)</span>
+                          <span className="font-mono font-bold text-[#0B5B43] tabular-nums">
+                            +
+                            {formatNumberId(
+                              opnameValidationPreview.ok ? opnameValidationPreview.totalPlusQty : 0
+                            )}{' '}
+                            unit (
+                            {formatRupiah(
+                              opnameValidationPreview.ok ? opnameValidationPreview.totalGainValue : 0
+                            )}
+                            )
+                          </span>
+                        </div>
+                        <div className="flex justify-between">
+                          <span className="text-slate-600">Stok Minus (Berkurang)</span>
+                          <span className="font-mono font-bold text-rose-700 tabular-nums">
+                            -
+                            {formatNumberId(
+                              opnameValidationPreview.ok ? opnameValidationPreview.totalMinusQty : 0
+                            )}{' '}
+                            unit (
+                            {formatRupiah(
+                              opnameValidationPreview.ok ? opnameValidationPreview.totalLossValue : 0
+                            )}
+                            )
+                          </span>
+                        </div>
+                        <div className="border-t border-slate-200 pt-2 text-[11px] text-slate-500">
+                          Pelaksana:{' '}
+                          <strong className="text-slate-800">
+                            {user.fullName} ({user.username} · {user.role})
+                          </strong>
+                        </div>
+                      </div>
+
+                      <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-4 text-xs space-y-2 lg:col-span-6">
+                        <div className="flex items-center justify-between">
+                          <span className="font-bold text-slate-900">
+                            Pratinjau Jurnal Akuntansi (GL Otomatis)
+                          </span>
+                          <span
+                            className={`rounded px-2 py-0.5 font-mono text-[11px] font-semibold ${
+                              opnameJournalPreview.isBalanced
+                                ? 'bg-emerald-100 text-[#0B5B43]'
+                                : 'bg-rose-100 text-rose-700'
+                            }`}
+                          >
+                            {opnameJournalPreview.lines.length > 0
+                              ? opnameJournalPreview.isBalanced
+                                ? 'Seimbang (D = K)'
+                                : 'Belum Seimbang'
+                              : 'Menunggu Selisih'}
+                          </span>
+                        </div>
+                        {opnameJournalPreview.lines.length === 0 ? (
+                          <p className="text-slate-500">
+                            Ubah angka Stok Fisik Aktual pada minimal 1 barang untuk melihat jurnal penyesuaian persediaan &amp; Laba/Rugi.
+                          </p>
+                        ) : (
+                          <div className="space-y-1.5">
+                            {opnameJournalPreview.lines.map((jl) => (
+                              <div
+                                key={jl.id}
+                                className="flex items-center justify-between rounded border border-slate-200 bg-white px-2.5 py-1.5 text-[11px]"
+                              >
+                                <span className="font-medium text-slate-800">
+                                  {jl.accountCode} · {jl.accountName}
+                                </span>
+                                <span
+                                  className={`font-mono font-bold tabular-nums ${
+                                    jl.debit > 0 ? 'text-[#0B5B43]' : 'text-[#F99B17]'
+                                  }`}
+                                >
+                                  {jl.debit > 0
+                                    ? `D ${formatRupiah(jl.debit)}`
+                                    : `K ${formatRupiah(jl.credit)}`}
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="flex justify-end">
+                      <button
+                        type="submit"
+                        disabled={
+                          submitting ||
+                          !canCreatePurchase ||
+                          !opnameValidationPreview.ok ||
+                          !opnameJournalPreview.isBalanced
+                        }
+                        className="inline-flex h-10 items-center gap-2 rounded-lg bg-[#0B5B43] px-5 text-xs font-bold text-white hover:bg-[#084432] disabled:opacity-50"
+                      >
+                        <ClipboardCheck className="h-4 w-4" aria-hidden="true" />
+                        <span>
+                          {submitting ? 'Menyimpan Stok Opname...' : 'Simpan Penyesuaian Stok Opname'}
+                        </span>
+                      </button>
+                    </div>
+                  </>
+                )}
+              </form>
+
+              {/* Riwayat Penyesuaian Stok / Stok Opname */}
+              <section className="rounded-xl border border-slate-200 bg-white">
+                <div className="flex flex-col gap-3 border-b border-slate-200 p-5 sm:flex-row sm:items-center sm:justify-between">
+                  <div>
+                    <h2 className="text-base font-bold text-slate-900">
+                      Riwayat Stok Opname &amp; Penyesuaian Stok ({filteredStockAdjustments.length})
+                    </h2>
+                    <p className="mt-0.5 text-xs text-slate-500">
+                      Mencatat stok sistem vs stok fisik aktual, selisih lebih/minus, dampak nilai HPP, dan akun pelaksana.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="relative">
+                      <Search
+                        className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400"
+                        aria-hidden="true"
+                      />
+                      <input
+                        type="text"
+                        value={opnameHistoryQuery}
+                        onChange={(e) => setOpnameHistoryQuery(e.target.value)}
+                        placeholder="Cari No. Opname, SKU, barang, akun..."
+                        aria-label="Cari riwayat stok opname"
+                        className="h-9 w-56 rounded-lg border border-slate-200 pl-8 pr-3 text-xs focus:border-[#0B5B43] focus:outline-none"
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => handleExportOpname('xlsx')}
+                      disabled={filteredStockAdjustments.length === 0}
+                      className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#0B5B43] px-3 text-xs font-semibold text-white hover:bg-[#084432] disabled:opacity-40 whitespace-nowrap"
+                    >
+                      <FileSpreadsheet className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>XLSX</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleExportOpname('csv')}
+                      disabled={filteredStockAdjustments.length === 0}
+                      className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-40 whitespace-nowrap"
+                    >
+                      <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>CSV</span>
+                    </button>
+                  </div>
+                </div>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead className="border-b border-slate-200 bg-slate-50 text-slate-600">
+                      <tr>
+                        <th className="px-4 py-3 font-semibold">No. Opname &amp; Waktu (WIB)</th>
+                        <th className="px-4 py-3 font-semibold">Lokasi &amp; Dampak</th>
+                        <th className="px-4 py-3 font-semibold">Rincian Penyesuaian SKU</th>
+                        <th className="px-4 py-3 font-semibold">Oleh Akun &amp; Catatan</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {filteredStockAdjustments.length === 0 ? (
+                        <tr>
+                          <td colSpan={4} className="px-4 py-8 text-center text-slate-500">
+                            {stockAdjustments.length === 0
+                              ? 'Belum ada riwayat penyesuaian stok opname.'
+                              : 'Tidak ada riwayat stok opname yang cocok dengan pencarian.'}
+                          </td>
+                        </tr>
+                      ) : (
+                        filteredStockAdjustments.map((adj) => (
+                          <tr key={adj.id} className="align-top hover:bg-slate-50/50">
+                            <td className="px-4 py-3 whitespace-nowrap">
+                              <div className="font-mono font-bold text-slate-900">
+                                {adj.adjustmentNumber}
+                              </div>
+                              <div className="text-[11px] font-medium text-slate-600">
+                                Tanggal: {adj.adjustmentDate}
+                              </div>
+                              <div className="font-mono text-[10px] text-slate-500 tabular-nums">
+                                {formatJakartaDateTime(adj.createdAt)}
+                              </div>
+                            </td>
+                            <td className="px-4 py-3 whitespace-nowrap space-y-1">
+                              <div className="font-mono font-bold text-[#0B5B43]">
+                                Lokasi: {adj.location}
+                              </div>
+                              <div className="flex flex-wrap gap-1 font-mono text-[11px] tabular-nums">
+                                {adj.totalPlusQty > 0 && (
+                                  <span className="rounded bg-emerald-100 px-1.5 py-0.5 font-bold text-[#0B5B43]">
+                                    +{formatNumberId(adj.totalPlusQty)} Lebih
+                                  </span>
+                                )}
+                                {adj.totalMinusQty > 0 && (
+                                  <span className="rounded bg-rose-100 px-1.5 py-0.5 font-bold text-rose-700">
+                                    -{formatNumberId(adj.totalMinusQty)} Minus
+                                  </span>
+                                )}
+                              </div>
+                              <div
+                                className={`font-mono text-[11px] font-bold tabular-nums ${
+                                  adj.netValueDelta >= 0 ? 'text-[#0B5B43]' : 'text-rose-700'
+                                }`}
+                              >
+                                {adj.netValueDelta >= 0 ? '+' : ''}
+                                {formatRupiah(adj.netValueDelta)}
+                              </div>
+                            </td>
+                            <td className="px-4 py-3 space-y-1.5">
+                              {adj.items.map((it) => (
+                                <div key={it.id}>
+                                  <div className="font-medium text-slate-800">
+                                    {it.sku} — {it.itemName}{' '}
+                                    <span
+                                      className={`font-mono font-bold ${
+                                        it.diffQty > 0 ? 'text-[#0B5B43]' : 'text-rose-700'
+                                      }`}
+                                    >
+                                      ({it.diffQty > 0 ? `+${formatNumberId(it.diffQty)}` : formatNumberId(it.diffQty)})
+                                    </span>
+                                  </div>
+                                  <div className="font-mono text-[10px] text-slate-500 tabular-nums">
+                                    Sistem: {formatNumberId(it.systemQty)} → Fisik:{' '}
+                                    {formatNumberId(it.actualQty)} · Nilai:{' '}
+                                    {it.valueDelta >= 0 ? '+' : ''}
+                                    {formatRupiah(it.valueDelta)}
+                                    {it.reason ? ` · Alasan: ${it.reason}` : ''}
+                                  </div>
+                                </div>
+                              ))}
+                            </td>
+                            <td className="px-4 py-3 text-slate-700">
+                              <div className="font-semibold text-slate-900">
+                                {adj.createdBy}
+                                {adj.createdByRole ? (
+                                  <span className="ml-1.5 rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-slate-700">
+                                    {adj.createdByRole}
+                                  </span>
+                                ) : null}
+                              </div>
+                              {adj.createdByUsername && (
+                                <div className="font-mono text-[10px] text-slate-500">
+                                  @{adj.createdByUsername}
+                                </div>
+                              )}
+                              <div className="mt-0.5 text-[11px] text-slate-500">
+                                Catatan: {adj.notes || '-'}
+                              </div>
+                            </td>
+                          </tr>
+                        ))
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </section>
+            </>
+          )}
         </div>
       )}
 

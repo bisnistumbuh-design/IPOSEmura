@@ -340,6 +340,36 @@ export interface StockTransferRecord {
   items: StockTransferItemRecord[];
 }
 
+export interface StockAdjustmentItemRecord {
+  id: string;
+  productId: string;
+  sku: string;
+  itemName: string;
+  location: StockLocation;
+  systemQty: number;
+  actualQty: number;
+  diffQty: number;
+  unitCost: number;
+  valueDelta: number;
+  reason: string;
+}
+
+export interface StockAdjustmentRecord {
+  id: string;
+  adjustmentNumber: string;
+  adjustmentDate: string;
+  location: StockLocation;
+  notes: string;
+  totalPlusQty: number;
+  totalMinusQty: number;
+  netValueDelta: number;
+  createdBy: string;
+  createdByUsername?: string;
+  createdByRole?: EmuraRole;
+  createdAt: string;
+  items: StockAdjustmentItemRecord[];
+}
+
 export type JournalRefType =
   | 'POS_SALE'
   | 'PURCHASE'
@@ -349,7 +379,8 @@ export type JournalRefType =
   | 'DEPOSIT_TOPUP'
   | 'INTERNAL_TRANSFER'
   | 'EXPENSE'
-  | 'CAPITAL';
+  | 'CAPITAL'
+  | 'STOCK_OPNAME';
 
 export interface JournalLineRecord {
   id: string;
@@ -523,6 +554,7 @@ export interface EmuraBackupPayload {
     salesTransactions: SalesTransactionRecord[];
     purchases: PurchaseRecord[];
     stockTransfers: StockTransferRecord[];
+    stockAdjustments?: StockAdjustmentRecord[];
     expenses: ExpenseRecord[];
     depositTopups: DepositTopupRecord[];
     customerPayments: CustomerPaymentRecord[];

@@ -26,6 +26,7 @@ const REF_TYPE_LABELS: Record<JournalRefType, string> = {
   INTERNAL_TRANSFER: 'Mutasi KAS',
   EXPENSE: 'Biaya Operasional',
   CAPITAL: 'Modal / Prive',
+  STOCK_OPNAME: 'Stok Opname',
 };
 
 const EXPENSE_TYPE_LABELS: Record<ExpenseCategoryType, string> = {
@@ -318,6 +319,7 @@ export function AkuntansiPage() {
                 <option value="INTERNAL_TRANSFER">Mutasi Internal KAS</option>
                 <option value="EXPENSE">Biaya Operasional &amp; Custom</option>
                 <option value="CAPITAL">Modal / Prive</option>
+                <option value="STOCK_OPNAME">Penyesuaian Stok (Stok Opname)</option>
               </select>
             </div>
           </div>

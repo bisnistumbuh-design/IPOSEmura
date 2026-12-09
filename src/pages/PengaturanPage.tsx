@@ -21,6 +21,7 @@ import {
   downloadMigration0011Sql,
   downloadMigration0012Sql,
   downloadMigration0013Sql,
+  downloadMigration0014Sql,
   SQL_MIGRATION_0008_CONTENT,
   SQL_MIGRATION_0008_FILENAME,
   SQL_MIGRATION_0009_CONTENT,
@@ -33,6 +34,8 @@ import {
   SQL_MIGRATION_0012_FILENAME,
   SQL_MIGRATION_0013_CONTENT,
   SQL_MIGRATION_0013_FILENAME,
+  SQL_MIGRATION_0014_CONTENT,
+  SQL_MIGRATION_0014_FILENAME,
 } from '../data/sqlMigrations';
 import type { EmuraBackupPayload, EmuraRole, ModuleId } from '../types/emura';
 import { downloadBackupJsonFile, parseAndValidateBackupJson } from '../utils/backupSerializer';
@@ -79,8 +82,8 @@ export function PengaturanPage({ initialTab = 'akses' }: { initialTab?: Pengatur
 
   // SQL Copy feedback
   const [selectedMigration, setSelectedMigration] = useState<
-    '0013' | '0012' | '0011' | '0010' | '0009' | '0008'
-  >('0013');
+    '0014' | '0013' | '0012' | '0011' | '0010' | '0009' | '0008'
+  >('0014');
   const [sqlCopied, setSqlCopied] = useState(false);
 
   if (!user || !canAccessModule('pengaturan')) {
@@ -166,7 +169,9 @@ export function PengaturanPage({ initialTab = 'akses' }: { initialTab?: Pengatur
   };
 
   const activeSqlFilename =
-    selectedMigration === '0013'
+    selectedMigration === '0014'
+      ? SQL_MIGRATION_0014_FILENAME
+      : selectedMigration === '0013'
       ? SQL_MIGRATION_0013_FILENAME
       : selectedMigration === '0012'
       ? SQL_MIGRATION_0012_FILENAME
@@ -178,7 +183,9 @@ export function PengaturanPage({ initialTab = 'akses' }: { initialTab?: Pengatur
       ? SQL_MIGRATION_0009_FILENAME
       : SQL_MIGRATION_0008_FILENAME;
   const activeSqlContent =
-    selectedMigration === '0013'
+    selectedMigration === '0014'
+      ? SQL_MIGRATION_0014_CONTENT
+      : selectedMigration === '0013'
       ? SQL_MIGRATION_0013_CONTENT
       : selectedMigration === '0012'
       ? SQL_MIGRATION_0012_CONTENT
@@ -191,7 +198,8 @@ export function PengaturanPage({ initialTab = 'akses' }: { initialTab?: Pengatur
       : SQL_MIGRATION_0008_CONTENT;
 
   const handleDownloadActiveSql = () => {
-    if (selectedMigration === '0013') downloadMigration0013Sql();
+    if (selectedMigration === '0014') downloadMigration0014Sql();
+    else if (selectedMigration === '0013') downloadMigration0013Sql();
     else if (selectedMigration === '0012') downloadMigration0012Sql();
     else if (selectedMigration === '0011') downloadMigration0011Sql();
     else if (selectedMigration === '0010') downloadMigration0010Sql();
@@ -213,7 +221,7 @@ export function PengaturanPage({ initialTab = 'akses' }: { initialTab?: Pengatur
     { id: 'akses', label: 'Ceklist Hak Akses' },
     { id: 'backup', label: 'Backup & Restore JSON' },
     { id: 'reset', label: 'Reset Data (2 Mode)' },
-    { id: 'sql', label: 'SQL Migrasi 0013' },
+    { id: 'sql', label: 'SQL Migrasi 0014' },
     { id: 'audit', label: 'Matriks & Audit' },
   ];
 
@@ -446,8 +454,12 @@ export function PengaturanPage({ initialTab = 'akses' }: { initialTab?: Pengatur
                   Migrasi Supabase: {activeSqlFilename}
                 </h2>
                 <p className="mt-0.5 text-xs text-slate-600">
-                  {selectedMigration === '0012'
-                    ? 'Terbaru (0012): Audit lengkap Mutasi Barang Gudang → Toko (kapan, berapa, stok sebelum/sesudah, dan akun pelaksana) serta penegakan penjualan fisik wajib dari Stok Toko saja.'
+                  {selectedMigration === '0014'
+                    ? 'Terbaru (0014): Fitur Penyesuaian Stok (Stok Opname) pada menu Mutasi Stok dengan pembaruan stok Gudang/Toko, integrasi Jurnal GL otomatis (5102 Beban Selisih / 4109 Pendapatan Selisih / 1301 Persediaan), Laba/Rugi & Neraca.'
+                    : selectedMigration === '0013'
+                    ? 'Migrasi 0013: Nama Saldo Deposit di POS (prioritas nama provider), RBAC Mutasi Gudang → Toko (semua level kecuali Kasir & Keuangan), dan Ketentuan Promo Umum vs Bersyarat.'
+                    : selectedMigration === '0012'
+                    ? 'Migrasi 0012: Audit lengkap Mutasi Barang Gudang → Toko (kapan, berapa, stok sebelum/sesudah, dan akun pelaksana) serta penegakan penjualan fisik wajib dari Stok Toko saja.'
                     : selectedMigration === '0011'
                     ? 'Hotfix (0011): Memperbaiki error "record v_customer is not assigned yet" pada transaksi Kasir POS Pelanggan UMUM / tanpa promo / tanpa voucher.'
                     : selectedMigration === '0010'
@@ -464,6 +476,20 @@ export function PengaturanPage({ initialTab = 'akses' }: { initialTab?: Pengatur
                 <button
                   type="button"
                   onClick={() => {
+                    setSelectedMigration('0014');
+                    setSqlCopied(false);
+                  }}
+                  className={`rounded-md px-2.5 py-1 ${
+                    selectedMigration === '0014'
+                      ? 'bg-[#0B5B43] text-white'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  0014 (Terbaru)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
                     setSelectedMigration('0013');
                     setSqlCopied(false);
                   }}
@@ -473,7 +499,7 @@ export function PengaturanPage({ initialTab = 'akses' }: { initialTab?: Pengatur
                       : 'text-slate-600 hover:text-slate-900'
                   }`}
                 >
-                  0013 (Terbaru)
+                  0013
                 </button>
                 <button
                   type="button"

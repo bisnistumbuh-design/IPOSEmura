@@ -42,6 +42,8 @@ import type {
   SaleLineItemRecord,
   SalesSummaryRecord,
   SalesTransactionRecord,
+  StockAdjustmentItemRecord,
+  StockAdjustmentRecord,
   StockLocation,
   StockTransferItemRecord,
   StockTransferRecord,
@@ -58,6 +60,7 @@ import {
   roundCurrency,
 } from '../utils/posCalculator';
 import {
+  aggregateAndValidateStockAdjustments,
   aggregateStockTransferItems,
   buildApPaymentJournalLines,
   buildCustomerPaymentJournalLines,
@@ -67,6 +70,7 @@ import {
   buildPosSaleJournalLines,
   buildPurchaseJournalLines,
   buildRewardRedemptionJournalLines,
+  buildStockAdjustmentJournalLines,
   calculatePurchaseSummary,
   computeWarrantyUntil,
   findCanonicalCategory,
@@ -317,6 +321,17 @@ export interface ExpenseInput {
   entryDate: string;
 }
 
+export interface StockAdjustmentInput {
+  adjustmentDate: string;
+  location: StockLocation;
+  notes?: string;
+  items: Array<{
+    productId: string;
+    actualQty: number;
+    reason?: string;
+  }>;
+}
+
 interface EmuraDataContextValue {
   productKinds: ProductKindRecord[];
   productCategories: ProductCategoryRecord[];
@@ -333,6 +348,7 @@ interface EmuraDataContextValue {
   salesTransactions: SalesTransactionRecord[];
   purchases: PurchaseRecord[];
   stockTransfers: StockTransferRecord[];
+  stockAdjustments: StockAdjustmentRecord[];
   customExpenseCategories: CustomExpenseCategory[];
   customerPayments: CustomerPaymentRecord[];
   rewardRedemptions: RewardRedemptionRecord[];
@@ -397,6 +413,7 @@ interface EmuraDataContextValue {
   submitPosSale: (input: PosSaleInput) => Promise<PosSaleResult>;
   submitPurchase: (input: PurchaseInput) => Promise<PurchaseResult>;
   submitStockTransfer: (input: StockTransferInput) => Promise<MutationResult>;
+  submitStockAdjustment: (input: StockAdjustmentInput) => Promise<MutationResult>;
   payPurchaseDebt: (purchaseId: string, cashAccountId: string) => Promise<MutationResult>;
   submitDepositTopup: (input: DepositTopupInput) => Promise<MutationResult>;
   submitInternalTransfer: (input: InternalTransferInput) => Promise<MutationResult>;
@@ -404,7 +421,10 @@ interface EmuraDataContextValue {
   submitExpense: (input: ExpenseInput) => Promise<MutationResult>;
   submitCustomerPayment: (input: CustomerPaymentInput) => Promise<MutationResult>;
   redeemCustomerReward: (input: RewardRedemptionInput) => Promise<MutationResult>;
-  importMasterBatch: (result: ParsedImportResult) => Promise<MutationResult>;
+  importMasterBatch: (
+    result: ParsedImportResult,
+    options?: { updateExisting?: boolean }
+  ) => Promise<MutationResult>;
   saveUserPermissionOverride: (
     userId: string,
     moduleAccess: Partial<Record<ModuleId, boolean>>,
@@ -459,6 +479,7 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
   const [salesTransactions, setSalesTransactions] = useState<SalesTransactionRecord[]>([]);
   const [purchases, setPurchases] = useState<PurchaseRecord[]>([]);
   const [stockTransfers, setStockTransfers] = useState<StockTransferRecord[]>([]);
+  const [stockAdjustments, setStockAdjustments] = useState<StockAdjustmentRecord[]>([]);
   const [customExpenseCategories, setCustomExpenseCategories] = useState<CustomExpenseCategory[]>(() =>
     isSupabaseConfigured ? [] : DEMO_CUSTOM_EXPENSE_CATEGORIES
   );
@@ -743,6 +764,8 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
         overrideRes,
         kindRes,
         promoRes,
+        adjRes,
+        adjItemsRes,
       ] = await Promise.all([
         supabaseClient.from('products').select('*').order('created_at', { ascending: false }),
         supabaseClient.from('categories').select('*').order('code'),
@@ -770,6 +793,8 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
         supabaseClient.from('user_permission_overrides').select('*'),
         supabaseClient.from('product_kinds').select('*').order('name'),
         supabaseClient.from('discount_codes').select('*').order('created_at', { ascending: false }),
+        supabaseClient.from('stock_adjustments').select('*').order('created_at', { ascending: false }),
+        supabaseClient.from('stock_adjustment_items').select('*').order('created_at', { ascending: true }),
       ]);
 
       const loadedDepositList: DepositAccount[] = (depRes.data ?? []).map((d) => ({
@@ -1083,12 +1108,15 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
         rewardRes.error ||
         overrideRes.error ||
         kindRes.error ||
-        promoRes.error
+        promoRes.error ||
+        adjRes.error
       ) {
         setSyncNotice(
-          kindRes.error || promoRes.error
-            ? 'Sebagian fitur terbaru (Jenis Produk Custom & Kode Diskon Promo) belum dimigrasi. Jalankan SQL Migrasi 0010_custom_jenis_deposit_pos_and_promo_codes.sql di Pengaturan.'
-            : 'Sebagian tabel/RPC terbaru belum dimigrasi di Supabase. Jalankan migrasi SQL terbaru melalui tab SQL Migrasi di Pengaturan.'
+          adjRes.error
+            ? 'Fitur Penyesuaian Stok (Stok Opname) belum dimigrasi di Supabase. Jalankan SQL Migrasi 0014_stock_opname_and_bulk_import_fixes.sql di Pengaturan.'
+            : kindRes.error || promoRes.error
+              ? 'Sebagian fitur terbaru (Jenis Produk Custom & Kode Diskon Promo) belum dimigrasi. Jalankan SQL Migrasi 0010_custom_jenis_deposit_pos_and_promo_codes.sql di Pengaturan.'
+              : 'Sebagian tabel/RPC terbaru belum dimigrasi di Supabase. Jalankan migrasi SQL terbaru melalui tab SQL Migrasi di Pengaturan.'
         );
       }
 
@@ -1294,6 +1322,57 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
                 | undefined,
               totalQty: Math.round(totalQtyComputed * 1000) / 1000,
               createdAt: tr.created_at,
+              items,
+            };
+          })
+        );
+      }
+
+      if (!adjRes.error && adjRes.data) {
+        const itemsByAdjId = new Map<string, StockAdjustmentItemRecord[]>();
+        for (const ai of adjItemsRes.data ?? []) {
+          const item: StockAdjustmentItemRecord = {
+            id: String(ai.id),
+            productId: String(ai.product_id),
+            sku: String(ai.sku),
+            itemName: String(ai.item_name),
+            location: (ai.location ?? 'TOKO') as StockLocation,
+            systemQty: Number(ai.system_qty ?? 0),
+            actualQty: Number(ai.actual_qty ?? 0),
+            diffQty: Number(ai.diff_qty ?? 0),
+            unitCost: Number(ai.unit_cost ?? 0),
+            valueDelta: Number(ai.value_delta ?? 0),
+            reason: ai.reason ? String(ai.reason) : '',
+          };
+          const arr = itemsByAdjId.get(ai.adjustment_id) ?? [];
+          arr.push(item);
+          itemsByAdjId.set(ai.adjustment_id, arr);
+        }
+        setStockAdjustments(
+          adjRes.data.map((adj) => {
+            const items = itemsByAdjId.get(adj.id) ?? [];
+            const actorProfile = userMap.get(adj.created_by);
+            const fallbackActorName =
+              adj.created_by === user.id ? user.fullName : actorProfile?.fullName ?? 'Pengguna';
+            return {
+              id: String(adj.id),
+              adjustmentNumber: String(adj.adjustment_number),
+              adjustmentDate: adj.adjustment_date ?? String(adj.created_at).slice(0, 10),
+              location: (adj.location ?? 'TOKO') as StockLocation,
+              notes: adj.notes ? String(adj.notes) : '',
+              totalPlusQty: Number(adj.total_plus_qty ?? 0),
+              totalMinusQty: Number(adj.total_minus_qty ?? 0),
+              netValueDelta: Number(adj.net_value_delta ?? 0),
+              createdBy: adj.created_by_name ? String(adj.created_by_name) : fallbackActorName,
+              createdByUsername: adj.created_by_username
+                ? String(adj.created_by_username)
+                : actorProfile?.username ?? (adj.created_by === user.id ? user.username : undefined),
+              createdByRole: (adj.created_by_role
+                ? String(adj.created_by_role)
+                : actorProfile?.role ?? (adj.created_by === user.id ? user.role : undefined)) as
+                | EmuraRole
+                | undefined,
+              createdAt: String(adj.created_at),
               items,
             };
           })
@@ -3071,6 +3150,7 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
       setSalesRows([]);
       setPurchases([]);
       setStockTransfers([]);
+      setStockAdjustments([]);
       setCustomerPayments([]);
       setRewardRedemptions([]);
       setDepositTopups([]);
@@ -3095,7 +3175,7 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
       appendLocalAudit(
         'Pengaturan',
         'RESET_TRANSACTIONS_ONLY',
-        'Menghapus seluruh riwayat transaksi, mutasi, biaya, dan jurnal dengan mempertahankan Master Data'
+        'Menghapus seluruh riwayat transaksi, mutasi, penyesuaian stok, biaya, dan jurnal dengan mempertahankan Master Data'
       );
       return {
         ok: true,
@@ -3107,7 +3187,7 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
     if (error) {
       return {
         ok: false,
-        message: `Gagal menghapus data transaksi: ${error.message}. Pastikan migrasi 0008 sudah dijalankan.`,
+        message: `Gagal menghapus data transaksi: ${error.message}. Pastikan migrasi terbaru sudah dijalankan.`,
       };
     }
     await refreshAll();
@@ -3141,6 +3221,7 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
       setSalesRows([]);
       setPurchases([]);
       setStockTransfers([]);
+      setStockAdjustments([]);
       setCustomerPayments([]);
       setRewardRedemptions([]);
       setJournalEntries([]);
@@ -3161,7 +3242,7 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
     if (error) {
       return {
         ok: false,
-        message: `Gagal mengosongkan keseluruhan data: ${error.message}. Pastikan migrasi 0010 sudah dijalankan di Supabase.`,
+        message: `Gagal mengosongkan keseluruhan data: ${error.message}. Pastikan migrasi 0014 sudah dijalankan di Supabase.`,
       };
     }
 
@@ -3179,6 +3260,7 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
     setSalesRows([]);
     setPurchases([]);
     setStockTransfers([]);
+    setStockAdjustments([]);
     setCustomerPayments([]);
     setRewardRedemptions([]);
     setJournalEntries([]);
@@ -4163,6 +4245,139 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
     };
   };
 
+  // --- PENYESUAIAN STOK / STOK OPNAME (GUDANG & TOKO + JURNAL OTOMATIS) ---
+  const submitStockAdjustment = async (input: StockAdjustmentInput): Promise<MutationResult> => {
+    if (!user || !canAccessModule('pembelian') || !canManageStockTransfer(user.role)) {
+      return {
+        ok: false,
+        message:
+          'Akses ditolak: fitur Penyesuaian Stok (Stok Opname) tersedia untuk semua level akun kecuali Kasir dan Keuangan.',
+      };
+    }
+
+    const agg = aggregateAndValidateStockAdjustments(input.location, input.items, products);
+    if (!agg.ok) {
+      return { ok: false, message: agg.message };
+    }
+    const resolved = agg.items;
+
+    const journal = buildStockAdjustmentJournalLines({
+      idPrefix: 'jr-opname',
+      location: input.location,
+      totalGainValue: agg.totalGainValue,
+      totalLossValue: agg.totalLossValue,
+    });
+
+    if (isDemoMode || !supabaseClient) {
+      const nowIso = new Date().toISOString();
+      const dateStr = input.adjustmentDate || nowIso.slice(0, 10);
+      const adjId = makeId('opn');
+      const adjustmentNumber = `OPN-${dateStr.replace(/-/g, '')}-${String(stockAdjustments.length + 1).padStart(3, '0')}`;
+
+      const adjItems: StockAdjustmentItemRecord[] = resolved.map((r, idx) => ({
+        id: `${adjId}-item-${idx + 1}`,
+        productId: r.product.id,
+        sku: r.product.sku,
+        itemName: r.product.name,
+        location: input.location,
+        systemQty: r.systemQty,
+        actualQty: r.actualQty,
+        diffQty: r.diffQty,
+        unitCost: r.unitCost,
+        valueDelta: r.valueDelta,
+        reason: r.reason,
+      }));
+
+      const adjustedById = new Map(resolved.map((r) => [r.product.id, r]));
+      setProducts((prev) =>
+        prev.map((p) => {
+          const adj = adjustedById.get(p.id);
+          if (!adj) return p;
+          return {
+            ...p,
+            stockGudang: adj.afterGudang,
+            stockToko: adj.afterToko,
+            stockQty: roundCurrency(adj.afterGudang + adj.afterToko),
+          };
+        })
+      );
+
+      setStockAdjustments((prev) => [
+        {
+          id: adjId,
+          adjustmentNumber,
+          adjustmentDate: dateStr,
+          location: input.location,
+          notes: input.notes?.trim() || '',
+          totalPlusQty: agg.totalPlusQty,
+          totalMinusQty: agg.totalMinusQty,
+          netValueDelta: agg.netValueDelta,
+          createdBy: user.fullName,
+          createdByUsername: user.username,
+          createdByRole: user.role,
+          createdAt: nowIso,
+          items: adjItems,
+        },
+        ...prev,
+      ]);
+
+      if (journal.lines.length > 0) {
+        setJournalEntries((prev) => [
+          {
+            id: makeId('je-opn'),
+            entryDate: dateStr,
+            referenceType: 'STOCK_OPNAME',
+            referenceId: adjId,
+            referenceNumber: adjustmentNumber,
+            description: `Penyesuaian Stok Opname ${input.location} (${adjItems.length} SKU: +${agg.totalPlusQty} / -${agg.totalMinusQty} unit)`,
+            totalDebit: journal.totalDebit,
+            totalCredit: journal.totalCredit,
+            lines: journal.lines,
+            createdBy: user.fullName,
+            createdAt: nowIso,
+          },
+          ...prev,
+        ]);
+      }
+
+      appendLocalAudit(
+        'Pembelian',
+        'STOCK_OPNAME',
+        `Stok Opname ${adjustmentNumber} [${input.location}]: ${adjItems.length} SKU (+${agg.totalPlusQty} / -${agg.totalMinusQty} unit, selisih nilai Rp${agg.netValueDelta.toLocaleString('id-ID')}) oleh ${user.fullName} (${user.role})`
+      );
+      return {
+        ok: true,
+        message: `Penyesuaian Stok ${adjustmentNumber} (${input.location}, ${adjItems.length} SKU: +${agg.totalPlusQty} / -${agg.totalMinusQty} unit) berhasil diposting ke Stok & Akuntansi.`,
+      };
+    }
+
+    const { data, error } = await supabaseClient.rpc('emura_post_stock_adjustment', {
+      p_adjustment_date: input.adjustmentDate || new Date().toISOString().slice(0, 10),
+      p_location: input.location,
+      p_notes: input.notes?.trim() || null,
+      p_items: resolved.map((r) => ({
+        product_id: r.product.id,
+        actual_qty: r.actualQty,
+        reason: r.reason,
+      })),
+    });
+    if (error) {
+      return {
+        ok: false,
+        message: `Gagal memposting Stok Opname: ${error.message}. Pastikan SQL Migrasi 0014 sudah dijalankan di Supabase.`,
+      };
+    }
+    const adjNo =
+      typeof data === 'object' && data !== null && 'adjustment_number' in data
+        ? String((data as Record<string, unknown>).adjustment_number)
+        : 'OPN';
+    await refreshAll();
+    return {
+      ok: true,
+      message: `Penyesuaian Stok ${adjNo} (${input.location}, ${resolved.length} SKU) berhasil disimpan dan tercatat di Jurnal Akuntansi.`,
+    };
+  };
+
   // --- PELUNASAN UTANG SUPPLIER (AP) ---
   const payPurchaseDebt = async (purchaseId: string, cashAccountId: string): Promise<MutationResult> => {
     const allowed =
@@ -4937,7 +5152,10 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
   };
 
   // --- IMPOR DATA MASSAL (.XLSX / .CSV) ---
-  const importMasterBatch = async (result: ParsedImportResult): Promise<MutationResult> => {
+  const importMasterBatch = async (
+    result: ParsedImportResult,
+    options?: { updateExisting?: boolean }
+  ): Promise<MutationResult> => {
     if (!user || !canAccessModule('master')) {
       return { ok: false, message: 'Akses ditolak untuk impor master data.' };
     }
@@ -4945,20 +5163,41 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
       return { ok: false, message: 'Tidak ada baris valid untuk diimpor.' };
     }
 
+    const updateExisting = Boolean(options?.updateExisting);
+    const useDemo = isDemoMode || !supabaseClient || !user.tenantId;
     let imported = 0;
+    let updated = 0;
     let skipped = 0;
+    let firstError: string | null = null;
+
+    const recordError = (msg: string) => {
+      if (!firstError) firstError = msg;
+      skipped += 1;
+    };
 
     if (result.entity === 'barang') {
-      const existingSkus = new Set(products.map((p) => p.sku.toUpperCase()));
+      const existingBySku = new Map(products.map((p) => [p.sku.toUpperCase(), p]));
       const createdList: ProductItem[] = [];
+      const updatedMap = new Map<string, ProductItem>();
       const newCategories: ProductCategoryRecord[] = [];
+      const categoryIdCache = new Map<string, string | null>();
+      const unitIdCache = new Map<string, string | null>();
+      const brandIdCache = new Map<string, string | null>();
+      const supplierIdCache = new Map<string, string | null>();
+      const storeId = useDemo ? null : await resolveDefaultStoreId();
+
+      if (!useDemo && !storeId) {
+        return { ok: false, message: 'Toko aktif tidak ditemukan untuk menyimpan impor barang.' };
+      }
+
       for (const rec of result.records) {
         const sku = rec.sku.trim().toUpperCase();
-        if (existingSkus.has(sku)) {
+        const existing = existingBySku.get(sku);
+        if (existing && !updateExisting) {
           skipped += 1;
           continue;
         }
-        existingSkus.add(sku);
+
         const allCats = [...productCategories, ...newCategories];
         const matchedCat = findCanonicalCategory(
           allCats,
@@ -4966,10 +5205,14 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
           rec.categoryName,
           rec.productType
         );
-        const catCode = matchedCat?.code ?? (normalizeCategoryCode(rec.categoryCode) || (rec.productType === 'SALDO_DIGITAL' ? 'SLD' : 'UMM'));
+        const catCode =
+          matchedCat?.code ??
+          (normalizeCategoryCode(rec.categoryCode) ||
+            (rec.productType === 'SALDO_DIGITAL' ? 'SLD' : 'UMM'));
         const catName = matchedCat?.name ?? (rec.categoryName.trim() || catCode);
         const recJenis = rec.jenisProduk?.trim() || undefined;
-        if (!matchedCat && (isDemoMode || !supabaseClient || !user.tenantId)) {
+
+        if (!matchedCat && useDemo) {
           newCategories.push({
             id: makeId('cat'),
             code: catCode,
@@ -4980,7 +5223,7 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
             isActive: true,
           });
         }
-        if (recJenis && (isDemoMode || !supabaseClient || !user.tenantId)) {
+        if (recJenis && useDemo) {
           registerLocalProductKind(recJenis, rec.productType);
         }
 
@@ -4990,180 +5233,596 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
                 ? depositAccounts.find(
                     (d) =>
                       d.code.toUpperCase() === rec.depositAccountName?.trim().toUpperCase() ||
-                      d.accountName.toLowerCase() === rec.depositAccountName?.trim().toLowerCase()
+                      d.accountName.toLowerCase() === rec.depositAccountName?.trim().toLowerCase() ||
+                      d.provider.toLowerCase() === rec.depositAccountName?.trim().toLowerCase()
                   )
                 : undefined) ?? depositAccounts.find((d) => d.isActive !== false)
             : undefined;
 
-        if (isDemoMode || !supabaseClient || !user.tenantId) {
-          createdList.push({
-            id: makeId('prd'),
-            ...rec,
-            sku,
-            jenisProduk: recJenis,
-            categoryCode: catCode,
-            categoryName: catName,
-            depositAccountId: matchedDeposit?.id ?? null,
-            depositAccountName: matchedDeposit?.accountName,
-            soldQty: 0,
-            soldRevenue: 0,
-          });
-          imported += 1;
+        const computedStocks = resolveProductStocks({
+          productType: rec.productType,
+          stockQty: rec.stockQty,
+          stockGudang: rec.stockGudang,
+          stockToko: rec.stockToko,
+        });
+
+        if (useDemo) {
+          if (existing) {
+            const nextProd: ProductItem = {
+              ...existing,
+              ...rec,
+              id: existing.id,
+              sku,
+              jenisProduk: recJenis,
+              categoryCode: catCode,
+              categoryName: catName,
+              depositAccountId:
+                rec.productType === 'SALDO_DIGITAL'
+                  ? matchedDeposit?.id ?? existing.depositAccountId ?? null
+                  : null,
+              depositAccountName:
+                rec.productType === 'SALDO_DIGITAL'
+                  ? matchedDeposit?.accountName ?? existing.depositAccountName
+                  : undefined,
+              stockGudang: computedStocks.stockGudang,
+              stockToko: computedStocks.stockToko,
+              stockQty: computedStocks.stockTotal,
+            };
+            existingBySku.set(sku, nextProd);
+            updatedMap.set(existing.id, nextProd);
+            updated += 1;
+          } else {
+            const nextProd: ProductItem = {
+              id: makeId('prd'),
+              ...rec,
+              sku,
+              jenisProduk: recJenis,
+              categoryCode: catCode,
+              categoryName: catName,
+              depositAccountId: matchedDeposit?.id ?? null,
+              depositAccountName: matchedDeposit?.accountName,
+              stockGudang: computedStocks.stockGudang,
+              stockToko: computedStocks.stockToko,
+              stockQty: computedStocks.stockTotal,
+              soldQty: 0,
+              soldRevenue: 0,
+            };
+            existingBySku.set(sku, nextProd);
+            createdList.push(nextProd);
+            imported += 1;
+          }
+          continue;
+        }
+
+        // Supabase fast cached path (tanpa refreshAll per baris)
+        const tenantId = user.tenantId!;
+        const catKey = `${catCode}::${catName}`;
+        let categoryId = categoryIdCache.get(catKey);
+        if (categoryId === undefined) {
+          categoryId = await ensureCategoryId(tenantId, catCode, catName, rec.productType, recJenis);
+          categoryIdCache.set(catKey, categoryId);
+        }
+
+        const unitKey = (rec.unitName || 'PCS').trim().toUpperCase();
+        let uomId = unitIdCache.get(unitKey);
+        if (uomId === undefined) {
+          uomId = await ensureUnitId(tenantId, rec.unitName || 'PCS');
+          unitIdCache.set(unitKey, uomId);
+        }
+
+        const brandKey = (rec.brandName || '').trim().toUpperCase();
+        let brandId: string | null = null;
+        if (brandKey && brandKey !== '-') {
+          const cached = brandIdCache.get(brandKey);
+          if (cached !== undefined) {
+            brandId = cached;
+          } else {
+            brandId = await ensureBrandId(tenantId, rec.brandName);
+            brandIdCache.set(brandKey, brandId);
+          }
+        }
+
+        const supKey = (rec.supplierName || '').trim().toUpperCase();
+        let supplierId: string | null = null;
+        if (supKey && supKey !== '-') {
+          const cached = supplierIdCache.get(supKey);
+          if (cached !== undefined) {
+            supplierId = cached;
+          } else {
+            supplierId = await ensureSupplierId(tenantId, rec.supplierName);
+            supplierIdCache.set(supKey, supplierId);
+          }
+        }
+
+        if (!categoryId || !uomId) {
+          recordError(`SKU ${sku}: referensi kategori/satuan tidak tersedia.`);
+          continue;
+        }
+
+        if (recJenis) {
+          await supabaseClient!
+            .from('product_kinds')
+            .upsert(
+              {
+                tenant_id: tenantId,
+                name: recJenis,
+                stock_mode: rec.productType,
+                is_active: true,
+                created_by: user.id,
+              },
+              { onConflict: 'tenant_id,name', ignoreDuplicates: true }
+            )
+            .then(() => undefined, () => undefined);
+        }
+
+        const cleanExpiry = rec.productType === 'SALDO_DIGITAL' ? null : rec.expiryDate || null;
+        const cleanWarranty =
+          rec.productType === 'SALDO_DIGITAL' ? 0 : rec.warrantyMonths ?? 0;
+
+        if (existing) {
+          const updatePayload = {
+            barcode: rec.barcode.trim() || null,
+            item_name: rec.name.trim(),
+            jenis_produk: recJenis ?? null,
+            product_type: rec.productType,
+            category_id: categoryId,
+            deposit_account_id:
+              rec.productType === 'SALDO_DIGITAL' ? matchedDeposit?.id ?? existing.depositAccountId ?? null : null,
+            brand_id: brandId,
+            supplier_id: supplierId,
+            uom_id: uomId,
+            purchase_price: rec.purchasePrice,
+            selling_price: rec.sellingPrice,
+            stock_gudang: computedStocks.stockGudang,
+            stock_toko: computedStocks.stockToko,
+            stock_qty: computedStocks.stockTotal,
+            minimum_stock: rec.minimumStock,
+            rack_location: rec.rackLocation.trim() || null,
+            expiry_date: cleanExpiry,
+            warranty_months: cleanWarranty,
+            is_active: rec.isActive,
+            updated_by: user.id,
+            updated_at: new Date().toISOString(),
+          };
+          let { error } = await supabaseClient!
+            .from('products')
+            .update(updatePayload)
+            .eq('item_id', existing.id);
+
+          if (
+            error &&
+            (error.message.includes('expiry_date') ||
+              error.message.includes('warranty_months') ||
+              error.message.includes('stock_gudang') ||
+              error.message.includes('stock_toko') ||
+              error.message.includes('deposit_account_id') ||
+              error.message.includes('jenis_produk'))
+          ) {
+            const {
+              expiry_date: _e,
+              warranty_months: _w,
+              stock_gudang: _sg,
+              stock_toko: _st,
+              deposit_account_id: _da,
+              jenis_produk: _jp,
+              ...legacyUpdate
+            } = updatePayload;
+            ({ error } = await supabaseClient!
+              .from('products')
+              .update(legacyUpdate)
+              .eq('item_id', existing.id));
+          }
+          if (error) recordError(`SKU ${sku}: ${error.message}`);
+          else updated += 1;
         } else {
-          const res = await addProduct({
+          const insertPayload = {
+            tenant_id: tenantId,
+            store_id: storeId!,
             sku,
-            barcode: rec.barcode,
-            name: rec.name,
-            jenisProduk: recJenis,
-            productType: rec.productType,
-            categoryCode: catCode,
-            categoryName: catName,
-            depositAccountId: matchedDeposit?.id ?? null,
-            depositAccountName: matchedDeposit?.accountName,
-            brandName: rec.brandName,
-            unitName: rec.unitName,
-            supplierName: rec.supplierName,
-            purchasePrice: rec.purchasePrice,
-            sellingPrice: rec.sellingPrice,
-            stockQty: rec.stockQty,
-            stockGudang: rec.stockGudang,
-            stockToko: rec.stockToko,
-            minimumStock: rec.minimumStock,
-            rackLocation: rec.rackLocation,
-            expiryDate: rec.expiryDate,
-            warrantyMonths: rec.warrantyMonths,
-            isActive: rec.isActive,
-          });
-          if (res.ok) imported += 1;
-          else skipped += 1;
+            barcode: rec.barcode.trim() || null,
+            item_name: rec.name.trim(),
+            jenis_produk: recJenis ?? null,
+            product_type: rec.productType,
+            category_id: categoryId,
+            deposit_account_id:
+              rec.productType === 'SALDO_DIGITAL' ? matchedDeposit?.id ?? null : null,
+            brand_id: brandId,
+            supplier_id: supplierId,
+            uom_id: uomId,
+            purchase_price: rec.purchasePrice,
+            selling_price: rec.sellingPrice,
+            stock_gudang: computedStocks.stockGudang,
+            stock_toko: computedStocks.stockToko,
+            stock_qty: computedStocks.stockTotal,
+            minimum_stock: rec.minimumStock,
+            rack_location: rec.rackLocation.trim() || null,
+            expiry_date: cleanExpiry,
+            warranty_months: cleanWarranty,
+            is_active: rec.isActive,
+            updated_by: user.id,
+          };
+
+          let { data, error } = await supabaseClient!
+            .from('products')
+            .insert(insertPayload)
+            .select('item_id')
+            .single();
+
+          if (
+            error &&
+            (error.message.includes('expiry_date') ||
+              error.message.includes('warranty_months') ||
+              error.message.includes('stock_gudang') ||
+              error.message.includes('stock_toko') ||
+              error.message.includes('deposit_account_id') ||
+              error.message.includes('jenis_produk'))
+          ) {
+            const {
+              expiry_date: _e,
+              warranty_months: _w,
+              stock_gudang: _sg,
+              stock_toko: _st,
+              deposit_account_id: _da,
+              jenis_produk: _jp,
+              ...legacyInsert
+            } = insertPayload;
+            ({ data, error } = await supabaseClient!
+              .from('products')
+              .insert(legacyInsert)
+              .select('item_id')
+              .single());
+          }
+          if (error || !data) recordError(`SKU ${sku}: ${error?.message ?? 'gagal simpan'}`);
+          else {
+            existingBySku.set(sku, {
+              ...rec,
+              id: data.item_id,
+              sku,
+              stockGudang: computedStocks.stockGudang,
+              stockToko: computedStocks.stockToko,
+              stockQty: computedStocks.stockTotal,
+              soldQty: 0,
+              soldRevenue: 0,
+            });
+            imported += 1;
+          }
         }
       }
+
       if (newCategories.length > 0) {
         setProductCategories((prev) => [...prev, ...newCategories]);
       }
-      if (createdList.length > 0) {
-        setProducts((prev) => [...createdList, ...prev]);
+      if (createdList.length > 0 || updatedMap.size > 0) {
+        setProducts((prev) => [
+          ...createdList,
+          ...prev.map((p) => updatedMap.get(p.id) ?? p),
+        ]);
       }
     } else if (result.entity === 'deposit') {
-      const existingCodes = new Set(depositAccounts.map((d) => d.code.toUpperCase()));
+      const existingByCode = new Map(depositAccounts.map((d) => [d.code.toUpperCase(), d]));
       const createdList: DepositAccount[] = [];
+      const updatedMap = new Map<string, DepositAccount>();
+
       for (const rec of result.records) {
         const code = rec.code.trim().toUpperCase();
-        if (existingCodes.has(code)) {
+        const existing = existingByCode.get(code);
+        if (existing && !updateExisting) {
           skipped += 1;
           continue;
         }
-        existingCodes.add(code);
-        if (isDemoMode || !supabaseClient || !user.tenantId) {
-          createdList.push({ id: makeId('dep'), ...rec, code });
-          imported += 1;
+        if (useDemo) {
+          if (existing) {
+            const nextDep: DepositAccount = { ...existing, ...rec, id: existing.id, code };
+            existingByCode.set(code, nextDep);
+            updatedMap.set(existing.id, nextDep);
+            updated += 1;
+          } else {
+            const nextDep: DepositAccount = { id: makeId('dep'), ...rec, code };
+            existingByCode.set(code, nextDep);
+            createdList.push(nextDep);
+            imported += 1;
+          }
+          continue;
+        }
+
+        if (existing) {
+          const { error } = await supabaseClient!
+            .from('deposit_accounts')
+            .update({
+              provider_name: rec.provider.trim() || rec.accountName.trim(),
+              account_name: rec.accountName.trim(),
+              current_balance: rec.balance,
+              is_active: rec.isActive ?? true,
+            })
+            .eq('id', existing.id);
+          if (error) recordError(`${code}: ${error.message}`);
+          else updated += 1;
         } else {
-          const res = await addDepositAccount({
-            code,
-            provider: rec.provider,
-            accountName: rec.accountName,
-            balance: rec.balance,
-            isActive: rec.isActive ?? true,
-          });
-          if (res.ok) imported += 1;
-          else skipped += 1;
+          const { data, error } = await supabaseClient!
+            .from('deposit_accounts')
+            .insert({
+              tenant_id: user.tenantId,
+              code,
+              provider_name: rec.provider.trim() || rec.accountName.trim(),
+              account_name: rec.accountName.trim(),
+              current_balance: rec.balance,
+              is_active: rec.isActive ?? true,
+            })
+            .select('id')
+            .single();
+          if (error || !data) recordError(`${code}: ${error?.message ?? 'gagal simpan'}`);
+          else {
+            existingByCode.set(code, { id: data.id, ...rec, code });
+            imported += 1;
+          }
         }
       }
-      if (createdList.length > 0) setDepositAccounts((prev) => [...createdList, ...prev]);
+      if (createdList.length > 0 || updatedMap.size > 0) {
+        setDepositAccounts((prev) => [
+          ...createdList,
+          ...prev.map((d) => updatedMap.get(d.id) ?? d),
+        ]);
+      }
     } else if (result.entity === 'kas') {
-      const existingCodes = new Set(cashAccounts.map((c) => c.code.toUpperCase()));
+      const existingByCode = new Map(cashAccounts.map((c) => [c.code.toUpperCase(), c]));
       const createdList: CashAccount[] = [];
+      const updatedMap = new Map<string, CashAccount>();
+
       for (const rec of result.records) {
         const code = rec.code.trim().toUpperCase();
-        if (existingCodes.has(code)) {
+        const existing = existingByCode.get(code);
+        if (existing && !updateExisting) {
           skipped += 1;
           continue;
         }
-        existingCodes.add(code);
-        if (isDemoMode || !supabaseClient || !user.tenantId) {
-          createdList.push({ id: makeId('kas'), ...rec, code });
-          imported += 1;
+        if (useDemo) {
+          if (existing) {
+            const nextKas: CashAccount = { ...existing, ...rec, id: existing.id, code };
+            existingByCode.set(code, nextKas);
+            updatedMap.set(existing.id, nextKas);
+            updated += 1;
+          } else {
+            const nextKas: CashAccount = { id: makeId('kas'), ...rec, code };
+            existingByCode.set(code, nextKas);
+            createdList.push(nextKas);
+            imported += 1;
+          }
+          continue;
+        }
+
+        if (existing) {
+          const { error } = await supabaseClient!
+            .from('cash_accounts')
+            .update({
+              name: rec.name.trim(),
+              account_type: rec.type,
+              current_balance: rec.balance,
+              is_active: rec.isActive ?? true,
+            })
+            .eq('id', existing.id);
+          if (error) recordError(`${code}: ${error.message}`);
+          else updated += 1;
         } else {
-          const res = await addCashAccount({
-            code,
-            name: rec.name,
-            type: rec.type,
-            balance: rec.balance,
-            isActive: rec.isActive ?? true,
-          });
-          if (res.ok) imported += 1;
-          else skipped += 1;
+          const { data, error } = await supabaseClient!
+            .from('cash_accounts')
+            .insert({
+              tenant_id: user.tenantId,
+              code,
+              name: rec.name.trim(),
+              account_type: rec.type,
+              current_balance: rec.balance,
+              is_active: rec.isActive ?? true,
+            })
+            .select('id')
+            .single();
+          if (error || !data) recordError(`${code}: ${error?.message ?? 'gagal simpan'}`);
+          else {
+            existingByCode.set(code, { id: data.id, ...rec, code });
+            imported += 1;
+          }
         }
       }
-      if (createdList.length > 0) setCashAccounts((prev) => [...createdList, ...prev]);
+      if (createdList.length > 0 || updatedMap.size > 0) {
+        setCashAccounts((prev) => [
+          ...createdList,
+          ...prev.map((c) => updatedMap.get(c.id) ?? c),
+        ]);
+      }
     } else if (result.entity === 'supplier') {
-      const existingCodes = new Set(suppliers.map((s) => s.code.toUpperCase()));
+      const existingByCode = new Map(suppliers.map((s) => [s.code.toUpperCase(), s]));
       const createdList: SupplierRecord[] = [];
+      const updatedMap = new Map<string, SupplierRecord>();
+
       for (const rec of result.records) {
         const code = rec.code.trim().toUpperCase();
-        if (existingCodes.has(code)) {
+        const existing = existingByCode.get(code);
+        if (existing && !updateExisting) {
           skipped += 1;
           continue;
         }
-        existingCodes.add(code);
-        if (isDemoMode || !supabaseClient || !user.tenantId) {
-          createdList.push({ id: makeId('sup'), ...rec, code });
-          imported += 1;
+        if (useDemo) {
+          if (existing) {
+            const nextSup: SupplierRecord = { ...existing, ...rec, id: existing.id, code };
+            existingByCode.set(code, nextSup);
+            updatedMap.set(existing.id, nextSup);
+            updated += 1;
+          } else {
+            const nextSup: SupplierRecord = { id: makeId('sup'), ...rec, code };
+            existingByCode.set(code, nextSup);
+            createdList.push(nextSup);
+            imported += 1;
+          }
+          continue;
+        }
+
+        if (existing) {
+          const { error } = await supabaseClient!
+            .from('suppliers')
+            .update({
+              name: rec.name.trim(),
+              phone: rec.phone.trim() || null,
+              address: rec.address.trim() || null,
+              payment_term_days: Math.max(0, Math.floor(rec.paymentTermDays)),
+              is_active: rec.isActive ?? true,
+            })
+            .eq('id', existing.id);
+          if (error) recordError(`${code}: ${error.message}`);
+          else updated += 1;
         } else {
-          const res = await addSupplier({ ...rec, code });
-          if (res.ok) imported += 1;
-          else skipped += 1;
+          const { data, error } = await supabaseClient!
+            .from('suppliers')
+            .insert({
+              tenant_id: user.tenantId,
+              code,
+              name: rec.name.trim(),
+              phone: rec.phone.trim() || null,
+              address: rec.address.trim() || null,
+              payment_term_days: Math.max(0, Math.floor(rec.paymentTermDays)),
+              is_active: rec.isActive ?? true,
+            })
+            .select('id')
+            .single();
+          if (error || !data) recordError(`${code}: ${error?.message ?? 'gagal simpan'}`);
+          else {
+            existingByCode.set(code, { id: data.id, ...rec, code });
+            imported += 1;
+          }
         }
       }
-      if (createdList.length > 0) setSuppliers((prev) => [...createdList, ...prev]);
+      if (createdList.length > 0 || updatedMap.size > 0) {
+        setSuppliers((prev) => [
+          ...createdList,
+          ...prev.map((s) => updatedMap.get(s.id) ?? s),
+        ]);
+      }
     } else if (result.entity === 'pelanggan') {
-      const existingCodes = new Set(customers.map((c) => c.code.toUpperCase()));
+      const existingByCode = new Map(customers.map((c) => [c.code.toUpperCase(), c]));
       const createdList: CustomerRecord[] = [];
+      const updatedMap = new Map<string, CustomerRecord>();
+
       for (const rec of result.records) {
         const code = rec.code.trim().toUpperCase();
-        if (existingCodes.has(code)) {
+        const existing = existingByCode.get(code);
+        if (existing && !updateExisting) {
           skipped += 1;
           continue;
         }
-        existingCodes.add(code);
-        if (isDemoMode || !supabaseClient || !user.tenantId) {
-          createdList.push({
-            id: makeId('cust'),
-            ...rec,
-            code,
-            invoiceCount: 0,
-            totalBilled: 0,
-            totalPaid: 0,
-          });
-          imported += 1;
+        if (useDemo) {
+          if (existing) {
+            const nextCust: CustomerRecord = {
+              ...existing,
+              ...rec,
+              id: existing.id,
+              code,
+            };
+            existingByCode.set(code, nextCust);
+            updatedMap.set(existing.id, nextCust);
+            updated += 1;
+          } else {
+            const nextCust: CustomerRecord = {
+              id: makeId('cust'),
+              ...rec,
+              code,
+              invoiceCount: 0,
+              totalBilled: 0,
+              totalPaid: 0,
+            };
+            existingByCode.set(code, nextCust);
+            createdList.push(nextCust);
+            imported += 1;
+          }
+          continue;
+        }
+
+        if (existing) {
+          const { error } = await supabaseClient!
+            .from('customers')
+            .update({
+              name: rec.name.trim(),
+              phone: rec.phone.trim() || null,
+              customer_level: rec.level,
+              custom_discount_percent: Math.min(50, Math.max(0, rec.customDiscountPercent)),
+              receivable_balance: Math.max(0, rec.receivableBalance),
+              points_balance: Math.max(0, Math.floor(rec.pointsBalance)),
+              consent_granted: rec.consentGranted,
+              is_active: rec.isActive ?? true,
+            })
+            .eq('id', existing.id);
+          if (error) recordError(`${code}: ${error.message}`);
+          else updated += 1;
         } else {
-          const res = await addCustomer({
-            code,
-            name: rec.name,
-            phone: rec.phone,
-            level: rec.level,
-            customDiscountPercent: rec.customDiscountPercent,
-            consentGranted: rec.consentGranted,
-            isActive: rec.isActive ?? true,
-          });
-          if (res.ok) imported += 1;
-          else skipped += 1;
+          const { data, error } = await supabaseClient!
+            .from('customers')
+            .insert({
+              tenant_id: user.tenantId,
+              code,
+              name: rec.name.trim(),
+              phone: rec.phone.trim() || null,
+              customer_level: rec.level,
+              custom_discount_percent: Math.min(50, Math.max(0, rec.customDiscountPercent)),
+              receivable_balance: Math.max(0, rec.receivableBalance),
+              points_balance: Math.max(0, Math.floor(rec.pointsBalance)),
+              consent_granted: rec.consentGranted,
+              is_active: rec.isActive ?? true,
+            })
+            .select('id')
+            .single();
+          if (error || !data) recordError(`${code}: ${error?.message ?? 'gagal simpan'}`);
+          else {
+            existingByCode.set(code, {
+              id: data.id,
+              ...rec,
+              code,
+              invoiceCount: 0,
+              totalBilled: 0,
+              totalPaid: 0,
+            });
+            imported += 1;
+          }
         }
       }
-      if (createdList.length > 0) setCustomers((prev) => [...createdList, ...prev]);
+      if (createdList.length > 0 || updatedMap.size > 0) {
+        setCustomers((prev) => [
+          ...createdList,
+          ...prev.map((c) => updatedMap.get(c.id) ?? c),
+        ]);
+      }
     }
 
-    if (isDemoMode || !supabaseClient) {
+    if (useDemo) {
       appendLocalAudit(
         'Master Data',
         'BULK_IMPORT',
-        `Impor ${result.entity}: ${imported} berhasil, ${skipped} dilewati`
+        `Impor ${result.entity}: ${imported} baru, ${updated} diperbarui, ${skipped} dilewati`
+      );
+    } else if (imported > 0 || updated > 0) {
+      await recordSupabaseAudit(
+        'Master Data',
+        'BULK_IMPORT',
+        result.entity,
+        user.tenantId!,
+        `Impor massal ${result.entity}: ${imported} baru, ${updated} diperbarui`,
+        { imported, updated, skipped }
+      );
+      await refreshAll();
+    }
+
+    const totalSaved = imported + updated;
+    const summaryParts: string[] = [];
+    if (imported > 0) summaryParts.push(`${imported} data baru ditambahkan`);
+    if (updated > 0) summaryParts.push(`${updated} data diperbarui`);
+    if (skipped > 0) {
+      summaryParts.push(
+        `${skipped} ${updateExisting ? 'baris gagal/dilewati' : 'duplikat/baris dilewati'}`
       );
     }
 
     return {
-      ok: imported > 0,
-      message: `Impor ${result.entity} selesai: ${imported} baris berhasil masuk${skipped > 0 ? `, ${skipped} duplikat/gagal dilewati` : ''}.`,
+      ok: totalSaved > 0,
+      message:
+        totalSaved > 0
+          ? `Impor ${result.entity} ke EMURA APP selesai: ${summaryParts.join(', ')}.${firstError ? ` Catatan: ${firstError}` : ''}`
+          : `Tidak ada data ${result.entity} yang masuk${firstError ? ` (${firstError})` : ' (semua Kode/SKU sudah terdaftar; centang opsi "Perbarui data jika Kode / SKU sudah terdaftar" bila ingin memperbarui).'}.`,
     };
   };
 
@@ -5254,6 +5913,7 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
         salesTransactions,
         purchases,
         stockTransfers,
+        stockAdjustments,
         expenses,
         depositTopups,
         customerPayments,
@@ -5277,6 +5937,7 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
     salesTransactions,
     purchases,
     stockTransfers,
+    stockAdjustments,
     expenses,
     depositTopups,
     customerPayments,
@@ -5343,6 +6004,7 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
       );
       setPurchases(d.purchases);
       setStockTransfers(d.stockTransfers);
+      setStockAdjustments(Array.isArray(d.stockAdjustments) ? d.stockAdjustments : []);
       setExpenses(d.expenses);
       setDepositTopups(d.depositTopups);
       setCustomerPayments(d.customerPayments);
@@ -5387,6 +6049,7 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
       salesTransactions,
       purchases,
       stockTransfers,
+      stockAdjustments,
       customExpenseCategories,
       customerPayments,
       rewardRedemptions,
@@ -5435,6 +6098,7 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
       submitPosSale,
       submitPurchase,
       submitStockTransfer,
+      submitStockAdjustment,
       payPurchaseDebt,
       submitDepositTopup,
       submitInternalTransfer,
@@ -5463,6 +6127,7 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
       salesTransactions,
       purchases,
       stockTransfers,
+      stockAdjustments,
       customExpenseCategories,
       customerPayments,
       rewardRedemptions,

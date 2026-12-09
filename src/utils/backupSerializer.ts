@@ -141,6 +141,16 @@ export function parseAndValidateBackupJson(
       };
     }
 
+    if (
+      parsed.data.stockAdjustments !== undefined &&
+      !Array.isArray(parsed.data.stockAdjustments)
+    ) {
+      return {
+        ok: false,
+        message: 'Bagian "stockAdjustments" pada file backup tidak valid.',
+      };
+    }
+
     const expectedChecksum = computeBackupChecksum(parsed.data as EmuraBackupPayload['data']);
     if (parsed.checksum && parsed.checksum !== expectedChecksum) {
       return {
