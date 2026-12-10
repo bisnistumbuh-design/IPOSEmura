@@ -43,6 +43,12 @@ export function AccessChecklistSection() {
     if (isModule) {
       const modId = key as ModuleId;
       if (selectedAccount.role === 'MASTER' && modId === 'pengaturan') return;
+      if (
+        modId === 'kekurangan_kasir' &&
+        (selectedAccount.role === 'KASIR' || selectedAccount.role === 'GUDANG')
+      ) {
+        return;
+      }
       setModuleState((prev) => ({
         ...prev,
         [modId]: !prev[modId],
@@ -196,20 +202,24 @@ export function AccessChecklistSection() {
                     : sensitiveFinanceAllowed;
                   const lockedMasterSettings =
                     selectedAccount.role === 'MASTER' && item.moduleId === 'pengaturan';
+                  const lockedShortageForRole =
+                    item.moduleId === 'kekurangan_kasir' &&
+                    (selectedAccount.role === 'KASIR' || selectedAccount.role === 'GUDANG');
+                  const isLocked = lockedMasterSettings || lockedShortageForRole;
 
                   return (
                     <label
                       key={item.key}
                       className={`flex items-start gap-3 rounded-lg border p-3 text-xs transition-colors ${
-                        checked
+                        checked && !lockedShortageForRole
                           ? 'border-emerald-200 bg-emerald-50/40'
                           : 'border-slate-200 bg-white'
-                      } ${canEditAcl && !lockedMasterSettings ? 'cursor-pointer hover:border-[#0B5B43]' : 'opacity-80'}`}
+                      } ${canEditAcl && !isLocked ? 'cursor-pointer hover:border-[#0B5B43]' : 'opacity-80'}`}
                     >
                       <input
                         type="checkbox"
-                        checked={checked}
-                        disabled={!canEditAcl || lockedMasterSettings}
+                        checked={lockedShortageForRole ? false : checked}
+                        disabled={!canEditAcl || isLocked}
                         onChange={() => handleToggleItem(item.key, item.isModule)}
                         className="mt-0.5 h-4 w-4 rounded border-slate-300 text-[#0B5B43] focus:ring-[#0B5B43]"
                       />
@@ -219,6 +229,11 @@ export function AccessChecklistSection() {
                           {lockedMasterSettings && (
                             <span className="ml-2 rounded bg-slate-200 px-1.5 py-0.5 text-[10px] font-semibold text-slate-700">
                               Terkunci untuk MASTER
+                            </span>
+                          )}
+                          {lockedShortageForRole && (
+                            <span className="ml-2 rounded bg-rose-100 px-1.5 py-0.5 text-[10px] font-semibold text-rose-800">
+                              Diblokir untuk Kasir &amp; Gudang
                             </span>
                           )}
                         </div>

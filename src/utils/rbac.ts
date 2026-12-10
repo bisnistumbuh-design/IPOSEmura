@@ -64,6 +64,20 @@ export const ACCESS_CHECKLIST_ITEMS: AccessChecklistItem[] = [
     moduleId: 'laporan',
   },
   {
+    key: 'rekap_harian',
+    label: 'Rekap Pendapatan Harian',
+    description: 'Rekap saldo akhir deposit, tunai fisik per jenis, pengeluaran KAS & balance laci kasir.',
+    isModule: true,
+    moduleId: 'rekap_harian',
+  },
+  {
+    key: 'kekurangan_kasir',
+    label: 'Laporan Kekurangan Kasir',
+    description: 'Rekap selisih kekurangan/kelebihan kasir per nama, bulanan & range tanggal (kecuali Kasir & Gudang).',
+    isModule: true,
+    moduleId: 'kekurangan_kasir',
+  },
+  {
     key: 'laporan_sensitif',
     label: 'Laporan Keuangan Sensitif (Neraca, Laba/Rugi, HPP, Buku Kas)',
     description: 'Melihat Laba/Rugi, Neraca, HPP modal barang, dan Buku Kas menyeluruh.',
@@ -135,6 +149,8 @@ export const ROLE_PERMISSION_MATRIX: Record<
     master: ['VIEW', 'CREATE', 'EDIT', 'APPROVE', 'EXPORT', 'ADMIN'],
     akuntansi: ['VIEW', 'CREATE', 'EDIT', 'APPROVE', 'VOID', 'EXPORT'],
     laporan: ['VIEW', 'EXPORT'],
+    rekap_harian: ['VIEW', 'CREATE', 'EXPORT'],
+    kekurangan_kasir: ['VIEW', 'EXPORT'],
     pelanggan: ['VIEW', 'CREATE', 'EDIT', 'APPROVE', 'EXPORT'],
     pengaturan: ['VIEW', 'CREATE', 'EDIT', 'APPROVE', 'ADMIN'],
   },
@@ -145,6 +161,8 @@ export const ROLE_PERMISSION_MATRIX: Record<
     master: ['VIEW', 'CREATE', 'EDIT', 'APPROVE', 'EXPORT'],
     akuntansi: ['VIEW', 'CREATE', 'APPROVE', 'EXPORT'],
     laporan: ['VIEW', 'EXPORT'],
+    rekap_harian: ['VIEW', 'CREATE', 'EXPORT'],
+    kekurangan_kasir: ['VIEW', 'EXPORT'],
     pelanggan: ['VIEW', 'CREATE', 'EDIT', 'APPROVE', 'EXPORT'],
     pengaturan: ['VIEW'],
   },
@@ -155,6 +173,8 @@ export const ROLE_PERMISSION_MATRIX: Record<
     master: ['VIEW', 'CREATE', 'EDIT', 'EXPORT'],
     akuntansi: [],
     laporan: ['VIEW', 'EXPORT'],
+    rekap_harian: ['VIEW', 'CREATE', 'EXPORT'],
+    kekurangan_kasir: ['VIEW', 'EXPORT'],
     pelanggan: ['VIEW', 'CREATE', 'EDIT'],
     pengaturan: [],
   },
@@ -165,6 +185,8 @@ export const ROLE_PERMISSION_MATRIX: Record<
     master: ['VIEW', 'CREATE', 'EDIT'],
     akuntansi: ['VIEW', 'CREATE', 'EDIT', 'APPROVE', 'EXPORT'],
     laporan: ['VIEW', 'EXPORT'],
+    rekap_harian: ['VIEW', 'CREATE', 'EXPORT'],
+    kekurangan_kasir: ['VIEW', 'EXPORT'],
     pelanggan: ['VIEW', 'EDIT', 'EXPORT'],
     pengaturan: [],
   },
@@ -175,6 +197,8 @@ export const ROLE_PERMISSION_MATRIX: Record<
     master: [],
     akuntansi: [],
     laporan: ['VIEW'],
+    rekap_harian: ['VIEW', 'CREATE'],
+    kekurangan_kasir: [],
     pelanggan: ['VIEW', 'CREATE'],
     pengaturan: [],
   },
@@ -185,6 +209,8 @@ export const ROLE_PERMISSION_MATRIX: Record<
     master: ['VIEW', 'CREATE', 'EDIT'],
     akuntansi: [],
     laporan: ['VIEW'],
+    rekap_harian: [],
+    kekurangan_kasir: [],
     pelanggan: [],
     pengaturan: [],
   },
@@ -202,6 +228,9 @@ export function resolveEffectiveModuleAccess(
 ): boolean {
   if (role === 'MASTER' && moduleId === 'pengaturan') {
     return true;
+  }
+  if (moduleId === 'kekurangan_kasir' && (role === 'KASIR' || role === 'GUDANG')) {
+    return false;
   }
   const explicit = override?.moduleAccess?.[moduleId];
   if (typeof explicit === 'boolean') {
@@ -273,6 +302,18 @@ export function canManageStockTransfer(role: EmuraRole): boolean {
   return role !== 'KASIR' && role !== 'KEUANGAN';
 }
 
+export function canViewCashierShortageReport(role: EmuraRole): boolean {
+  return role !== 'KASIR' && role !== 'GUDANG';
+}
+
 export function canResetMasterData(role: EmuraRole): boolean {
   return role === 'MASTER' || role === 'OWNER';
+}
+
+export function canDeletePosTransactions(role: EmuraRole): boolean {
+  return role === 'ADMIN';
+}
+
+export function canBackdatePosSale(role: EmuraRole): boolean {
+  return role === 'OWNER' || role === 'ADMIN' || role === 'MASTER';
 }

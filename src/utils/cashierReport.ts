@@ -61,20 +61,24 @@ export interface CashierReportResult {
   summary: CashierReportSummary;
 }
 
-function toLocalYmd(iso: string): string {
-  const dt = new Date(iso);
-  if (Number.isNaN(dt.getTime())) return iso.slice(0, 10);
-  const y = dt.getFullYear();
-  const m = String(dt.getMonth() + 1).padStart(2, '0');
-  const d = String(dt.getDate()).padStart(2, '0');
-  return `${y}-${m}-${d}`;
+import { getJakartaDateParts } from './posCalculator';
+
+function resolveSaleYmd(tx: Pick<SalesTransactionRecord, 'createdAt' | 'saleDate'>): string {
+  if (tx.saleDate && /^\d{4}-\d{2}-\d{2}$/.test(tx.saleDate)) {
+    return tx.saleDate;
+  }
+  const dt = new Date(tx.createdAt);
+  if (Number.isNaN(dt.getTime())) return tx.createdAt.slice(0, 10);
+  return getJakartaDateParts(dt).ymd;
 }
 
 export function describePaymentSummary(tx: SalesTransactionRecord): string {
   if (tx.paymentStatus === 'BELUM_DIBAYAR') return 'Piutang (Belum Dibayar)';
   const parts: string[] = [];
   if (tx.cashAllocated > 0) parts.push('Tunai');
-  if (tx.qrisAllocated > 0) parts.push('QRIS');
+  if (tx.qrisAllocated > 0) {
+    parts.push(tx.qrisAccountName ? `QRIS (${tx.qrisAccountName})` : 'QRIS');
+  }
   if (tx.transferAllocated > 0) {
     parts.push(tx.transferAccountName ? `Transfer (${tx.transferAccountName})` : 'Transfer');
   }
@@ -156,7 +160,7 @@ export function filterCashierTransactions(params: {
   const matchedInvoices = transactions
     .filter((tx) => {
       if (tx.paymentStatus === 'VOID') return false;
-      const ymd = toLocalYmd(tx.createdAt);
+      const ymd = resolveSaleYmd(tx);
       if (ymd < range.startDate || ymd > range.endDate) return false;
       if (effectiveCashierId !== 'ALL' && tx.cashierId !== effectiveCashierId) return false;
       if (itemTypeFilter !== 'ALL') {

@@ -13,6 +13,8 @@ export type ModuleId =
   | 'master'
   | 'akuntansi'
   | 'laporan'
+  | 'rekap_harian'
+  | 'kekurangan_kasir'
   | 'pelanggan'
   | 'pengaturan';
 
@@ -246,6 +248,7 @@ export interface SalesTransactionRecord {
   id: string;
   invoiceNumber: string;
   createdAt: string;
+  saleDate?: string;
   cashierId: string;
   cashierName: string;
   cashierUsername: string;
@@ -266,6 +269,10 @@ export interface SalesTransactionRecord {
   transferAllocated: number;
   receivableAmount: number;
   changeDue: number;
+  cashAccountId?: string | null;
+  qrisAccountId?: string | null;
+  qrisAccountName?: string;
+  transferAccountId?: string | null;
   transferAccountName: string;
   rewardRedemptionId?: string | null;
   rewardDiscountAmount?: number;
@@ -523,6 +530,57 @@ export interface CashLedgerEntry {
   createdBy: string;
 }
 
+export type RecapVarianceStatus = 'KURANG' | 'LEBIH' | 'PAS';
+
+export interface DailyRecapDepositLine {
+  depositAccountId: string;
+  code: string;
+  accountName: string;
+  provider: string;
+  closingBalance: number;
+}
+
+export interface DailyRecapPhysicalKindLine {
+  jenisProduk: string;
+  transactionCount: number;
+  totalQty: number;
+  cashAmount: number;
+}
+
+export interface DailyRecapExpenseLine {
+  expenseId: string;
+  expenseCode: string;
+  entryDate: string;
+  entryType: ExpenseCategoryType;
+  cashAccountId: string;
+  cashAccountName: string;
+  description: string;
+  amount: number;
+}
+
+export interface DailyCashierRecapRecord {
+  id: string;
+  recapNumber: string;
+  recapDate: string;
+  cashierId: string;
+  cashierName: string;
+  cashierUsername?: string;
+  cashierRole?: EmuraRole;
+  point1Total: number;
+  point2Total: number;
+  point3Total: number;
+  systemTargetTotal: number;
+  drawerCashAmount: number;
+  varianceAmount: number;
+  status: RecapVarianceStatus;
+  notes: string;
+  point1Details: DailyRecapDepositLine[];
+  point2Details: DailyRecapPhysicalKindLine[];
+  point3Details: DailyRecapExpenseLine[];
+  createdBy: string;
+  createdAt: string;
+}
+
 export type BackupFormatVersion = 'emura-backup-v2';
 
 export interface EmuraBackupPayload {
@@ -555,6 +613,7 @@ export interface EmuraBackupPayload {
     purchases: PurchaseRecord[];
     stockTransfers: StockTransferRecord[];
     stockAdjustments?: StockAdjustmentRecord[];
+    dailyCashierRecaps?: DailyCashierRecapRecord[];
     expenses: ExpenseRecord[];
     depositTopups: DepositTopupRecord[];
     customerPayments: CustomerPaymentRecord[];

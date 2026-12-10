@@ -5,6 +5,8 @@ import migration0011Raw from '../../supabase/migrations/0011_fix_pos_unassigned_
 import migration0012Raw from '../../supabase/migrations/0012_stock_transfer_audit_and_toko_enforcement.sql?raw';
 import migration0013Raw from '../../supabase/migrations/0013_deposit_name_transfer_rbac_promo_terms.sql?raw';
 import migration0014Raw from '../../supabase/migrations/0014_stock_opname_and_bulk_import_fixes.sql?raw';
+import migration0015Raw from '../../supabase/migrations/0015_daily_cashier_recaps.sql?raw';
+import migration0016Raw from '../../supabase/migrations/0016_pos_entry_date_payment_accounts_delete_and_clean_reset.sql?raw';
 
 export const SQL_MIGRATION_0008_FILENAME = '0008_v2_gudang_toko_custom_expense_ar_backup_acl.sql';
 export const SQL_MIGRATION_0008_CONTENT = migration0008Raw;
@@ -26,6 +28,13 @@ export const SQL_MIGRATION_0013_CONTENT = migration0013Raw;
 
 export const SQL_MIGRATION_0014_FILENAME = '0014_stock_opname_and_bulk_import_fixes.sql';
 export const SQL_MIGRATION_0014_CONTENT = migration0014Raw;
+
+export const SQL_MIGRATION_0015_FILENAME = '0015_daily_cashier_recaps.sql';
+export const SQL_MIGRATION_0015_CONTENT = migration0015Raw;
+
+export const SQL_MIGRATION_0016_FILENAME =
+  '0016_pos_entry_date_payment_accounts_delete_and_clean_reset.sql';
+export const SQL_MIGRATION_0016_CONTENT = migration0016Raw;
 
 function triggerSqlDownload(filename: string, content: string): void {
   const blob = new Blob([content], { type: 'application/sql;charset=utf-8' });
@@ -66,4 +75,12 @@ export function downloadMigration0013Sql(): void {
 
 export function downloadMigration0014Sql(): void {
   triggerSqlDownload(SQL_MIGRATION_0014_FILENAME, SQL_MIGRATION_0014_CONTENT);
+}
+
+export function downloadMigration0015Sql(): void {
+  triggerSqlDownload(SQL_MIGRATION_0015_FILENAME, SQL_MIGRATION_0015_CONTENT);
+}
+
+export function downloadMigration0016Sql(): void {
+  triggerSqlDownload(SQL_MIGRATION_0016_FILENAME, SQL_MIGRATION_0016_CONTENT);
 }

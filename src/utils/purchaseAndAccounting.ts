@@ -482,6 +482,7 @@ export function buildPosSaleJournalLines(params: {
   qrisAllocated: number;
   transferAllocated: number;
   receivableAmount: number;
+  qrisAccount?: Pick<CashAccount, 'code' | 'name' | 'type'> | null;
   transferAccount?: Pick<CashAccount, 'code' | 'name' | 'type'> | null;
   grandTotal: number;
   physicalCogs: number;
@@ -501,7 +502,7 @@ export function buildPosSaleJournalLines(params: {
   if (params.qrisAllocated > 0) {
     raw.push({
       accountCode: '1104',
-      accountName: 'QRIS Settlement Emura',
+      accountName: params.qrisAccount?.name || 'QRIS Settlement Emura',
       debit: params.qrisAllocated,
       credit: 0,
     });
@@ -893,12 +894,17 @@ export function buildCashLedgerReport(params: {
   const cashById = new Map(params.cashAccounts.map((a) => [a.id, a]));
   const tunaiAcc =
     params.cashAccounts.find((a) => a.type === 'TUNAI') ?? params.cashAccounts[0] ?? null;
-  const qrisAcc =
-    params.cashAccounts.find((a) => a.type === 'QRIS') ?? tunaiAcc;
+  const fallbackQrisAcc =
+    params.cashAccounts.find((a) => a.type === 'QRIS') ??
+    params.cashAccounts.find((a) => a.type === 'EWALLET') ??
+    tunaiAcc;
 
   for (const sale of params.sales) {
     if (sale.paymentStatus === 'VOID') continue;
-    const ymd = sale.createdAt.slice(0, 10);
+    const ymd =
+      sale.saleDate && /^\d{4}-\d{2}-\d{2}$/.test(sale.saleDate)
+        ? sale.saleDate
+        : sale.createdAt.slice(0, 10);
     if (sale.cashAllocated > 0 && tunaiAcc) {
       entries.push({
         id: `cl-sale-cash-${sale.id}`,
@@ -913,24 +919,36 @@ export function buildCashLedgerReport(params: {
         createdBy: sale.cashierName,
       });
     }
-    if (sale.qrisAllocated > 0 && qrisAcc) {
-      entries.push({
-        id: `cl-sale-qris-${sale.id}`,
-        entryDate: ymd,
-        referenceNumber: sale.invoiceNumber,
-        sourceType: 'POS_QRIS',
-        cashAccountId: qrisAcc.id,
-        cashAccountName: qrisAcc.name,
-        description: `Penjualan POS (${sale.customerName}) - QRIS`,
-        inflow: sale.qrisAllocated,
-        outflow: 0,
-        createdBy: sale.cashierName,
-      });
+    if (sale.qrisAllocated > 0) {
+      const qrisAcc =
+        (sale.qrisAccountId ? cashById.get(sale.qrisAccountId) : undefined) ??
+        (sale.qrisAccountName
+          ? params.cashAccounts.find((a) => a.name === sale.qrisAccountName)
+          : undefined) ??
+        fallbackQrisAcc;
+      if (qrisAcc) {
+        entries.push({
+          id: `cl-sale-qris-${sale.id}`,
+          entryDate: ymd,
+          referenceNumber: sale.invoiceNumber,
+          sourceType: 'POS_QRIS',
+          cashAccountId: qrisAcc.id,
+          cashAccountName: qrisAcc.name,
+          description: `Penjualan POS (${sale.customerName}) - QRIS`,
+          inflow: sale.qrisAllocated,
+          outflow: 0,
+          createdBy: sale.cashierName,
+        });
+      }
     }
     if (sale.transferAllocated > 0) {
       const trfAcc =
-        params.cashAccounts.find((a) => a.name === sale.transferAccountName) ??
+        (sale.transferAccountId ? cashById.get(sale.transferAccountId) : undefined) ??
+        (sale.transferAccountName
+          ? params.cashAccounts.find((a) => a.name === sale.transferAccountName)
+          : undefined) ??
         params.cashAccounts.find((a) => a.type === 'BANK') ??
+        params.cashAccounts.find((a) => a.type === 'EWALLET') ??
         tunaiAcc;
       if (trfAcc) {
         entries.push({

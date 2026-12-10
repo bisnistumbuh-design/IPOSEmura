@@ -37,10 +37,26 @@ import {
   parseAndValidateBackupJson,
 } from '../src/utils/backupSerializer';
 import {
+  canBackdatePosSale,
+  canDeletePosTransactions,
   canManageStockTransfer,
+  canViewCashierShortageReport,
   resolveEffectiveModuleAccess,
   resolveEffectiveSensitiveFinance,
 } from '../src/utils/rbac';
+import {
+  rollbackAllTransactionsForReset,
+  rollbackPosSalesBatch,
+} from '../src/utils/transactionReversal';
+import {
+  describePaymentSummary,
+  filterCashierTransactions,
+} from '../src/utils/cashierReport';
+import {
+  buildDailyCashierRecapComputation,
+  evaluateDailyCashierVariance,
+  filterAndSummarizeCashierRecaps,
+} from '../src/utils/dailyRecapCalculator';
 import {
   calculateCartSummary,
   findExactBarcodeOrSkuMatch,
@@ -52,7 +68,12 @@ import {
   getJakartaDateParts,
   resolvePromoCodeDiscount,
 } from '../src/utils/posCalculator';
-import type { CartItem, DiscountCodeRecord } from '../src/types/emura';
+import type {
+  CartItem,
+  DailyCashierRecapRecord,
+  DiscountCodeRecord,
+  SalesTransactionRecord,
+} from '../src/types/emura';
 import {
   DEMO_CASH_ACCOUNTS,
   DEMO_CUSTOMERS,
@@ -1529,6 +1550,1184 @@ test('Impor XLSX DEFLATE (>130KB sharedStrings) & 5 template resmi berjalan tanp
   assert.equal(legacyRes.records.length, 0);
   assert.equal(legacyRes.errors[0].includes('.xls'), true);
 });
+
+test('Rekap Pendapatan Harian: Poin 1 saldo deposit + rollback, Poin 2 uang tunai fisik per jenis, Poin 3 pengeluaran KAS, dan rumus selisih laci', () => {
+  const targetDate = '2026-12-08';
+
+  const deposits = [
+    { ...DEMO_DEPOSIT_ACCOUNTS[0], id: 'dep-a', code: 'DOM-A', provider: 'Telkomsel', accountName: 'Dompet Pulsa A', balance: 1_500_000, isActive: true },
+    { ...DEMO_DEPOSIT_ACCOUNTS[0], id: 'dep-b', code: 'DOM-B', provider: 'PLN', accountName: 'Token PLN', balance: 800_000, isActive: true },
+    { ...DEMO_DEPOSIT_ACCOUNTS[0], id: 'dep-off', code: 'DOM-OFF', provider: 'Nonaktif', accountName: 'Lama', balance: 999_000, isActive: false },
+  ];
+
+  const baseProd = DEMO_PRODUCTS[0];
+  const sampleProducts = [
+    { ...baseProd, id: 'p-1', sku: 'VCR-1', name: 'Voucher 10GB', jenisProduk: 'Voucher', productType: 'FISIK' as const },
+    { ...baseProd, id: 'p-2', sku: 'KBL-1', name: 'Kabel Data', jenisProduk: 'Aksesoris', productType: 'FISIK' as const },
+    { ...baseProd, id: 'p-3', sku: 'PLS-1', name: 'Pulsa 50K', jenisProduk: 'Saldo Digital', productType: 'SALDO_DIGITAL' as const },
+  ];
+
+  const sampleSales: SalesTransactionRecord[] = [
+    // Nota hari target: campuran Fisik Voucher (30k) + Aksesoris (70k) + Saldo Digital (50k) = 150k, dibayar Tunai 90k + QRIS 60k
+    // Porsi fisik = 100k / 150k * 90k = 60k -> Voucher = 18k, Aksesoris = 42k
+    {
+      id: 'sale-1',
+      invoiceNumber: 'INV-1',
+      createdAt: '2026-12-08T04:00:00.000Z', // 11:00 WIB
+      cashierId: 'kasir-1',
+      cashierName: 'Rina Kasir',
+      cashierUsername: 'rina',
+      cashierRole: 'KASIR',
+      customerId: null,
+      customerCode: 'UMUM',
+      customerName: 'UMUM',
+      customerLevel: 'BARU',
+      paymentStatus: 'LUNAS',
+      subtotal: 150_000,
+      discountTotal: 0,
+      grandTotal: 150_000,
+      cogsTotal: 110_000,
+      cashAllocated: 90_000,
+      qrisAllocated: 60_000,
+      transferAllocated: 0,
+      receivableAmount: 0,
+      changeDue: 0,
+      transferAccountName: '',
+      items: [
+        {
+          id: 'it-1',
+          productId: 'p-1',
+          sku: 'VCR-1',
+          itemName: 'Voucher 10GB',
+          productType: 'FISIK',
+          jenisProduk: 'Voucher',
+          purchasePrice: 12_000,
+          qty: 2,
+          unitPrice: 15_000,
+          lineTotal: 30_000,
+        },
+        {
+          id: 'it-2',
+          productId: 'p-2',
+          sku: 'KBL-1',
+          itemName: 'Kabel Data',
+          productType: 'FISIK',
+          jenisProduk: 'Aksesoris',
+          purchasePrice: 38_000,
+          qty: 1,
+          unitPrice: 70_000,
+          lineTotal: 70_000,
+        },
+        {
+          id: 'it-3',
+          productId: 'p-3',
+          sku: 'PLS-1',
+          itemName: 'Pulsa 50K',
+          productType: 'SALDO_DIGITAL',
+          depositAccountId: 'dep-a',
+          purchasePrice: 48_000,
+          qty: 1,
+          unitPrice: 50_000,
+          lineTotal: 50_000,
+        },
+      ],
+    },
+    // Nota hari target tapi bayar QRIS penuh (cashAllocated = 0) -> tidak masuk Poin 2
+    {
+      id: 'sale-qris',
+      invoiceNumber: 'INV-2',
+      createdAt: '2026-12-08T08:00:00.000Z',
+      cashierId: 'kasir-1',
+      cashierName: 'Rina Kasir',
+      cashierUsername: 'rina',
+      cashierRole: 'KASIR',
+      customerId: null,
+      customerCode: 'UMUM',
+      customerName: 'UMUM',
+      customerLevel: 'BARU',
+      paymentStatus: 'LUNAS',
+      subtotal: 50_000,
+      discountTotal: 0,
+      grandTotal: 50_000,
+      cogsTotal: 35_000,
+      cashAllocated: 0,
+      qrisAllocated: 50_000,
+      transferAllocated: 0,
+      receivableAmount: 0,
+      changeDue: 0,
+      transferAccountName: '',
+      items: [
+        {
+          id: 'it-4',
+          productId: 'p-1',
+          sku: 'VCR-1',
+          itemName: 'Voucher 10GB',
+          productType: 'FISIK',
+          jenisProduk: 'Voucher',
+          purchasePrice: 17_500,
+          qty: 2,
+          unitPrice: 25_000,
+          lineTotal: 50_000,
+        },
+      ],
+    },
+    // Penjualan Saldo Digital SETELAH targetDate (2026-12-09) memotong dep-a sebesar 100k -> harus di-rollback (+100k) ke saldo Poin 1 pada 2026-12-08
+    {
+      id: 'sale-next-day',
+      invoiceNumber: 'INV-3',
+      createdAt: '2026-12-09T03:00:00.000Z',
+      cashierId: 'kasir-1',
+      cashierName: 'Rina Kasir',
+      cashierUsername: 'rina',
+      cashierRole: 'KASIR',
+      customerId: null,
+      customerCode: 'UMUM',
+      customerName: 'UMUM',
+      customerLevel: 'BARU',
+      paymentStatus: 'LUNAS',
+      subtotal: 110_000,
+      discountTotal: 0,
+      grandTotal: 110_000,
+      cogsTotal: 100_000,
+      cashAllocated: 110_000,
+      qrisAllocated: 0,
+      transferAllocated: 0,
+      receivableAmount: 0,
+      changeDue: 0,
+      transferAccountName: '',
+      items: [
+        {
+          id: 'it-5',
+          productId: 'p-3',
+          sku: 'PLS-1',
+          itemName: 'Pulsa 100K',
+          productType: 'SALDO_DIGITAL',
+          depositAccountId: 'dep-a',
+          purchasePrice: 100_000,
+          qty: 1,
+          unitPrice: 110_000,
+          lineTotal: 110_000,
+        },
+      ],
+    },
+  ];
+
+  // Topup SETELAH targetDate ke dep-b sebesar 300k -> di-rollback (-300k) ke saldo Poin 1 pada 2026-12-08
+  const topups = [
+    {
+      id: 'tp-next',
+      topupNumber: 'TOP-9',
+      depositAccountId: 'dep-b',
+      depositAccountName: 'Token PLN',
+      cashAccountId: 'kas-tunai',
+      cashAccountName: 'Kas Laci',
+      nominal: 300_000,
+      adminFee: 0,
+      totalKasOut: 300_000,
+      notes: '',
+      createdBy: 'Owner',
+      createdAt: '2026-12-09T05:00:00.000Z',
+    },
+  ];
+
+  const cashAccounts = [
+    { id: 'kas-tunai', code: 'KAS-1', name: 'Kas Laci Toko', type: 'TUNAI' as const, balance: 500_000, isActive: true },
+    { id: 'kas-bank', code: 'BCA-1', name: 'Bank BCA', type: 'BANK' as const, balance: 2_000_000, isActive: true },
+  ];
+
+  const expenses = [
+    // Masuk Poin 3 (KAS TUNAI di tanggal sama, bukan MODAL)
+    {
+      id: 'ex-1',
+      expenseCode: 'BOP-01',
+      entryType: 'OPERASIONAL' as const,
+      description: 'Beli Kertas Struk',
+      cashAccountId: 'kas-tunai',
+      cashAccountName: 'Kas Laci Toko',
+      amount: 25_000,
+      entryDate: targetDate,
+      createdBy: 'Kasir',
+      createdAt: '2026-12-08T06:00:00.000Z',
+    },
+    // Tidak masuk Poin 3 (rekening BANK)
+    {
+      id: 'ex-bank',
+      expenseCode: 'BOP-02',
+      entryType: 'OPERASIONAL' as const,
+      description: 'Listrik via Transfer',
+      cashAccountId: 'kas-bank',
+      cashAccountName: 'Bank BCA',
+      amount: 150_000,
+      entryDate: targetDate,
+      createdBy: 'Keuangan',
+      createdAt: '2026-12-08T06:30:00.000Z',
+    },
+    // Tidak masuk Poin 3 (MODAL)
+    {
+      id: 'ex-modal',
+      expenseCode: 'MDL-01',
+      entryType: 'MODAL' as const,
+      description: 'Tambah Modal Laci',
+      cashAccountId: 'kas-tunai',
+      cashAccountName: 'Kas Laci Toko',
+      amount: 200_000,
+      entryDate: targetDate,
+      createdBy: 'Owner',
+      createdAt: '2026-12-08T01:00:00.000Z',
+    },
+  ];
+
+  const comp = buildDailyCashierRecapComputation({
+    recapDate: targetDate,
+    cashierId: 'kasir-1',
+    depositAccounts: deposits,
+    salesTransactions: sampleSales,
+    depositTopups: topups,
+    expenses,
+    cashAccounts,
+    products: sampleProducts,
+  });
+
+  // Poin 1: dep-a (1.5M + 100k rollback = 1.6M) + dep-b (800k - 300k rollback = 500k) = 2.1M (dep-off tidak aktif diabaikan)
+  assert.equal(comp.point1Details.length, 2);
+  assert.equal(comp.point1Total, 2_100_000);
+
+  // Poin 2: Total fisik tunai = 60.000 (Voucher 18.000 + Aksesoris 42.000)
+  assert.equal(comp.point2Total, 60_000);
+  const voucherLine = comp.point2Details.find((l) => l.jenisProduk === 'Voucher');
+  const aksLine = comp.point2Details.find((l) => l.jenisProduk === 'Aksesoris');
+  assert.equal(voucherLine?.cashAmount, 18_000);
+  assert.equal(aksLine?.cashAmount, 42_000);
+
+  // Poin 3: hanya pengeluaran KAS TUNAI non-MODAL = 25.000
+  assert.equal(comp.point3Details.length, 1);
+  assert.equal(comp.point3Total, 25_000);
+
+  // Total sistem = (2.100.000 + 60.000) - 25.000 = 2.135.000
+  assert.equal(comp.systemTargetTotal, 2_135_000);
+
+  // Uji rumus Selisih = ((Poin 1 + Poin 2) - Poin 3) - Uang di Laci
+  const kurangEval = evaluateDailyCashierVariance({
+    point1Total: comp.point1Total,
+    point2Total: comp.point2Total,
+    point3Total: comp.point3Total,
+    drawerCashAmount: 2_100_000,
+  });
+  assert.equal(kurangEval.status, 'KURANG');
+  assert.equal(kurangEval.isShortage, true);
+  assert.equal(kurangEval.varianceAmount, 35_000);
+
+  const lebihEval = evaluateDailyCashierVariance({
+    point1Total: comp.point1Total,
+    point2Total: comp.point2Total,
+    point3Total: comp.point3Total,
+    drawerCashAmount: 2_150_000,
+  });
+  assert.equal(lebihEval.status, 'LEBIH');
+  assert.equal(lebihEval.isShortage, false);
+  assert.equal(lebihEval.varianceAmount, -15_000);
+
+  const pasEval = evaluateDailyCashierVariance({
+    point1Total: comp.point1Total,
+    point2Total: comp.point2Total,
+    point3Total: comp.point3Total,
+    drawerCashAmount: 2_135_000,
+  });
+  assert.equal(pasEval.status, 'PAS');
+  assert.equal(pasEval.isShortage, false);
+  assert.equal(pasEval.varianceAmount, 0);
+});
+
+test('Laporan Kekurangan Kasir & RBAC: filter per hari/bulan/range/nama kasir, blokir KASIR & GUDANG, backup JSON, & SQL 0015', () => {
+  // RBAC: Rekap Harian tersedia bagi Kasir+; Kekurangan Kasir diblokir keras untuk KASIR & GUDANG
+  assert.equal(resolveEffectiveModuleAccess('KASIR', 'rekap_harian', null), true);
+  assert.equal(resolveEffectiveModuleAccess('GUDANG', 'rekap_harian', null), false);
+  assert.equal(resolveEffectiveModuleAccess('KASIR', 'kekurangan_kasir', null), false);
+  assert.equal(resolveEffectiveModuleAccess('GUDANG', 'kekurangan_kasir', null), false);
+  // Bahkan override manual tetap tidak bisa membobol kekurangan_kasir untuk KASIR/GUDANG
+  assert.equal(
+    resolveEffectiveModuleAccess('KASIR', 'kekurangan_kasir', {
+      userId: 'u-kasir',
+      moduleAccess: { kekurangan_kasir: true },
+      updatedAt: '',
+      updatedBy: 'Master',
+    }),
+    false
+  );
+  assert.equal(canViewCashierShortageReport('KASIR'), false);
+  assert.equal(canViewCashierShortageReport('GUDANG'), false);
+  assert.equal(canViewCashierShortageReport('KEUANGAN'), true);
+  assert.equal(canViewCashierShortageReport('ADMIN'), true);
+  assert.equal(canViewCashierShortageReport('OWNER'), true);
+  assert.equal(canViewCashierShortageReport('MASTER'), true);
+
+  const sampleRecaps: DailyCashierRecapRecord[] = [
+    {
+      id: 'rkp-1',
+      recapNumber: 'RKP-20261205-001',
+      recapDate: '2026-12-05',
+      cashierId: 'kasir-a',
+      cashierName: 'Rina Kasir',
+      cashierRole: 'KASIR',
+      point1Total: 1_000_000,
+      point2Total: 200_000,
+      point3Total: 50_000,
+      systemTargetTotal: 1_150_000,
+      drawerCashAmount: 1_120_000,
+      varianceAmount: 30_000,
+      status: 'KURANG',
+      notes: 'Kurang pecahan 30rb',
+      point1Details: [],
+      point2Details: [],
+      point3Details: [],
+      createdBy: 'Rina Kasir',
+      createdAt: '2026-12-05T13:00:00.000Z',
+    },
+    {
+      id: 'rkp-2',
+      recapNumber: 'RKP-20261208-001',
+      recapDate: '2026-12-08',
+      cashierId: 'kasir-a',
+      cashierName: 'Rina Kasir',
+      cashierRole: 'KASIR',
+      point1Total: 1_000_000,
+      point2Total: 100_000,
+      point3Total: 0,
+      systemTargetTotal: 1_100_000,
+      drawerCashAmount: 1_110_000,
+      varianceAmount: -10_000,
+      status: 'LEBIH',
+      notes: '',
+      point1Details: [],
+      point2Details: [],
+      point3Details: [],
+      createdBy: 'Rina Kasir',
+      createdAt: '2026-12-08T13:00:00.000Z',
+    },
+    {
+      id: 'rkp-3',
+      recapNumber: 'RKP-20261128-001',
+      recapDate: '2026-11-28',
+      cashierId: 'kasir-b',
+      cashierName: 'Budi Kasir',
+      cashierRole: 'KASIR',
+      point1Total: 500_000,
+      point2Total: 100_000,
+      point3Total: 20_000,
+      systemTargetTotal: 580_000,
+      drawerCashAmount: 550_000,
+      varianceAmount: 30_000,
+      status: 'KURANG',
+      notes: '',
+      point1Details: [],
+      point2Details: [],
+      point3Details: [],
+      createdBy: 'Budi Kasir',
+      createdAt: '2026-11-28T13:00:00.000Z',
+    },
+  ];
+
+  // Filter Bulanan 2026-12 -> 2 catatan milik Rina Kasir
+  const monthly = filterAndSummarizeCashierRecaps({
+    recaps: sampleRecaps,
+    period: 'bulanan',
+    dailyDate: '',
+    monthlyValue: '2026-12',
+    rangeStart: '',
+    rangeEnd: '',
+    cashierFilter: 'ALL',
+  });
+  assert.equal(monthly.records.length, 2);
+  assert.equal(monthly.byCashier.length, 1);
+  assert.equal(monthly.byCashier[0].cashierName, 'Rina Kasir');
+  assert.equal(monthly.byCashier[0].shortageCount, 1);
+  assert.equal(monthly.byCashier[0].totalShortageAmount, 30_000);
+  assert.equal(monthly.byCashier[0].totalSurplusAmount, 10_000);
+  assert.equal(monthly.totals.netVarianceAmount, 20_000);
+
+  // Filter Harian 2026-12-05
+  const daily = filterAndSummarizeCashierRecaps({
+    recaps: sampleRecaps,
+    period: 'harian',
+    dailyDate: '2026-12-05',
+    monthlyValue: '',
+    rangeStart: '',
+    rangeEnd: '',
+    cashierFilter: 'ALL',
+  });
+  assert.equal(daily.records.length, 1);
+  assert.equal(daily.records[0].status, 'KURANG');
+
+  // Filter Range Tanggal lintas bulan & nama kasir Budi Kasir
+  const rangeRes = filterAndSummarizeCashierRecaps({
+    recaps: sampleRecaps,
+    period: 'rentang',
+    dailyDate: '',
+    monthlyValue: '',
+    rangeStart: '2026-11-01',
+    rangeEnd: '2026-12-10',
+    cashierFilter: 'Budi Kasir',
+  });
+  assert.equal(rangeRes.records.length, 1);
+  assert.equal(rangeRes.byCashier[0].cashierName, 'Budi Kasir');
+  assert.equal(rangeRes.byCashier[0].totalShortageAmount, 30_000);
+
+  // Backup payload dengan dailyCashierRecaps lolos validasi
+  const backup = buildBackupPayload({
+    exportedBy: 'Master',
+    tenantName: 'EMURA',
+    data: {
+      products: DEMO_PRODUCTS,
+      cashAccounts: DEMO_CASH_ACCOUNTS,
+      depositAccounts: DEMO_DEPOSIT_ACCOUNTS,
+      suppliers: DEMO_SUPPLIERS,
+      customers: DEMO_CUSTOMERS,
+      discountRules: DEMO_DISCOUNT_RULES,
+      customExpenseCategories: DEMO_CUSTOM_EXPENSE_CATEGORIES,
+      salesTransactions: [],
+      purchases: [],
+      stockTransfers: [],
+      dailyCashierRecaps: sampleRecaps,
+      expenses: [],
+      depositTopups: [],
+      customerPayments: [],
+      rewardRedemptions: [],
+      journalEntries: [],
+      permissionOverrides: [],
+    },
+  });
+  const parsedBackup = parseAndValidateBackupJson(JSON.stringify(backup));
+  assert.equal(parsedBackup.ok, true);
+  if (parsedBackup.ok) {
+    assert.equal(parsedBackup.payload.data.dailyCashierRecaps?.length, 3);
+  }
+
+  // Verifikasi struktur SQL Migrasi 0015
+  const sql0015 = fs.readFileSync(
+    path.resolve(process.cwd(), 'supabase', 'migrations', '0015_daily_cashier_recaps.sql'),
+    'utf8'
+  );
+  assert.equal(sql0015.includes('CREATE TABLE IF NOT EXISTS public.daily_cashier_recaps'), true);
+  assert.equal(sql0015.includes('emura_save_daily_cashier_recap'), true);
+  assert.equal(sql0015.includes("p_module = 'kekurangan_kasir' AND v_role IN ('KASIR', 'GUDANG')"), true);
+  assert.equal(sql0015.includes('DELETE FROM public.daily_cashier_recaps WHERE tenant_id = v_tenant_id;'), true);
+});
+
+test('RBAC Admin Hapus POS per tanggal, Owner/Admin/Master backdate entry date, & integrasi rollback penuh', () => {
+  // 1. RBAC Hapus Transaksi POS per Tanggal hanya ADMIN
+  assert.equal(canDeletePosTransactions('ADMIN'), true);
+  assert.equal(canDeletePosTransactions('MASTER'), false);
+  assert.equal(canDeletePosTransactions('OWNER'), false);
+  assert.equal(canDeletePosTransactions('KEUANGAN'), false);
+  assert.equal(canDeletePosTransactions('KASIR'), false);
+  assert.equal(canDeletePosTransactions('GUDANG'), false);
+
+  // 2. RBAC Pilihan Tanggal Entry Sebelumnya khusus OWNER, ADMIN, MASTER
+  assert.equal(canBackdatePosSale('OWNER'), true);
+  assert.equal(canBackdatePosSale('ADMIN'), true);
+  assert.equal(canBackdatePosSale('MASTER'), true);
+  assert.equal(canBackdatePosSale('KEUANGAN'), false);
+  assert.equal(canBackdatePosSale('KASIR'), false);
+  assert.equal(canBackdatePosSale('GUDANG'), false);
+
+  // 3. Rollback hapus 1 nota POS campuran (Barang Fisik + Saldo Digital + Cash + QRIS + Transfer + Voucher + Poin)
+  const products = [
+    {
+      ...DEMO_PRODUCTS[0],
+      id: 'prod-1',
+      productType: 'FISIK' as const,
+      stockGudang: 20,
+      stockToko: 8,
+      stockQty: 28,
+      soldQty: 2,
+      soldRevenue: 40_000,
+      purchasePrice: 12_000,
+      sellingPrice: 20_000,
+    },
+  ];
+  const deposits = [
+    { ...DEMO_DEPOSIT_ACCOUNTS[0], id: 'dep-1', balance: 481_000 },
+  ];
+  const cashAccounts = [
+    { id: 'kas-tunai', code: 'KAS-1', name: 'Kas Laci', type: 'TUNAI' as const, balance: 1_020_000, isActive: true },
+    { id: 'kas-qris', code: 'QRS-1', name: 'QRIS Toko', type: 'QRIS' as const, balance: 230_000, isActive: true },
+    { id: 'kas-bca', code: 'BCA-1', name: 'Bank BCA', type: 'BANK' as const, balance: 3_015_000, isActive: true },
+  ];
+  const customers = [
+    {
+      ...DEMO_CUSTOMERS[1],
+      id: 'cust-1',
+      invoiceCount: 1,
+      totalBilled: 65_000,
+      totalPaid: 65_000,
+      receivableBalance: 0,
+      pointsBalance: 16,
+    },
+  ];
+  const rewardRedemptions = [
+    {
+      id: 'rw-1',
+      redemptionNumber: 'RWD-1',
+      redemptionDate: '2026-12-04',
+      customerId: 'cust-1',
+      customerName: 'Member',
+      rewardType: 'DISKON_TAGIHAN' as const,
+      pointsUsed: 5,
+      discountAmount: 5_000,
+      qty: 1,
+      voucherCode: 'VCR-1',
+      isUsed: true,
+      notes: '',
+      createdBy: 'Kasir',
+      createdAt: '2026-12-04T03:00:00.000Z',
+    },
+  ];
+  const saleToDelete: SalesTransactionRecord = {
+    id: 'sale-1',
+    invoiceNumber: 'INV-20261205-001',
+    saleDate: '2026-12-05',
+    customerId: 'cust-1',
+    customerCode: 'CUST-001',
+    customerName: 'Member',
+    customerLevel: 'VIP',
+    cashierId: 'kasir-1',
+    cashierName: 'Rina Kasir',
+    cashierUsername: 'rina',
+    cashierRole: 'KASIR',
+    subtotal: 70_000,
+    discountTotal: 5_000,
+    grandTotal: 65_000,
+    cogsTotal: 43_000,
+    cashAllocated: 20_000,
+    qrisAllocated: 30_000,
+    transferAllocated: 15_000,
+    cashAccountId: 'kas-tunai',
+    qrisAccountId: 'kas-qris',
+    qrisAccountName: 'QRIS Toko',
+    transferAccountId: 'kas-bca',
+    transferAccountName: 'Bank BCA',
+    receivableAmount: 0,
+    changeDue: 0,
+    paymentStatus: 'LUNAS',
+    rewardRedemptionId: 'rw-1',
+    rewardDiscountAmount: 5_000,
+    createdAt: '2026-12-05T05:00:00.000Z',
+    items: [
+      {
+        id: 'si-1',
+        productId: 'prod-1',
+        sku: 'SKU-1',
+        itemName: 'Kabel Data',
+        productType: 'FISIK',
+        qty: 2,
+        unitPrice: 20_000,
+        purchasePrice: 12_000,
+        lineTotal: 40_000,
+      },
+      {
+        id: 'si-2',
+        productId: '__DIRECT_DEPOSIT__',
+        sku: 'DEP-DIRECT',
+        itemName: 'Pulsa 20K',
+        productType: 'SALDO_DIGITAL',
+        depositAccountId: 'dep-1',
+        depositAccountName: 'Dompet Pulsa',
+        qty: 1,
+        unitPrice: 25_000,
+        purchasePrice: 19_000,
+        lineTotal: 25_000,
+      },
+    ],
+  };
+
+  const rollback = rollbackPosSalesBatch({
+    saleIdsToDelete: ['sale-1'],
+    salesTransactions: [saleToDelete],
+    salesRows: [
+      {
+        id: 'sale-1',
+        createdAt: '2026-12-05T05:00:00.000Z',
+        grandTotal: 65_000,
+        cogsTotal: 43_000,
+        cashierId: 'kasir-1',
+        cashierName: 'Rina Kasir',
+      },
+    ],
+    products,
+    depositAccounts: deposits,
+    cashAccounts,
+    customers,
+    rewardRedemptions,
+    journalEntries: [
+      {
+        id: 'j-pos-1',
+        referenceNumber: 'JRN-1',
+        entryDate: '2026-12-05',
+        referenceType: 'POS_SALE',
+        referenceId: 'sale-1',
+        description: 'POS',
+        totalDebit: 0,
+        totalCredit: 0,
+        createdBy: 'Kasir',
+        createdAt: '2026-12-05T05:00:00.000Z',
+        lines: [],
+      },
+      {
+        id: 'j-keep',
+        referenceNumber: 'JRN-2',
+        entryDate: '2026-12-05',
+        referenceType: 'EXPENSE',
+        referenceId: 'exp-1',
+        description: 'Listrik',
+        totalDebit: 0,
+        totalCredit: 0,
+        createdBy: 'Keuangan',
+        createdAt: '2026-12-05T06:00:00.000Z',
+        lines: [],
+      },
+    ],
+  });
+
+  assert.equal(rollback.deletedCount, 1);
+  assert.equal(rollback.salesTransactions.length, 0);
+  assert.equal(rollback.salesRows.length, 0);
+  assert.equal(rollback.products[0].stockToko, 10);
+  assert.equal(rollback.products[0].stockQty, 30);
+  assert.equal(rollback.products[0].soldQty, 0);
+  assert.equal(rollback.depositAccounts[0].balance, 500_000);
+  assert.equal(rollback.cashAccounts[0].balance, 1_000_000);
+  assert.equal(rollback.cashAccounts[1].balance, 200_000);
+  assert.equal(rollback.cashAccounts[2].balance, 3_000_000);
+  assert.equal(rollback.customers[0].invoiceCount, 0);
+  assert.equal(rollback.customers[0].pointsBalance, 10);
+  assert.equal(rollback.rewardRedemptions[0].isUsed, false);
+  assert.equal(rollback.journalEntries.length, 1);
+  assert.equal(rollback.journalEntries[0].id, 'j-keep');
+});
+
+test('HAPUS TRANSAKSI (Mode 1 Reset): mengembalikan Total Saldo KAS Konsolidasi, Saldo Digital, Stok & Poin ke saldo awal', () => {
+  // Saldo awal sebelum transaksi: Tunai 1.000.000, QRIS 200.000, Bank BCA 3.000.000 (Total KAS = 4.200.000), Deposit 500.000
+  // Setelah transaksi simulasi:
+  // - POS: Tunai +50k, QRIS +30k, Transfer BCA +20k, Deposit -45k, Toko -2 unit, Cust +10 poin
+  // - Purchase bayar 150k dari Bank BCA, +5 unit ke Gudang
+  // - Mutasi 3 unit Gudang -> Toko
+  // - Opname +1 unit Toko
+  // - Topup Deposit +200k ke dep-1, bayar 202.5k (admin 2.5k) dari Bank BCA + synthetic expense ADM-DEP-1
+  // - Biaya operasional 15k dari Kas Tunai
+  // - Tambah Modal 500k ke Kas Tunai
+  // - Transfer Internal 100k dari Kas Tunai -> Bank BCA
+  // - Terima Piutang 40k ke Kas Tunai (+4 poin)
+  // - Tukar Poin 5 poin + hadiah 1 unit Toko
+  const cashAccounts = [
+    { id: 'kas-tunai', code: 'KAS-1', name: 'Kas Laci', type: 'TUNAI' as const, balance: 1_475_000, isActive: true },
+    { id: 'kas-qris', code: 'QRS-1', name: 'QRIS Toko', type: 'QRIS' as const, balance: 230_000, isActive: true },
+    { id: 'kas-bca', code: 'BCA-1', name: 'Bank BCA', type: 'BANK' as const, balance: 2_767_500, isActive: true },
+  ];
+  const depositAccounts = [
+    { ...DEMO_DEPOSIT_ACCOUNTS[0], id: 'dep-1', balance: 655_000 },
+  ];
+  const products = [
+    {
+      ...DEMO_PRODUCTS[0],
+      id: 'prod-1',
+      productType: 'FISIK' as const,
+      stockGudang: 22,
+      stockToko: 11,
+      stockQty: 33,
+      soldQty: 2,
+      soldRevenue: 40_000,
+    },
+  ];
+  const customers = [
+    {
+      ...DEMO_CUSTOMERS[1],
+      id: 'cust-1',
+      invoiceCount: 3,
+      totalBilled: 200_000,
+      totalPaid: 140_000,
+      receivableBalance: 60_000,
+      pointsBalance: 14,
+    },
+  ];
+
+  const resetOut = rollbackAllTransactionsForReset({
+    cashAccounts,
+    depositAccounts,
+    products,
+    customers,
+    salesTransactions: [
+      {
+        id: 's1',
+        invoiceNumber: 'INV-1',
+        saleDate: '2026-12-08',
+        customerId: 'cust-1',
+        customerCode: 'CUST-001',
+        customerName: 'Member',
+        customerLevel: 'VIP',
+        cashierId: 'u1',
+        cashierName: 'Kasir',
+        cashierUsername: 'kasir',
+        cashierRole: 'KASIR',
+        subtotal: 100_000,
+        discountTotal: 0,
+        grandTotal: 100_000,
+        cogsTotal: 65_000,
+        cashAllocated: 50_000,
+        qrisAllocated: 30_000,
+        transferAllocated: 20_000,
+        cashAccountId: 'kas-tunai',
+        qrisAccountId: 'kas-qris',
+        transferAccountId: 'kas-bca',
+        transferAccountName: 'Bank BCA',
+        receivableAmount: 0,
+        changeDue: 0,
+        paymentStatus: 'LUNAS',
+        createdAt: '2026-12-08T05:00:00.000Z',
+        items: [
+          {
+            id: 'si1',
+            productId: 'prod-1',
+            sku: 'SKU-1',
+            itemName: 'Produk',
+            productType: 'FISIK',
+            qty: 2,
+            unitPrice: 20_000,
+            purchasePrice: 10_000,
+            lineTotal: 40_000,
+          },
+          {
+            id: 'si2',
+            productId: '__DIRECT_DEPOSIT__',
+            sku: 'DEP',
+            itemName: 'Pulsa',
+            productType: 'SALDO_DIGITAL',
+            depositAccountId: 'dep-1',
+            qty: 1,
+            unitPrice: 60_000,
+            purchasePrice: 45_000,
+            lineTotal: 60_000,
+          },
+        ],
+      },
+    ],
+    purchases: [
+      {
+        id: 'po1',
+        invoiceNumber: 'PO-1',
+        supplierInvoiceNo: 'SUP-1',
+        purchaseDate: '2026-12-08',
+        supplierId: 'sup-1',
+        supplierName: 'Supp',
+        targetLocation: 'GUDANG',
+        paymentMethod: 'TUNAI_KAS',
+        cashAccountName: 'Bank BCA',
+        subtotal: 150_000,
+        otherCost: 0,
+        grandTotal: 150_000,
+        paidAmount: 150_000,
+        remainingDebt: 0,
+        cashAccountId: 'kas-bca',
+        paymentStatus: 'LUNAS',
+        notes: '',
+        createdBy: 'Admin',
+        createdAt: '2026-12-08T02:00:00.000Z',
+        items: [
+          {
+            id: 'poi1',
+            productId: 'prod-1',
+            sku: 'SKU-1',
+            itemName: 'Produk',
+            categoryCode: 'UMM',
+            qty: 5,
+            unitCost: 30_000,
+            lineTotal: 150_000,
+          },
+        ],
+      },
+    ],
+    stockTransfers: [
+      {
+        id: 'tr1',
+        transferNumber: 'MUT-1',
+        transferDate: '2026-12-08',
+        fromLocation: 'GUDANG',
+        toLocation: 'TOKO',
+        totalQty: 3,
+        notes: '',
+        createdBy: 'Admin',
+        createdAt: '2026-12-08T03:00:00.000Z',
+        items: [
+          {
+            id: 'tri1',
+            productId: 'prod-1',
+            sku: 'SKU-1',
+            itemName: 'Produk',
+            qty: 3,
+          },
+        ],
+      },
+    ],
+    stockAdjustments: [
+      {
+        id: 'adj1',
+        adjustmentNumber: 'OPN-1',
+        adjustmentDate: '2026-12-08',
+        location: 'TOKO',
+        totalPlusQty: 1,
+        totalMinusQty: 0,
+        netValueDelta: 10_000,
+        notes: '',
+        createdBy: 'Admin',
+        createdAt: '2026-12-08T04:00:00.000Z',
+        items: [
+          {
+            id: 'adji1',
+            productId: 'prod-1',
+            sku: 'SKU-1',
+            itemName: 'Produk',
+            location: 'TOKO',
+            systemQty: 10,
+            actualQty: 11,
+            diffQty: 1,
+            unitCost: 10_000,
+            valueDelta: 10_000,
+            reason: 'Lebih',
+          },
+        ],
+      },
+    ],
+    depositTopups: [
+      {
+        id: 'tp1',
+        topupNumber: 'DEP-1',
+        depositAccountId: 'dep-1',
+        depositAccountName: 'Dompet',
+        cashAccountId: 'kas-bca',
+        cashAccountName: 'Bank BCA',
+        nominal: 200_000,
+        adminFee: 2_500,
+        totalKasOut: 202_500,
+        notes: '',
+        createdBy: 'Owner',
+        createdAt: '2026-12-08T01:00:00.000Z',
+      },
+    ],
+    expenses: [
+      {
+        id: 'ex-adm',
+        expenseCode: 'ADM-DEP-1',
+        entryType: 'ADMIN_BANK',
+        description: 'Biaya Admin Topup',
+        cashAccountId: 'kas-bca',
+        cashAccountName: 'Bank BCA',
+        amount: 2_500,
+        entryDate: '2026-12-08',
+        createdBy: 'Owner',
+        createdAt: '2026-12-08T01:00:00.000Z',
+      },
+      {
+        id: 'ex-op',
+        expenseCode: 'BOP-1',
+        entryType: 'OPERASIONAL',
+        description: 'Kertas',
+        cashAccountId: 'kas-tunai',
+        cashAccountName: 'Kas Laci',
+        amount: 15_000,
+        entryDate: '2026-12-08',
+        createdBy: 'Kasir',
+        createdAt: '2026-12-08T06:00:00.000Z',
+      },
+      {
+        id: 'ex-mod',
+        expenseCode: 'MDL-1',
+        entryType: 'MODAL',
+        description: 'Tambah Modal',
+        cashAccountId: 'kas-tunai',
+        cashAccountName: 'Kas Laci',
+        amount: 500_000,
+        entryDate: '2026-12-08',
+        createdBy: 'Owner',
+        createdAt: '2026-12-08T00:30:00.000Z',
+      },
+    ],
+    customerPayments: [
+      {
+        id: 'cp1',
+        paymentNumber: 'PAY-1',
+        customerId: 'cust-1',
+        customerName: 'Member',
+        cashAccountId: 'kas-tunai',
+        cashAccountName: 'Kas Laci',
+        amount: 40_000,
+        pointsEarned: 4,
+        paymentDate: '2026-12-08',
+        notes: '',
+        createdBy: 'Kasir',
+        createdAt: '2026-12-08T07:00:00.000Z',
+      },
+    ],
+    rewardRedemptions: [
+      {
+        id: 'rw1',
+        redemptionNumber: 'RWD-1',
+        redemptionDate: '2026-12-08',
+        customerId: 'cust-1',
+        customerName: 'Member',
+        rewardType: 'HADIAH_BARANG',
+        pointsUsed: 5,
+        discountAmount: 0,
+        productId: 'prod-1',
+        productName: 'Produk',
+        qty: 1,
+        isUsed: true,
+        notes: '',
+        createdBy: 'Kasir',
+        createdAt: '2026-12-08T08:00:00.000Z',
+      },
+    ],
+    journalEntries: [
+      {
+        id: 'j-int',
+        referenceNumber: 'JRN-INT',
+        entryDate: '2026-12-08',
+        referenceType: 'INTERNAL_TRANSFER',
+        referenceId: 'trf-1',
+        description: 'Setor ke Bank',
+        totalDebit: 100_000,
+        totalCredit: 100_000,
+        createdBy: 'Owner',
+        createdAt: '2026-12-08T09:00:00.000Z',
+        lines: [
+          { id: 'jl-1', accountCode: '1102', accountName: 'Bank BCA', debit: 100_000, credit: 0 },
+          { id: 'jl-2', accountCode: '1101', accountName: 'Kas Laci', debit: 0, credit: 100_000 },
+        ],
+      },
+    ],
+  });
+
+  // Semua saldo kembali ke awal sebelum transaksi!
+  assert.equal(resetOut.cashAccounts[0].balance, 1_000_000);
+  assert.equal(resetOut.cashAccounts[1].balance, 200_000);
+  assert.equal(resetOut.cashAccounts[2].balance, 3_000_000);
+  const consolidatedKasAfter = resetOut.cashAccounts.reduce((s, a) => s + a.balance, 0);
+  assert.equal(consolidatedKasAfter, 4_200_000);
+  assert.equal(resetOut.depositAccounts[0].balance, 500_000);
+  assert.equal(resetOut.products[0].stockGudang, 20);
+  assert.equal(resetOut.products[0].stockToko, 10);
+  assert.equal(resetOut.products[0].soldQty, 0);
+  assert.equal(resetOut.customers[0].receivableBalance, 0);
+  assert.equal(resetOut.customers[0].pointsBalance, 5);
+});
+
+test('Kasir POS Tanggal Entry Backdate, Tujuan Akun QRIS & Transfer, & SQL Migrasi 0016', () => {
+  const qrisAcc = {
+    id: 'kas-qris',
+    code: 'QRS-1',
+    name: 'QRIS Midtrans Toko',
+    type: 'QRIS' as const,
+    balance: 0,
+    isActive: true,
+  };
+  const bcaAcc = {
+    id: 'kas-bca',
+    code: 'BCA-1',
+    name: 'Bank BCA Utama',
+    type: 'BANK' as const,
+    balance: 0,
+    isActive: true,
+  };
+  const backdatedSale: SalesTransactionRecord = {
+    id: 's-back',
+    invoiceNumber: 'INV-20261203-009',
+    saleDate: '2026-12-03',
+    customerId: null,
+    customerCode: 'UMUM',
+    customerName: 'UMUM',
+    customerLevel: 'BARU',
+    cashierId: 'owner-1',
+    cashierName: 'Owner',
+    cashierUsername: 'owner',
+    cashierRole: 'OWNER',
+    subtotal: 100_000,
+    discountTotal: 0,
+    grandTotal: 100_000,
+    cogsTotal: 70_000,
+    cashAllocated: 25_000,
+    qrisAllocated: 35_000,
+    transferAllocated: 40_000,
+    cashAccountId: 'kas-tunai',
+    qrisAccountId: qrisAcc.id,
+    qrisAccountName: qrisAcc.name,
+    transferAccountId: bcaAcc.id,
+    transferAccountName: bcaAcc.name,
+    receivableAmount: 0,
+    changeDue: 0,
+    paymentStatus: 'LUNAS',
+    createdAt: '2026-12-09T07:00:00.000Z',
+    items: [
+      {
+        id: 'it-1',
+        productId: 'p1',
+        sku: 'SKU-1',
+        itemName: 'Barang',
+        productType: 'FISIK',
+        qty: 1,
+        unitPrice: 100_000,
+        purchasePrice: 70_000,
+        lineTotal: 100_000,
+      },
+    ],
+  };
+
+  // Ringkasan pembayaran menampilkan tujuan akun QRIS dan Transfer
+  assert.equal(
+    describePaymentSummary(backdatedSale),
+    'Tunai + QRIS (QRIS Midtrans Toko) + Transfer (Bank BCA Utama)'
+  );
+
+  // Filter laporan kasir mengikuti saleDate ('2026-12-03') meskipun createdAt ('2026-12-09')
+  const matchDec03 = filterCashierTransactions({
+    transactions: [backdatedSale],
+    range: {
+      period: 'harian',
+      daysCount: 1,
+      startDate: '2026-12-03',
+      endDate: '2026-12-03',
+      displayLabel: '03 Des 2026',
+      isValid: true,
+    },
+    requestedCashierId: 'ALL',
+    itemTypeFilter: 'ALL',
+    currentUser: null,
+  });
+  assert.equal(matchDec03.summary.invoiceCount, 1);
+
+  const matchDec09 = filterCashierTransactions({
+    transactions: [backdatedSale],
+    range: {
+      period: 'harian',
+      daysCount: 1,
+      startDate: '2026-12-09',
+      endDate: '2026-12-09',
+      displayLabel: '09 Des 2026',
+      isValid: true,
+    },
+    requestedCashierId: 'ALL',
+    itemTypeFilter: 'ALL',
+    currentUser: null,
+  });
+  assert.equal(matchDec09.summary.invoiceCount, 0);
+
+  // Jurnal & Buku Kas mengarah ke akun QRIS Midtrans Toko & tanggal entry backdate
+  const journalRes = buildPosSaleJournalLines({
+    idPrefix: 'j-back',
+    cashAllocated: backdatedSale.cashAllocated,
+    qrisAllocated: backdatedSale.qrisAllocated,
+    transferAllocated: backdatedSale.transferAllocated,
+    receivableAmount: backdatedSale.receivableAmount,
+    qrisAccount: qrisAcc,
+    transferAccount: bcaAcc,
+    grandTotal: backdatedSale.grandTotal,
+    physicalCogs: 70_000,
+    digitalCogs: 0,
+  });
+  assert.equal(journalRes.isBalanced, true);
+  assert.equal(
+    journalRes.lines.some((l) => l.accountName === 'QRIS Midtrans Toko' && l.debit === 35_000),
+    true
+  );
+  assert.equal(
+    journalRes.lines.some((l) => l.accountName === 'Bank BCA Utama' && l.debit === 40_000),
+    true
+  );
+
+  const qrisLedger = buildCashLedgerReport({
+    cashAccounts: [
+      { id: 'kas-tunai', code: 'KAS-1', name: 'Kas Laci', type: 'TUNAI', balance: 0, isActive: true },
+      qrisAcc,
+      bcaAcc,
+    ],
+    sales: [backdatedSale],
+    purchases: [],
+    expenses: [],
+    depositTopups: [],
+    customerPayments: [],
+    journals: [],
+    cashAccountFilterId: qrisAcc.id,
+  });
+  assert.equal(qrisLedger.length, 1);
+  assert.equal(qrisLedger[0].entryDate, '2026-12-03');
+  assert.equal(qrisLedger[0].inflow, 35_000);
+  assert.equal(qrisLedger[0].cashAccountName, 'QRIS Midtrans Toko');
+
+  // Evaluasi Kode Promo mengikuti referenceDate backdate
+  const promoDec01To05: DiscountCodeRecord = {
+    id: 'prm-date',
+    code: 'DESEMBER5',
+    name: 'Promo Awal Bulan',
+    promoMode: 'BERSYARAT',
+    discountType: 'PERCENT',
+    discountValue: 10,
+    minSpend: 50_000,
+    maxDiscountAmount: 20_000,
+    targetScope: 'PHYSICAL_ONLY',
+    targetProductIds: [],
+    customerScope: 'ALL_CUSTOMERS',
+    scheduleScope: 'DATE_RANGE',
+    allowedDays: [],
+    startDate: '2026-12-01',
+    endDate: '2026-12-05',
+    isActive: true,
+  };
+  const cartSample: CartItem[] = [
+    {
+      lineId: 'l1',
+      product: { ...DEMO_PRODUCTS[0], productType: 'FISIK', sellingPrice: 100_000 },
+      qty: 1,
+      discountPerUnit: 0,
+    },
+  ];
+  const validOnDec03 = resolvePromoCodeDiscount({
+    codeInput: 'DESEMBER5',
+    promoCodes: [promoDec01To05],
+    items: cartSample,
+    referenceDate: new Date('2026-12-03T12:00:00+07:00'),
+  });
+  assert.equal(validOnDec03.valid, true);
+  assert.equal(validOnDec03.discountAmount, 10_000);
+
+  const expiredOnDec09 = resolvePromoCodeDiscount({
+    codeInput: 'DESEMBER5',
+    promoCodes: [promoDec01To05],
+    items: cartSample,
+    referenceDate: new Date('2026-12-09T12:00:00+07:00'),
+  });
+  assert.equal(expiredOnDec09.valid, false);
+
+  // Verifikasi SQL Migrasi 0016
+  const sql0016 = fs.readFileSync(
+    path.resolve(
+      process.cwd(),
+      'supabase',
+      'migrations',
+      '0016_pos_entry_date_payment_accounts_delete_and_clean_reset.sql'
+    ),
+    'utf8'
+  );
+  assert.equal(sql0016.includes('ADD COLUMN IF NOT EXISTS sale_date DATE'), true);
+  assert.equal(sql0016.includes('ADD COLUMN IF NOT EXISTS qris_account_id UUID'), true);
+  assert.equal(sql0016.includes('emura_list_pos_payment_accounts'), true);
+  assert.equal(sql0016.includes('p_sale_date DATE DEFAULT NULL'), true);
+  assert.equal(sql0016.includes('p_qris_account_id UUID DEFAULT NULL'), true);
+  assert.equal(sql0016.includes("NOT IN ('OWNER', 'ADMIN', 'MASTER')"), true);
+  assert.equal(sql0016.includes('emura_delete_pos_sales('), true);
+  assert.equal(sql0016.includes('emura_delete_pos_sales_by_date('), true);
+  assert.equal(sql0016.includes("COALESCE(v_role::TEXT, '') <> 'ADMIN'"), true);
+  assert.equal(sql0016.includes('emura_reset_transactions_only()'), true);
+  assert.equal(sql0016.includes('UPDATE public.cash_accounts'), true);
+  assert.equal(sql0016.includes('UPDATE public.deposit_accounts'), true);
+});
+
 
 
 

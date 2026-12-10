@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Calendar,
   CheckCircle2,
   Minus,
   Plus,
@@ -22,6 +23,7 @@ import type {
   ProductType,
   SalesTransactionRecord,
 } from '../types/emura';
+import { describePaymentSummary } from '../utils/cashierReport';
 import { formatJakartaDateTime, formatNumberId, formatRupiah } from '../utils/formatters';
 import {
   calculateCartSummary,
@@ -30,6 +32,7 @@ import {
   findPosProductsByQuery,
   formatPromoTermsSummary,
   getCartLinePurchasePrice,
+  getJakartaDateParts,
   normalizePromoCode,
   resolveCustomerDiscount,
   resolvePromoCodeDiscount,
@@ -41,6 +44,8 @@ import {
   resolveProductStocks,
 } from '../utils/purchaseAndAccounting';
 import {
+  canBackdatePosSale,
+  canDeletePosTransactions,
   canManageCustomersAndDiscounts,
   canManageStockTransfer,
   canPerformAction,
@@ -116,9 +121,16 @@ export function PosPage() {
   const [promoCodeInput, setPromoCodeInput] = useState<string>('');
   const [appliedPromoCode, setAppliedPromoCode] = useState<string>('');
 
+  const todayYmd = getJakartaDateParts().ymd;
+  const allowBackdate = user ? canBackdatePosSale(user.role) : false;
+
+  const [entryDate, setEntryDate] = useState<string>(() => getJakartaDateParts().ymd);
+  const effectiveEntryDate = allowBackdate ? entryDate : todayYmd;
+
   const [payMode, setPayMode] = useState<SimplePayMode>('TUNAI');
   const [cashTendered, setCashTendered] = useState('0');
   const [qrisAmount, setQrisAmount] = useState('0');
+  const [qrisAccountId, setQrisAccountId] = useState('');
   const [transferAmount, setTransferAmount] = useState('0');
   const [transferAccountId, setTransferAccountId] = useState('');
 
@@ -139,13 +151,33 @@ export function PosPage() {
     () => new Map(depositAccounts.map((d) => [d.id, d])),
     [depositAccounts]
   );
-  const bankOrEwalletAccounts = useMemo(
-    () =>
-      cashAccounts.filter(
-        (a) => a.isActive !== false && (a.type === 'BANK' || a.type === 'EWALLET')
-      ),
-    [cashAccounts]
-  );
+  const qrisDestinationAccounts = useMemo(() => {
+    const rank: Record<string, number> = { QRIS: 0, EWALLET: 1, BANK: 2 };
+    return cashAccounts
+      .filter(
+        (a) =>
+          a.isActive !== false &&
+          (a.type === 'QRIS' || a.type === 'EWALLET' || a.type === 'BANK')
+      )
+      .sort((a, b) => (rank[a.type] ?? 9) - (rank[b.type] ?? 9));
+  }, [cashAccounts]);
+  const bankOrEwalletAccounts = useMemo(() => {
+    const rank: Record<string, number> = { BANK: 0, EWALLET: 1, QRIS: 2 };
+    const preferred = cashAccounts.filter(
+      (a) => a.isActive !== false && (a.type === 'BANK' || a.type === 'EWALLET')
+    );
+    const pool =
+      preferred.length > 0
+        ? preferred
+        : cashAccounts.filter((a) => a.isActive !== false && a.type === 'QRIS');
+    return [...pool].sort((a, b) => (rank[a.type] ?? 9) - (rank[b.type] ?? 9));
+  }, [cashAccounts]);
+
+  useEffect(() => {
+    if (!allowBackdate) {
+      setEntryDate(todayYmd);
+    }
+  }, [allowBackdate, todayYmd]);
 
   useEffect(() => {
     if (!pendingFocusRowId) return;
@@ -168,6 +200,17 @@ export function PosPage() {
       if (umum) setSelectedCustomerId(umum.id);
     }
   }, [customers, selectedCustomerId]);
+
+  useEffect(() => {
+    if (!qrisAccountId && qrisDestinationAccounts.length > 0) {
+      setQrisAccountId(qrisDestinationAccounts[0].id);
+    } else if (
+      qrisAccountId &&
+      !qrisDestinationAccounts.some((a) => a.id === qrisAccountId)
+    ) {
+      setQrisAccountId(qrisDestinationAccounts[0]?.id ?? '');
+    }
+  }, [qrisDestinationAccounts, qrisAccountId]);
 
   useEffect(() => {
     if (!transferAccountId && bankOrEwalletAccounts.length > 0) {
@@ -402,13 +445,18 @@ export function PosPage() {
 
   const promoEvaluation = useMemo(() => {
     if (!appliedPromoCode.trim()) return null;
+    const referenceDate =
+      effectiveEntryDate !== todayYmd
+        ? new Date(`${effectiveEntryDate}T12:00:00+07:00`)
+        : new Date();
     return resolvePromoCodeDiscount({
       codeInput: appliedPromoCode,
       promoCodes: discountCodes,
       items: resolvedCart,
       customer: selectedCustomer ?? null,
+      referenceDate,
     });
-  }, [appliedPromoCode, discountCodes, resolvedCart, selectedCustomer]);
+  }, [appliedPromoCode, discountCodes, resolvedCart, selectedCustomer, effectiveEntryDate, todayYmd]);
 
   const promoDiscountAmount =
     promoEvaluation && promoEvaluation.valid
@@ -462,6 +510,7 @@ export function PosPage() {
     currentUserOverride?.moduleAccess?.pos === true || canPerformAction(user.role, 'pos', 'CREATE');
   const canUseStockTransfer = canManageStockTransfer(user.role);
   const canManagePromo = canManageCustomersAndDiscounts(user.role);
+  const canDeleteByDate = canDeletePosTransactions(user.role);
   const unpaidAllowed = Boolean(selectedCustomer && selectedCustomer.code !== 'UMUM');
 
   const handleSelectPayMode = (nextMode: SimplePayMode) => {
@@ -788,6 +837,27 @@ export function PosPage() {
       });
       return;
     }
+    if (effectiveEntryDate > todayYmd) {
+      setFeedback({
+        ok: false,
+        text: 'Tanggal entry transaksi tidak boleh melebihi hari ini.',
+      });
+      return;
+    }
+    if (!isUnpaidMode && paymentBreakdown.qrisAllocated > 0 && !qrisAccountId) {
+      setFeedback({
+        ok: false,
+        text: 'Akun tujuan QRIS belum tersedia atau belum dipilih. Pastikan akun QRIS/E-Wallet/Bank aktif di Master KAS.',
+      });
+      return;
+    }
+    if (!isUnpaidMode && paymentBreakdown.transferAllocated > 0 && !transferAccountId) {
+      setFeedback({
+        ok: false,
+        text: 'Rekening tujuan Transfer belum tersedia atau belum dipilih. Pastikan rekening Bank/E-Wallet aktif di Master KAS.',
+      });
+      return;
+    }
 
     setIsSubmitting(true);
     setFeedback(null);
@@ -807,10 +877,12 @@ export function PosPage() {
           customPurchasePrice: line.customPurchasePrice,
           customSellingPrice: line.customSellingPrice,
         })),
+        saleDate: effectiveEntryDate,
         isUnpaidMode,
         cashTendered: Number(cashTendered) || 0,
         qrisAmount: Number(qrisAmount) || 0,
         transferAmount: Number(transferAmount) || 0,
+        qrisAccountId: qrisAccountId || null,
         transferAccountId: transferAccountId || null,
         rewardRedemptionId: selectedVoucher?.id ?? null,
         promoCode:
@@ -849,17 +921,33 @@ export function PosPage() {
           <p className="mt-0.5 text-xs text-slate-500">
             Kasir: <strong className="text-slate-800">{user.fullName}</strong> ·{' '}
             <span className="font-mono tabular-nums">{cartSummary.lineCount} item aktif</span>
+            {effectiveEntryDate !== todayYmd && (
+              <span className="ml-2 inline-flex items-center rounded bg-amber-100 px-2 py-0.5 font-mono text-[11px] font-semibold text-amber-900">
+                Tanggal Entry: {effectiveEntryDate}
+              </span>
+            )}
           </p>
         </div>
-        {resolvedCart.length > 0 && (
-          <button
-            type="button"
-            onClick={handleResetCartAndPay}
-            className="h-9 rounded-lg border border-rose-200 bg-rose-50 px-3.5 text-xs font-semibold text-rose-700 hover:bg-rose-100 whitespace-nowrap"
-          >
-            Kosongkan Nota
-          </button>
-        )}
+        <div className="flex flex-wrap items-center gap-2">
+          {canDeleteByDate && canAccessModule('laporan') && (
+            <Link
+              to="/laporan"
+              className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-rose-200 bg-white px-3 text-xs font-semibold text-rose-700 hover:bg-rose-50 whitespace-nowrap"
+            >
+              <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Hapus Transaksi per Tanggal</span>
+            </Link>
+          )}
+          {resolvedCart.length > 0 && (
+            <button
+              type="button"
+              onClick={handleResetCartAndPay}
+              className="h-9 rounded-lg border border-rose-200 bg-rose-50 px-3.5 text-xs font-semibold text-rose-700 hover:bg-rose-100 whitespace-nowrap"
+            >
+              Kosongkan Nota
+            </button>
+          )}
+        </div>
       </div>
 
       {feedback && (
@@ -898,6 +986,7 @@ export function PosPage() {
                   <span className="font-mono text-[#0B5B43]">{lastReceipt.invoiceNumber}</span>
                 </h2>
                 <p className="text-xs text-slate-600">
+                  {lastReceipt.saleDate ? `${lastReceipt.saleDate} · ` : ''}
                   {formatJakartaDateTime(lastReceipt.createdAt)} · Kasir: {lastReceipt.cashierName} · Pelanggan:{' '}
                   {lastReceipt.customerName}
                 </p>
@@ -985,16 +1074,8 @@ export function PosPage() {
               Status:{' '}
               <strong>
                 {lastReceipt.paymentStatus === 'BELUM_DIBAYAR' ? 'Belum Dibayar (Piutang)' : 'Lunas'}
-              </strong>
-              {lastReceipt.cashAllocated > 0
-                ? ` · Tunai ${formatRupiah(lastReceipt.cashAllocated)}`
-                : ''}
-              {lastReceipt.qrisAllocated > 0
-                ? ` · QRIS ${formatRupiah(lastReceipt.qrisAllocated)}`
-                : ''}
-              {lastReceipt.transferAllocated > 0
-                ? ` · Transfer ${formatRupiah(lastReceipt.transferAllocated)}`
-                : ''}
+              </strong>{' '}
+              · Metode: <strong>{describePaymentSummary(lastReceipt)}</strong>
               {lastReceipt.promoCode && lastReceipt.promoDiscountAmount
                 ? ` · Promo ${lastReceipt.promoCode} (-${formatRupiah(
                     lastReceipt.promoDiscountAmount
@@ -1673,6 +1754,40 @@ export function PosPage() {
             </div>
           </div>
 
+          {allowBackdate && (
+            <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3 space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <label
+                  htmlFor="pos-entry-date"
+                  className="flex items-center gap-1.5 text-xs font-semibold text-slate-700"
+                >
+                  <Calendar className="h-3.5 w-3.5 text-[#0B5B43]" aria-hidden="true" />
+                  <span>Tanggal Entry Transaksi</span>
+                </label>
+                {entryDate !== todayYmd && (
+                  <button
+                    type="button"
+                    onClick={() => setEntryDate(todayYmd)}
+                    className="text-[11px] font-bold text-[#0B5B43] hover:underline"
+                  >
+                    Hari Ini ({todayYmd})
+                  </button>
+                )}
+              </div>
+              <input
+                id="pos-entry-date"
+                type="date"
+                max={todayYmd}
+                value={entryDate}
+                onChange={(e) => setEntryDate(e.target.value || todayYmd)}
+                className="h-9 w-full rounded-lg border border-slate-200 bg-white px-3 font-mono text-xs font-semibold text-slate-900 focus:border-[#0B5B43] focus:outline-none"
+              />
+              <p className="text-[10px] text-slate-500">
+                Khusus Owner / Admin / Master: pilih tanggal sebelumnya bila mencatat nota susulan agar laporan &amp; jurnal mengikuti tanggal tersebut.
+              </p>
+            </div>
+          )}
+
           <div>
             <span className="block text-xs font-semibold text-slate-700 mb-1.5">
               Cara Pembayaran
@@ -1755,19 +1870,45 @@ export function PosPage() {
           )}
 
           {payMode === 'QRIS' && (
-            <div>
-              <label htmlFor="pay-qris" className="block text-xs font-semibold text-slate-700">
-                Nominal QRIS
-              </label>
-              <input
-                id="pay-qris"
-                type="number"
-                inputMode="numeric"
-                min={0}
-                value={qrisAmount}
-                onChange={(e) => setQrisAmount(e.target.value)}
-                className={`mt-1.5 h-11 w-full rounded-lg border border-slate-300 px-3 font-mono text-base font-bold tabular-nums focus:border-[#0B5B43] focus:outline-none ${NO_SPINNER_CLS}`}
-              />
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div>
+                <label htmlFor="pay-qris" className="block text-xs font-semibold text-slate-700">
+                  Nominal QRIS
+                </label>
+                <input
+                  id="pay-qris"
+                  type="number"
+                  inputMode="numeric"
+                  min={0}
+                  value={qrisAmount}
+                  onChange={(e) => setQrisAmount(e.target.value)}
+                  className={`mt-1.5 h-10 w-full rounded-lg border border-slate-300 px-3 font-mono text-sm font-bold tabular-nums focus:border-[#0B5B43] focus:outline-none ${NO_SPINNER_CLS}`}
+                />
+              </div>
+              <div>
+                <label
+                  htmlFor="pay-qris-acc"
+                  className="block text-xs font-semibold text-slate-700"
+                >
+                  Tujuan Akun QRIS
+                </label>
+                <select
+                  id="pay-qris-acc"
+                  value={qrisAccountId}
+                  onChange={(e) => setQrisAccountId(e.target.value)}
+                  className="mt-1.5 h-10 w-full rounded-lg border border-slate-200 bg-white px-3 text-xs text-slate-800 focus:border-[#0B5B43] focus:outline-none"
+                >
+                  {qrisDestinationAccounts.length === 0 ? (
+                    <option value="">Belum ada akun QRIS / Bank aktif</option>
+                  ) : (
+                    qrisDestinationAccounts.map((acc) => (
+                      <option key={acc.id} value={acc.id}>
+                        {acc.name} ({acc.type})
+                      </option>
+                    ))
+                  )}
+                </select>
+              </div>
             </div>
           )}
 
@@ -1801,11 +1942,11 @@ export function PosPage() {
                   className="mt-1.5 h-10 w-full rounded-lg border border-slate-200 bg-white px-3 text-xs text-slate-800 focus:border-[#0B5B43] focus:outline-none"
                 >
                   {bankOrEwalletAccounts.length === 0 ? (
-                    <option value="">Tunai Laci / Belum ada rekening Bank</option>
+                    <option value="">Belum ada rekening Bank / E-Wallet aktif</option>
                   ) : (
                     bankOrEwalletAccounts.map((acc) => (
                       <option key={acc.id} value={acc.id}>
-                        {acc.name}
+                        {acc.name} ({acc.type})
                       </option>
                     ))
                   )}
@@ -1874,29 +2015,55 @@ export function PosPage() {
                   />
                 </div>
               </div>
-              <div>
-                <label
-                  htmlFor="pay-transfer-acc"
-                  className="block text-[11px] font-semibold text-slate-600"
-                >
-                  Rekening Transfer
-                </label>
-                <select
-                  id="pay-transfer-acc"
-                  value={transferAccountId}
-                  onChange={(e) => setTransferAccountId(e.target.value)}
-                  className="mt-1 h-9 w-full rounded-lg border border-slate-200 bg-white px-2.5 text-xs"
-                >
-                  {bankOrEwalletAccounts.length === 0 ? (
-                    <option value="">Belum ada rekening Bank</option>
-                  ) : (
-                    bankOrEwalletAccounts.map((acc) => (
-                      <option key={acc.id} value={acc.id}>
-                        {acc.name}
-                      </option>
-                    ))
-                  )}
-                </select>
+              <div className="grid gap-2.5 sm:grid-cols-2">
+                <div>
+                  <label
+                    htmlFor="pay-qris-acc-mix"
+                    className="block text-[11px] font-semibold text-slate-600"
+                  >
+                    Tujuan Akun QRIS
+                  </label>
+                  <select
+                    id="pay-qris-acc-mix"
+                    value={qrisAccountId}
+                    onChange={(e) => setQrisAccountId(e.target.value)}
+                    className="mt-1 h-9 w-full rounded-lg border border-slate-200 bg-white px-2.5 text-xs"
+                  >
+                    {qrisDestinationAccounts.length === 0 ? (
+                      <option value="">Belum ada akun QRIS / Bank aktif</option>
+                    ) : (
+                      qrisDestinationAccounts.map((acc) => (
+                        <option key={acc.id} value={acc.id}>
+                          {acc.name} ({acc.type})
+                        </option>
+                      ))
+                    )}
+                  </select>
+                </div>
+                <div>
+                  <label
+                    htmlFor="pay-transfer-acc-mix"
+                    className="block text-[11px] font-semibold text-slate-600"
+                  >
+                    Rekening Tujuan Transfer
+                  </label>
+                  <select
+                    id="pay-transfer-acc-mix"
+                    value={transferAccountId}
+                    onChange={(e) => setTransferAccountId(e.target.value)}
+                    className="mt-1 h-9 w-full rounded-lg border border-slate-200 bg-white px-2.5 text-xs"
+                  >
+                    {bankOrEwalletAccounts.length === 0 ? (
+                      <option value="">Belum ada rekening Bank / E-Wallet aktif</option>
+                    ) : (
+                      bankOrEwalletAccounts.map((acc) => (
+                        <option key={acc.id} value={acc.id}>
+                          {acc.name} ({acc.type})
+                        </option>
+                      ))
+                    )}
+                  </select>
+                </div>
               </div>
             </div>
           )}

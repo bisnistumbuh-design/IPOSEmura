@@ -14,6 +14,10 @@ import type {
   CustomerLevel,
   CustomerPaymentRecord,
   CustomerRecord,
+  DailyCashierRecapRecord,
+  DailyRecapDepositLine,
+  DailyRecapExpenseLine,
+  DailyRecapPhysicalKindLine,
   DepositAccount,
   DepositTopupRecord,
   DiscountCodeRecord,
@@ -37,6 +41,7 @@ import type {
   PurchaseLineRecord,
   PurchasePaymentMethod,
   PurchaseRecord,
+  RecapVarianceStatus,
   RewardRedemptionRecord,
   RewardType,
   SaleLineItemRecord,
@@ -51,6 +56,7 @@ import type {
   UserPermissionOverride,
 } from '../types/emura';
 import { buildBackupPayload } from '../utils/backupSerializer';
+import { evaluateDailyCashierVariance, toJakartaYmd } from '../utils/dailyRecapCalculator';
 import {
   calculateCartSummary,
   calculateSplitPayment,
@@ -82,6 +88,8 @@ import {
   validatePhysicalStoreStockAvailability,
 } from '../utils/purchaseAndAccounting';
 import {
+  canBackdatePosSale,
+  canDeletePosTransactions,
   canManageAppUsers,
   canManageCatalogAndSuppliers,
   canManageCustomersAndDiscounts,
@@ -91,6 +99,12 @@ import {
   resolveEffectiveModuleAccess,
   resolveEffectiveSensitiveFinance,
 } from '../utils/rbac';
+import {
+  resolvePosTargetCashAccount,
+  resolveSaleTransactionYmd,
+  rollbackAllTransactionsForReset,
+  rollbackPosSalesBatch,
+} from '../utils/transactionReversal';
 import type { ParsedImportResult } from '../utils/spreadsheetImporter';
 import { useAuth } from './AuthContext';
 
@@ -233,7 +247,9 @@ export interface PosSaleInput {
   cashTendered: number;
   qrisAmount: number;
   transferAmount: number;
+  qrisAccountId?: string | null;
   transferAccountId: string | null;
+  saleDate?: string;
   rewardRedemptionId?: string | null;
   promoCode?: string | null;
   idempotencyKey: string;
@@ -332,6 +348,23 @@ export interface StockAdjustmentInput {
   }>;
 }
 
+export interface DailyCashierRecapInput {
+  recapDate: string;
+  cashierId?: string;
+  point1Total: number;
+  point2Total: number;
+  point3Total: number;
+  drawerCashAmount: number;
+  notes?: string;
+  point1Details: DailyRecapDepositLine[];
+  point2Details: DailyRecapPhysicalKindLine[];
+  point3Details: DailyRecapExpenseLine[];
+}
+
+export interface DailyCashierRecapResult extends MutationResult {
+  recap?: DailyCashierRecapRecord;
+}
+
 interface EmuraDataContextValue {
   productKinds: ProductKindRecord[];
   productCategories: ProductCategoryRecord[];
@@ -349,6 +382,7 @@ interface EmuraDataContextValue {
   purchases: PurchaseRecord[];
   stockTransfers: StockTransferRecord[];
   stockAdjustments: StockAdjustmentRecord[];
+  dailyCashierRecaps: DailyCashierRecapRecord[];
   customExpenseCategories: CustomExpenseCategory[];
   customerPayments: CustomerPaymentRecord[];
   rewardRedemptions: RewardRedemptionRecord[];
@@ -411,9 +445,12 @@ interface EmuraDataContextValue {
   resetTransactionsOnly: () => Promise<MutationResult>;
   resetAllMasterData: () => Promise<MutationResult>;
   submitPosSale: (input: PosSaleInput) => Promise<PosSaleResult>;
+  deletePosSalesByIds: (saleIds: string[], reason?: string) => Promise<MutationResult>;
+  deletePosSalesByDate: (targetDate: string, reason?: string) => Promise<MutationResult>;
   submitPurchase: (input: PurchaseInput) => Promise<PurchaseResult>;
   submitStockTransfer: (input: StockTransferInput) => Promise<MutationResult>;
   submitStockAdjustment: (input: StockAdjustmentInput) => Promise<MutationResult>;
+  submitDailyCashierRecap: (input: DailyCashierRecapInput) => Promise<DailyCashierRecapResult>;
   payPurchaseDebt: (purchaseId: string, cashAccountId: string) => Promise<MutationResult>;
   submitDepositTopup: (input: DepositTopupInput) => Promise<MutationResult>;
   submitInternalTransfer: (input: InternalTransferInput) => Promise<MutationResult>;
@@ -453,6 +490,8 @@ const ALL_MODULE_IDS: ModuleId[] = [
   'master',
   'akuntansi',
   'laporan',
+  'rekap_harian',
+  'kekurangan_kasir',
   'pelanggan',
   'pengaturan',
 ];
@@ -480,6 +519,7 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
   const [purchases, setPurchases] = useState<PurchaseRecord[]>([]);
   const [stockTransfers, setStockTransfers] = useState<StockTransferRecord[]>([]);
   const [stockAdjustments, setStockAdjustments] = useState<StockAdjustmentRecord[]>([]);
+  const [dailyCashierRecaps, setDailyCashierRecaps] = useState<DailyCashierRecapRecord[]>([]);
   const [customExpenseCategories, setCustomExpenseCategories] = useState<CustomExpenseCategory[]>(() =>
     isSupabaseConfigured ? [] : DEMO_CUSTOM_EXPENSE_CATEGORIES
   );
@@ -766,6 +806,7 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
         promoRes,
         adjRes,
         adjItemsRes,
+        recapRes,
       ] = await Promise.all([
         supabaseClient.from('products').select('*').order('created_at', { ascending: false }),
         supabaseClient.from('categories').select('*').order('code'),
@@ -795,6 +836,11 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
         supabaseClient.from('discount_codes').select('*').order('created_at', { ascending: false }),
         supabaseClient.from('stock_adjustments').select('*').order('created_at', { ascending: false }),
         supabaseClient.from('stock_adjustment_items').select('*').order('created_at', { ascending: true }),
+        supabaseClient
+          .from('daily_cashier_recaps')
+          .select('*')
+          .order('recap_date', { ascending: false })
+          .order('created_at', { ascending: false }),
       ]);
 
       const loadedDepositList: DepositAccount[] = (depRes.data ?? []).map((d) => ({
@@ -989,7 +1035,7 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
         );
       }
 
-      const loadedCashList: CashAccount[] = (cashRes.data ?? []).map((c) => ({
+      let loadedCashList: CashAccount[] = (cashRes.data ?? []).map((c) => ({
         id: c.id,
         code: c.code,
         name: c.name,
@@ -997,7 +1043,20 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
         balance: Number(c.current_balance ?? 0),
         isActive: Boolean(c.is_active),
       }));
-      if (cashRes.data) {
+      if (loadedCashList.length === 0) {
+        const safeAccRes = await supabaseClient.rpc('emura_list_pos_payment_accounts');
+        if (!safeAccRes.error && Array.isArray(safeAccRes.data)) {
+          loadedCashList = safeAccRes.data.map((c: Record<string, unknown>) => ({
+            id: String(c.id),
+            code: String(c.code ?? ''),
+            name: String(c.name ?? 'Kas'),
+            type: (c.account_type as CashAccount['type']) ?? 'TUNAI',
+            balance: 0,
+            isActive: c.is_active !== false,
+          }));
+        }
+      }
+      if (loadedCashList.length > 0 || !cashRes.error) {
         setCashAccounts(loadedCashList);
       }
       const cashNameMap = new Map<string, string>(loadedCashList.map((c) => [c.id, c.name]));
@@ -1109,14 +1168,17 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
         overrideRes.error ||
         kindRes.error ||
         promoRes.error ||
-        adjRes.error
+        adjRes.error ||
+        recapRes.error
       ) {
         setSyncNotice(
-          adjRes.error
-            ? 'Fitur Penyesuaian Stok (Stok Opname) belum dimigrasi di Supabase. Jalankan SQL Migrasi 0014_stock_opname_and_bulk_import_fixes.sql di Pengaturan.'
-            : kindRes.error || promoRes.error
-              ? 'Sebagian fitur terbaru (Jenis Produk Custom & Kode Diskon Promo) belum dimigrasi. Jalankan SQL Migrasi 0010_custom_jenis_deposit_pos_and_promo_codes.sql di Pengaturan.'
-              : 'Sebagian tabel/RPC terbaru belum dimigrasi di Supabase. Jalankan migrasi SQL terbaru melalui tab SQL Migrasi di Pengaturan.'
+          recapRes.error
+            ? 'Fitur Rekap Pendapatan Harian & Laporan Kekurangan Kasir belum dimigrasi di Supabase. Jalankan SQL Migrasi 0015_daily_cashier_recaps.sql di Pengaturan.'
+            : adjRes.error
+              ? 'Fitur Penyesuaian Stok (Stok Opname) belum dimigrasi di Supabase. Jalankan SQL Migrasi 0014_stock_opname_and_bulk_import_fixes.sql di Pengaturan.'
+              : kindRes.error || promoRes.error
+                ? 'Sebagian fitur terbaru (Jenis Produk Custom & Kode Diskon Promo) belum dimigrasi. Jalankan SQL Migrasi 0010_custom_jenis_deposit_pos_and_promo_codes.sql di Pengaturan.'
+                : 'Sebagian tabel/RPC terbaru belum dimigrasi di Supabase. Jalankan migrasi SQL terbaru melalui tab SQL Migrasi di Pengaturan.'
         );
       }
 
@@ -1168,6 +1230,7 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
           return {
             id: s.id,
             invoiceNumber: s.invoice_number,
+            saleDate: s.sale_date ? String(s.sale_date) : toJakartaYmd(s.created_at),
             createdAt: s.created_at,
             cashierId: s.created_by,
             cashierName: s.cashier_name ?? cashierProf?.fullName ?? (s.created_by === user.id ? user.fullName : 'Kasir'),
@@ -1187,6 +1250,9 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
             transferAllocated: Number(s.transfer_allocated ?? 0),
             receivableAmount: Number(s.receivable_amount ?? 0),
             changeDue: Number(s.change_due ?? 0),
+            qrisAccountId: s.qris_account_id ?? null,
+            qrisAccountName: s.qris_account_id ? cashNameMap.get(s.qris_account_id) ?? '' : '',
+            transferAccountId: s.transfer_account_id ?? null,
             transferAccountName: s.transfer_account_id ? cashNameMap.get(s.transfer_account_id) ?? '' : '',
             rewardRedemptionId: s.reward_redemption_id ?? null,
             rewardDiscountAmount: Number(s.reward_discount_amount ?? 0),
@@ -1521,6 +1587,46 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
             notes: tp.notes ?? '',
             createdBy: userMap.get(tp.created_by)?.fullName ?? 'Pengguna',
             createdAt: tp.created_at,
+          }))
+        );
+      }
+
+      if (!recapRes.error && recapRes.data) {
+        const safeJsonArray = <T,>(raw: unknown): T[] => {
+          if (Array.isArray(raw)) return raw as T[];
+          if (typeof raw === 'string') {
+            try {
+              const parsed = JSON.parse(raw);
+              return Array.isArray(parsed) ? (parsed as T[]) : [];
+            } catch {
+              return [];
+            }
+          }
+          return [];
+        };
+
+        setDailyCashierRecaps(
+          recapRes.data.map((rc) => ({
+            id: String(rc.id),
+            recapNumber: String(rc.recap_number),
+            recapDate: rc.recap_date ? String(rc.recap_date) : String(rc.created_at).slice(0, 10),
+            cashierId: String(rc.cashier_id),
+            cashierName: String(rc.cashier_name ?? 'Kasir'),
+            cashierUsername: rc.cashier_username ? String(rc.cashier_username) : undefined,
+            cashierRole: rc.cashier_role ? (String(rc.cashier_role) as EmuraRole) : undefined,
+            point1Total: Number(rc.point1_total ?? 0),
+            point2Total: Number(rc.point2_total ?? 0),
+            point3Total: Number(rc.point3_total ?? 0),
+            systemTargetTotal: Number(rc.system_target_total ?? 0),
+            drawerCashAmount: Number(rc.drawer_cash_amount ?? 0),
+            varianceAmount: Number(rc.variance_amount ?? 0),
+            status: (String(rc.status ?? 'PAS') as RecapVarianceStatus),
+            notes: rc.notes ? String(rc.notes) : '',
+            point1Details: safeJsonArray<DailyRecapDepositLine>(rc.point1_details),
+            point2Details: safeJsonArray<DailyRecapPhysicalKindLine>(rc.point2_details),
+            point3Details: safeJsonArray<DailyRecapExpenseLine>(rc.point3_details),
+            createdBy: userMap.get(rc.created_by)?.fullName ?? String(rc.cashier_name ?? 'Kasir'),
+            createdAt: String(rc.created_at),
           }))
         );
       }
@@ -3146,40 +3252,46 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
     }
 
     if (isDemoMode || !supabaseClient) {
+      const restored = rollbackAllTransactionsForReset({
+        cashAccounts,
+        depositAccounts,
+        products,
+        customers,
+        salesTransactions,
+        purchases,
+        stockTransfers,
+        stockAdjustments,
+        expenses,
+        depositTopups,
+        customerPayments,
+        rewardRedemptions,
+        journalEntries,
+      });
+
+      setCashAccounts(restored.cashAccounts);
+      setDepositAccounts(restored.depositAccounts);
+      setProducts(restored.products);
+      setCustomers(restored.customers);
       setSalesTransactions([]);
       setSalesRows([]);
       setPurchases([]);
       setStockTransfers([]);
       setStockAdjustments([]);
+      setDailyCashierRecaps([]);
       setCustomerPayments([]);
       setRewardRedemptions([]);
       setDepositTopups([]);
       setExpenses([]);
       setJournalEntries([]);
-      setCustomers((prev) =>
-        prev.map((c) => ({
-          ...c,
-          invoiceCount: 0,
-          totalBilled: 0,
-          totalPaid: 0,
-          receivableBalance: 0,
-        }))
-      );
-      setProducts((prev) =>
-        prev.map((p) => ({
-          ...p,
-          soldQty: 0,
-          soldRevenue: 0,
-        }))
-      );
       appendLocalAudit(
         'Pengaturan',
         'RESET_TRANSACTIONS_ONLY',
-        'Menghapus seluruh riwayat transaksi, mutasi, penyesuaian stok, biaya, dan jurnal dengan mempertahankan Master Data'
+        'Menghapus seluruh riwayat transaksi serta mengembalikan Saldo KAS Konsolidasi, Saldo Digital, Stok & Poin ke posisi awal'
       );
       return {
         ok: true,
-        message: 'Seluruh data transaksi & jurnal telah dihapus. Master Data tetap dipertahankan.',
+        message:
+          'Seluruh data transaksi & jurnal telah dihapus. Total Saldo KAS Konsolidasi, Saldo Digital, Stok & Poin kembali ke saldo awal.',
       };
     }
 
@@ -3187,13 +3299,14 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
     if (error) {
       return {
         ok: false,
-        message: `Gagal menghapus data transaksi: ${error.message}. Pastikan migrasi terbaru sudah dijalankan.`,
+        message: `Gagal menghapus data transaksi: ${error.message}. Pastikan migrasi 0016 sudah dijalankan di Supabase.`,
       };
     }
     await refreshAll();
     return {
       ok: true,
-      message: 'Seluruh data transaksi di Supabase berhasil dihapus. Master Data tetap utuh.',
+      message:
+        'Seluruh data transaksi di Supabase berhasil dihapus & saldo KAS Konsolidasi / Saldo Digital kembali ke saldo awal.',
     };
   };
 
@@ -3222,6 +3335,7 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
       setPurchases([]);
       setStockTransfers([]);
       setStockAdjustments([]);
+      setDailyCashierRecaps([]);
       setCustomerPayments([]);
       setRewardRedemptions([]);
       setJournalEntries([]);
@@ -3261,6 +3375,7 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
     setPurchases([]);
     setStockTransfers([]);
     setStockAdjustments([]);
+    setDailyCashierRecaps([]);
     setCustomerPayments([]);
     setRewardRedemptions([]);
     setJournalEntries([]);
@@ -3270,6 +3385,151 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
     return {
       ok: true,
       message: 'Seluruh data Master & Transaksi di Supabase telah dihapus bersih dari 0.',
+    };
+  };
+
+  // --- HAPUS TRANSAKSI KASIR POS PER TANGGAL / PER NOTA (KHUSUS ADMIN) ---
+  const deletePosSalesByIds = async (
+    saleIds: string[],
+    reason?: string
+  ): Promise<MutationResult> => {
+    if (!user || !canDeletePosTransactions(user.role)) {
+      return {
+        ok: false,
+        message:
+          'Akses ditolak: penghapusan transaksi Kasir POS per tanggal hanya diperbolehkan khusus untuk akun ADMIN.',
+      };
+    }
+    const cleanIds = Array.from(new Set(saleIds.map((id) => id.trim()).filter(Boolean)));
+    if (cleanIds.length === 0) {
+      return { ok: false, message: 'Pilih minimal 1 nota transaksi POS yang akan dihapus.' };
+    }
+
+    if (isDemoMode || !supabaseClient) {
+      const res = rollbackPosSalesBatch({
+        saleIdsToDelete: cleanIds,
+        salesTransactions,
+        salesRows,
+        products,
+        depositAccounts,
+        cashAccounts,
+        customers,
+        rewardRedemptions,
+        journalEntries,
+      });
+      if (res.deletedCount === 0) {
+        return { ok: false, message: 'Transaksi POS yang dipilih tidak ditemukan.' };
+      }
+
+      setSalesTransactions(res.salesTransactions);
+      setSalesRows(res.salesRows);
+      setProducts(res.products);
+      setDepositAccounts(res.depositAccounts);
+      setCashAccounts(res.cashAccounts);
+      setCustomers(res.customers);
+      setRewardRedemptions(res.rewardRedemptions);
+      setJournalEntries(res.journalEntries);
+
+      appendLocalAudit(
+        'Kasir POS',
+        'DELETE_POS_SALES',
+        `Admin menghapus ${res.deletedCount} nota POS (Omzet Rp${res.deletedOmzet.toLocaleString(
+          'id-ID'
+        )})${reason?.trim() ? ` — ${reason.trim()}` : ''}`
+      );
+      return {
+        ok: true,
+        message: `Berhasil menghapus ${res.deletedCount} transaksi POS (Rp${res.deletedOmzet.toLocaleString(
+          'id-ID'
+        )}). Saldo KAS berkurang Rp${res.totalCashReversed.toLocaleString(
+          'id-ID'
+        )}, Saldo Digital kembali Rp${res.totalDepositRestored.toLocaleString(
+          'id-ID'
+        )}, Stok Toko kembali ${res.totalStockTokoRestored} unit.`,
+      };
+    }
+
+    const { data, error } = await supabaseClient.rpc('emura_delete_pos_sales', {
+      p_sale_ids: cleanIds,
+      p_reason: reason?.trim() || null,
+    });
+    if (error) {
+      return {
+        ok: false,
+        message: `Gagal menghapus transaksi POS: ${error.message}. Pastikan migrasi 0016 sudah dijalankan.`,
+      };
+    }
+    await refreshAll();
+    const deletedCount =
+      typeof data === 'object' && data !== null && 'deleted_count' in data
+        ? Number((data as Record<string, unknown>).deleted_count ?? cleanIds.length)
+        : cleanIds.length;
+    const cashRev =
+      typeof data === 'object' && data !== null && 'cash_reversed' in data
+        ? Number((data as Record<string, unknown>).cash_reversed ?? 0)
+        : 0;
+    const depRestored =
+      typeof data === 'object' && data !== null && 'deposit_restored' in data
+        ? Number((data as Record<string, unknown>).deposit_restored ?? 0)
+        : 0;
+    return {
+      ok: true,
+      message: `Berhasil menghapus ${deletedCount} transaksi POS dari database. Saldo KAS terkoreksi -Rp${cashRev.toLocaleString(
+        'id-ID'
+      )} & Saldo Digital kembali +Rp${depRestored.toLocaleString('id-ID')}.`,
+    };
+  };
+
+  const deletePosSalesByDate = async (
+    targetDate: string,
+    reason?: string
+  ): Promise<MutationResult> => {
+    if (!user || !canDeletePosTransactions(user.role)) {
+      return {
+        ok: false,
+        message:
+          'Akses ditolak: penghapusan transaksi Kasir POS per tanggal hanya diperbolehkan khusus untuk akun ADMIN.',
+      };
+    }
+    const cleanDate = targetDate.trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(cleanDate)) {
+      return { ok: false, message: 'Format tanggal transaksi tidak valid.' };
+    }
+
+    if (isDemoMode || !supabaseClient) {
+      const matchingIds = salesTransactions
+        .filter((s) => s.paymentStatus !== 'VOID' && resolveSaleTransactionYmd(s) === cleanDate)
+        .map((s) => s.id);
+      if (matchingIds.length === 0) {
+        return {
+          ok: false,
+          message: `Tidak ada transaksi Kasir POS pada tanggal ${cleanDate}.`,
+        };
+      }
+      return deletePosSalesByIds(
+        matchingIds,
+        reason?.trim() || `Hapus seluruh transaksi POS tanggal ${cleanDate}`
+      );
+    }
+
+    const { data, error } = await supabaseClient.rpc('emura_delete_pos_sales_by_date', {
+      p_sale_date: cleanDate,
+      p_reason: reason?.trim() || null,
+    });
+    if (error) {
+      return {
+        ok: false,
+        message: `Gagal menghapus transaksi POS tanggal ${cleanDate}: ${error.message}. Pastikan migrasi 0016 sudah dijalankan.`,
+      };
+    }
+    await refreshAll();
+    const deletedCount =
+      typeof data === 'object' && data !== null && 'deleted_count' in data
+        ? Number((data as Record<string, unknown>).deleted_count ?? 0)
+        : 0;
+    return {
+      ok: true,
+      message: `Seluruh ${deletedCount} transaksi POS tanggal ${cleanDate} berhasil dihapus dan semua saldo/stok/jurnal telah dikembalikan.`,
     };
   };
 
@@ -3284,6 +3544,26 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
     if (!input.items || input.items.length === 0) {
       return { ok: false, message: 'Keranjang belanja masih kosong.' };
     }
+
+    const todayJakartaYmd = toJakartaYmd(new Date().toISOString());
+    const requestedSaleDate = input.saleDate?.trim() || todayJakartaYmd;
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(requestedSaleDate)) {
+      return { ok: false, message: 'Format tanggal entry transaksi POS tidak valid.' };
+    }
+    if (requestedSaleDate > todayJakartaYmd) {
+      return { ok: false, message: 'Tanggal entry transaksi POS tidak boleh melebihi hari ini.' };
+    }
+    if (requestedSaleDate < todayJakartaYmd && !canBackdatePosSale(user.role)) {
+      return {
+        ok: false,
+        message:
+          'Akses ditolak: pilihan tanggal entry transaksi sebelumnya hanya tersedia khusus untuk Owner, Admin, atau Master.',
+      };
+    }
+    const isBackdatedSale = requestedSaleDate !== todayJakartaYmd;
+    const promoReferenceDate = isBackdatedSale
+      ? new Date(`${requestedSaleDate}T12:00:00+07:00`)
+      : new Date();
 
     const activeDepositAccounts = depositAccounts.filter((d) => d.isActive !== false);
     const depositModalNeededById = new Map<string, number>();
@@ -3474,6 +3754,7 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
       promoCodes: discountCodes,
       items: resolvedLines,
       customer,
+      referenceDate: promoReferenceDate,
     });
     if (rawPromoInput && !promoEval.valid) {
       return {
@@ -3518,9 +3799,34 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
     const cogsTotal = roundCurrency(
       resolvedLines.reduce((sum, l) => sum + l.product.purchasePrice * l.qty, 0)
     );
-    const transferAccount = input.transferAccountId
-      ? cashAccounts.find((a) => a.id === input.transferAccountId)
-      : undefined;
+
+    const tunaiAccount =
+      paymentBreakdown.cashAllocated > 0
+        ? resolvePosTargetCashAccount(cashAccounts, 'TUNAI')
+        : undefined;
+    const qrisAccount =
+      paymentBreakdown.qrisAllocated > 0 || input.qrisAccountId
+        ? resolvePosTargetCashAccount(cashAccounts, 'QRIS', input.qrisAccountId)
+        : undefined;
+    const transferAccount =
+      paymentBreakdown.transferAllocated > 0 || input.transferAccountId
+        ? resolvePosTargetCashAccount(cashAccounts, 'TRANSFER', input.transferAccountId)
+        : undefined;
+
+    if (paymentBreakdown.qrisAllocated > 0 && !qrisAccount) {
+      return {
+        ok: false,
+        message:
+          'Tujuan rekening QRIS belum tersedia di Master KAS. Hubungi Owner/Admin untuk menambahkan akun QRIS atau jalankan Migrasi 0016.',
+      };
+    }
+    if (paymentBreakdown.transferAllocated > 0 && !transferAccount) {
+      return {
+        ok: false,
+        message:
+          'Rekening tujuan Transfer Bank / E-Wallet belum tersedia di Master KAS. Hubungi Owner/Admin atau jalankan Migrasi 0016.',
+      };
+    }
 
     const runningDepBalance = new Map<string, number>(
       activeDepositAccounts.map((d) => [d.id, d.balance])
@@ -3561,9 +3867,10 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
 
     if (isDemoMode || !supabaseClient) {
       const now = new Date();
-      const ymdCompact = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(
-        now.getDate()
-      ).padStart(2, '0')}`;
+      const effectiveCreatedAtIso = isBackdatedSale
+        ? new Date(`${requestedSaleDate}T12:00:00+07:00`).toISOString()
+        : now.toISOString();
+      const ymdCompact = requestedSaleDate.replace(/-/g, '');
       const seq = String(salesTransactions.length + 1).padStart(4, '0');
       const invoiceNumber = `INV-${ymdCompact}-${seq}`;
       const saleId = makeId('sale');
@@ -3573,7 +3880,8 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
       const txRecord: SalesTransactionRecord = {
         id: saleId,
         invoiceNumber,
-        createdAt: now.toISOString(),
+        saleDate: requestedSaleDate,
+        createdAt: effectiveCreatedAtIso,
         cashierId: user.id,
         cashierName: user.fullName,
         cashierUsername: user.username,
@@ -3592,7 +3900,11 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
         transferAllocated: paymentBreakdown.transferAllocated,
         receivableAmount: paymentBreakdown.receivableAmount,
         changeDue: paymentBreakdown.changeDue,
-        transferAccountName: transferAccount?.name ?? '',
+        cashAccountId: paymentBreakdown.cashAllocated > 0 ? tunaiAccount?.id ?? null : null,
+        qrisAccountId: paymentBreakdown.qrisAllocated > 0 ? qrisAccount?.id ?? null : null,
+        qrisAccountName: paymentBreakdown.qrisAllocated > 0 ? qrisAccount?.name ?? '' : '',
+        transferAccountId: paymentBreakdown.transferAllocated > 0 ? transferAccount?.id ?? null : null,
+        transferAccountName: paymentBreakdown.transferAllocated > 0 ? transferAccount?.name ?? '' : '',
         rewardRedemptionId: rewardVoucher?.id ?? null,
         rewardDiscountAmount: voucherDiscount,
         promoCode: promoEval.promo?.code,
@@ -3671,8 +3983,14 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
       setCashAccounts((prev) =>
         prev.map((acc) => {
           let delta = 0;
-          if (acc.type === 'TUNAI') delta += paymentBreakdown.cashAllocated;
-          if (acc.type === 'QRIS') delta += paymentBreakdown.qrisAllocated;
+          if (tunaiAccount && acc.id === tunaiAccount.id) {
+            delta += paymentBreakdown.cashAllocated;
+          } else if (!tunaiAccount && acc.type === 'TUNAI') {
+            delta += paymentBreakdown.cashAllocated;
+          }
+          if (qrisAccount && acc.id === qrisAccount.id) {
+            delta += paymentBreakdown.qrisAllocated;
+          }
           if (transferAccount && acc.id === transferAccount.id) {
             delta += paymentBreakdown.transferAllocated;
           }
@@ -3727,6 +4045,7 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
         qrisAllocated: paymentBreakdown.qrisAllocated,
         transferAllocated: paymentBreakdown.transferAllocated,
         receivableAmount: paymentBreakdown.receivableAmount,
+        qrisAccount: qrisAccount ?? null,
         transferAccount: transferAccount ?? null,
         grandTotal: netGrandTotal,
         physicalCogs,
@@ -3737,7 +4056,7 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
       setJournalEntries((prev) => [
         {
           id: makeId('je'),
-          entryDate: txRecord.createdAt.slice(0, 10),
+          entryDate: requestedSaleDate,
           referenceType: 'POS_SALE',
           referenceId: saleId,
           referenceNumber: invoiceNumber,
@@ -3748,7 +4067,7 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
           totalCredit: journalBuilt.totalCredit,
           lines: journalBuilt.lines,
           createdBy: user.fullName,
-          createdAt: txRecord.createdAt,
+          createdAt: effectiveCreatedAtIso,
         },
         ...prev,
       ]);
@@ -3756,7 +4075,7 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
       appendLocalAudit(
         'Kasir POS',
         'CREATE_POS_SALE',
-        `${invoiceNumber} · ${saleItems.length} item · Rp${netGrandTotal.toLocaleString('id-ID')}`
+        `${invoiceNumber} (${requestedSaleDate}) · ${saleItems.length} item · Rp${netGrandTotal.toLocaleString('id-ID')}`
       );
 
       return {
@@ -3801,7 +4120,32 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
       p_reward_redemption_id: rewardVoucher?.id ?? null,
       p_reward_discount: voucherDiscount,
       p_promo_code: promoEval.promo?.code ?? null,
+      p_sale_date: requestedSaleDate,
+      p_qris_account_id: qrisAccount?.id ?? null,
     });
+
+    if (
+      rpcErr &&
+      (rpcErr.message.includes('p_sale_date') || rpcErr.message.includes('p_qris_account_id')) &&
+      !isBackdatedSale &&
+      !input.qrisAccountId
+    ) {
+      ({ data: rpcData, error: rpcErr } = await supabaseClient.rpc('emura_post_pos_sale', {
+        p_customer_id: customer?.id ?? null,
+        p_is_unpaid: input.isUnpaidMode,
+        p_cash_allocated: paymentBreakdown.cashAllocated,
+        p_qris_allocated: paymentBreakdown.qrisAllocated,
+        p_transfer_allocated: paymentBreakdown.transferAllocated,
+        p_transfer_account_id: transferAccount?.id ?? null,
+        p_change_due: paymentBreakdown.changeDue,
+        p_discount_total: baseDiscount,
+        p_idempotency_key: input.idempotencyKey,
+        p_items: rpcPayloadItems,
+        p_reward_redemption_id: rewardVoucher?.id ?? null,
+        p_reward_discount: voucherDiscount,
+        p_promo_code: promoEval.promo?.code ?? null,
+      }));
+    }
 
     if (rpcErr && rpcErr.message.includes('p_promo_code') && !promoEval.promo && !hasDirectDeposit) {
       ({ data: rpcData, error: rpcErr } = await supabaseClient.rpc('emura_post_pos_sale', {
@@ -3824,8 +4168,8 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
       return {
         ok: false,
         message: rpcErr.message.includes('not assigned yet')
-          ? `Gagal menyimpan transaksi ke database: ${rpcErr.message}. Jalankan SQL Migrasi 0011 (0011_fix_pos_unassigned_record_rpc.sql) di Pengaturan → SQL Migrasi.`
-          : `Gagal menyimpan transaksi ke database: ${rpcErr.message}. Pastikan migrasi 0010 & 0011 sudah dijalankan di Supabase.`,
+          ? `Gagal menyimpan transaksi ke database: ${rpcErr.message}. Jalankan SQL Migrasi 0016 di Pengaturan → SQL Migrasi.`
+          : `Gagal menyimpan transaksi ke database: ${rpcErr.message}. Pastikan migrasi 0016 sudah dijalankan di Supabase.`,
       };
     }
 
@@ -3846,7 +4190,10 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
             ? String((rpcData as Record<string, unknown>).sale_id)
             : makeId('sale'),
         invoiceNumber,
-        createdAt: new Date().toISOString(),
+        saleDate: requestedSaleDate,
+        createdAt: isBackdatedSale
+          ? new Date(`${requestedSaleDate}T12:00:00+07:00`).toISOString()
+          : new Date().toISOString(),
         cashierId: user.id,
         cashierName: user.fullName,
         cashierUsername: user.username,
@@ -3865,7 +4212,11 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
         transferAllocated: paymentBreakdown.transferAllocated,
         receivableAmount: paymentBreakdown.receivableAmount,
         changeDue: paymentBreakdown.changeDue,
-        transferAccountName: transferAccount?.name ?? '',
+        cashAccountId: paymentBreakdown.cashAllocated > 0 ? tunaiAccount?.id ?? null : null,
+        qrisAccountId: paymentBreakdown.qrisAllocated > 0 ? qrisAccount?.id ?? null : null,
+        qrisAccountName: paymentBreakdown.qrisAllocated > 0 ? qrisAccount?.name ?? '' : '',
+        transferAccountId: paymentBreakdown.transferAllocated > 0 ? transferAccount?.id ?? null : null,
+        transferAccountName: paymentBreakdown.transferAllocated > 0 ? transferAccount?.name ?? '' : '',
         rewardRedemptionId: rewardVoucher?.id ?? null,
         rewardDiscountAmount: voucherDiscount,
         promoCode: promoEval.promo?.code,
@@ -4375,6 +4726,105 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
     return {
       ok: true,
       message: `Penyesuaian Stok ${adjNo} (${input.location}, ${resolved.length} SKU) berhasil disimpan dan tercatat di Jurnal Akuntansi.`,
+    };
+  };
+
+  // --- REKAP PENDAPATAN HARIAN (NON-GL — HANYA PERHITUNGAN BALANCE PENDAPATAN) ---
+  const submitDailyCashierRecap = async (
+    input: DailyCashierRecapInput
+  ): Promise<DailyCashierRecapResult> => {
+    if (!user || user.role === 'GUDANG' || !canAccessModule('rekap_harian')) {
+      return {
+        ok: false,
+        message: 'Akses ditolak: akun Anda tidak memiliki izin menyimpan Rekap Pendapatan Harian.',
+      };
+    }
+
+    const recapDate = toJakartaYmd(input.recapDate || new Date().toISOString());
+    const evaluation = evaluateDailyCashierVariance({
+      point1Total: input.point1Total,
+      point2Total: input.point2Total,
+      point3Total: input.point3Total,
+      drawerCashAmount: input.drawerCashAmount,
+    });
+
+    const targetCashierId =
+      user.role === 'KASIR' ? user.id : input.cashierId && input.cashierId !== 'ALL' ? input.cashierId : user.id;
+    const targetAccount = appUsers.find((u) => u.id === targetCashierId);
+    const cashierName = targetAccount?.fullName ?? (targetCashierId === user.id ? user.fullName : 'Kasir');
+    const cashierUsername = targetAccount?.username ?? (targetCashierId === user.id ? user.username : 'kasir');
+    const cashierRole = targetAccount?.role ?? (targetCashierId === user.id ? user.role : 'KASIR');
+
+    if (isDemoMode || !supabaseClient) {
+      const nowIso = new Date().toISOString();
+      const recapId = makeId('rkp');
+      const recapNumber = `RKP-${recapDate.replace(/-/g, '')}-${String(dailyCashierRecaps.length + 1).padStart(3, '0')}`;
+
+      const newRecord: DailyCashierRecapRecord = {
+        id: recapId,
+        recapNumber,
+        recapDate,
+        cashierId: targetCashierId,
+        cashierName,
+        cashierUsername,
+        cashierRole,
+        point1Total: roundCurrency(input.point1Total),
+        point2Total: roundCurrency(input.point2Total),
+        point3Total: roundCurrency(input.point3Total),
+        systemTargetTotal: evaluation.systemTargetTotal,
+        drawerCashAmount: evaluation.drawerCashAmount,
+        varianceAmount: evaluation.varianceAmount,
+        status: evaluation.status,
+        notes: input.notes?.trim() || '',
+        point1Details: input.point1Details,
+        point2Details: input.point2Details,
+        point3Details: input.point3Details,
+        createdBy: user.fullName,
+        createdAt: nowIso,
+      };
+
+      setDailyCashierRecaps((prev) => [newRecord, ...prev]);
+      appendLocalAudit(
+        'Rekap Harian',
+        'SAVE_DAILY_RECAP',
+        `Rekap Harian ${recapNumber} (${cashierName}) tanggal ${recapDate}: status ${evaluation.status}, selisih Rp${evaluation.varianceAmount.toLocaleString('id-ID')}`
+      );
+      return {
+        ok: true,
+        recap: newRecord,
+        message: `Rekap Pendapatan Harian ${recapNumber} (${cashierName}) tersimpan (${evaluation.status === 'KURANG' ? `Kurang Rp ${evaluation.varianceAmount.toLocaleString('id-ID')}` : evaluation.status === 'LEBIH' ? `Lebih Rp ${Math.abs(evaluation.varianceAmount).toLocaleString('id-ID')}` : 'PAS / Balance'}) tanpa mengubah jurnal akuntansi.`,
+      };
+    }
+
+    const { data, error } = await supabaseClient.rpc('emura_save_daily_cashier_recap', {
+      p_recap_date: recapDate,
+      p_cashier_id: targetCashierId,
+      p_point1_total: roundCurrency(input.point1Total),
+      p_point2_total: roundCurrency(input.point2Total),
+      p_point3_total: roundCurrency(input.point3Total),
+      p_drawer_cash_amount: evaluation.drawerCashAmount,
+      p_notes: input.notes?.trim() || '',
+      p_point1_details: input.point1Details,
+      p_point2_details: input.point2Details,
+      p_point3_details: input.point3Details,
+    });
+
+    if (error) {
+      return {
+        ok: false,
+        message: `Gagal menyimpan Rekap Harian: ${error.message}. Pastikan SQL Migrasi 0015 sudah dijalankan di Supabase.`,
+      };
+    }
+
+    const recapNo =
+      typeof data === 'object' && data !== null && 'recap_number' in data
+        ? String((data as Record<string, unknown>).recap_number)
+        : 'RKP';
+
+    await refreshAll();
+    return {
+      ok: true,
+      message: `Rekap Pendapatan Harian ${recapNo} (${cashierName}) berhasil disimpan (${evaluation.status}).`,
     };
   };
 
@@ -5914,6 +6364,7 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
         purchases,
         stockTransfers,
         stockAdjustments,
+        dailyCashierRecaps,
         expenses,
         depositTopups,
         customerPayments,
@@ -5938,6 +6389,7 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
     purchases,
     stockTransfers,
     stockAdjustments,
+    dailyCashierRecaps,
     expenses,
     depositTopups,
     customerPayments,
@@ -6005,6 +6457,7 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
       setPurchases(d.purchases);
       setStockTransfers(d.stockTransfers);
       setStockAdjustments(Array.isArray(d.stockAdjustments) ? d.stockAdjustments : []);
+      setDailyCashierRecaps(Array.isArray(d.dailyCashierRecaps) ? d.dailyCashierRecaps : []);
       setExpenses(d.expenses);
       setDepositTopups(d.depositTopups);
       setCustomerPayments(d.customerPayments);
@@ -6050,6 +6503,7 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
       purchases,
       stockTransfers,
       stockAdjustments,
+      dailyCashierRecaps,
       customExpenseCategories,
       customerPayments,
       rewardRedemptions,
@@ -6096,9 +6550,12 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
       resetTransactionsOnly,
       resetAllMasterData,
       submitPosSale,
+      deletePosSalesByIds,
+      deletePosSalesByDate,
       submitPurchase,
       submitStockTransfer,
       submitStockAdjustment,
+      submitDailyCashierRecap,
       payPurchaseDebt,
       submitDepositTopup,
       submitInternalTransfer,
@@ -6128,6 +6585,7 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
       purchases,
       stockTransfers,
       stockAdjustments,
+      dailyCashierRecaps,
       customExpenseCategories,
       customerPayments,
       rewardRedemptions,

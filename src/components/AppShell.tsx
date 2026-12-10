@@ -4,12 +4,14 @@ import {
   BarChart3,
   BookOpen,
   Boxes,
+  ClipboardCheck,
   LayoutDashboard,
   LogOut,
   Menu,
   PackagePlus,
   Settings,
   ShoppingCart,
+  UserMinus,
   Users,
   X,
 } from 'lucide-react';
@@ -17,7 +19,11 @@ import { NavLink, useLocation, useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import { useEmuraData } from '../context/EmuraDataContext';
 import type { EmuraRole, ModuleId } from '../types/emura';
-import { canManageStockTransfer, ROLE_SUMMARIES } from '../utils/rbac';
+import {
+  canManageStockTransfer,
+  canViewCashierShortageReport,
+  ROLE_SUMMARIES,
+} from '../utils/rbac';
 
 interface NavItem {
   id: string;
@@ -26,6 +32,8 @@ interface NavItem {
   label: string;
   icon: React.ComponentType<{ className?: string }>;
   requireStockTransfer?: boolean;
+  requireNotGudang?: boolean;
+  requireCashierShortageAccess?: boolean;
 }
 
 const NAV_ITEMS: NavItem[] = [
@@ -43,6 +51,22 @@ const NAV_ITEMS: NavItem[] = [
   { id: 'master', moduleId: 'master', path: '/master', label: 'Master Data', icon: Boxes },
   { id: 'akuntansi', moduleId: 'akuntansi', path: '/akuntansi', label: 'Akuntansi & Kas', icon: BookOpen },
   { id: 'laporan', moduleId: 'laporan', path: '/laporan', label: 'Laporan', icon: BarChart3 },
+  {
+    id: 'rekap_harian',
+    moduleId: 'rekap_harian',
+    path: '/rekap-harian',
+    label: 'Rekap Harian',
+    icon: ClipboardCheck,
+    requireNotGudang: true,
+  },
+  {
+    id: 'kekurangan_kasir',
+    moduleId: 'kekurangan_kasir',
+    path: '/kekurangan-kasir',
+    label: 'Kekurangan Kasir',
+    icon: UserMinus,
+    requireCashierShortageAccess: true,
+  },
   { id: 'pelanggan', moduleId: 'pelanggan', path: '/pelanggan', label: 'Pelanggan & Poin', icon: Users },
   { id: 'pengaturan', moduleId: 'pengaturan', path: '/pengaturan', label: 'Pengaturan & Audit', icon: Settings },
 ];
@@ -63,7 +87,9 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const visibleNavItems = NAV_ITEMS.filter(
     (item) =>
       canAccessModule(item.moduleId) &&
-      (!item.requireStockTransfer || canManageStockTransfer(user.role))
+      (!item.requireStockTransfer || canManageStockTransfer(user.role)) &&
+      (!item.requireNotGudang || user.role !== 'GUDANG') &&
+      (!item.requireCashierShortageAccess || canViewCashierShortageReport(user.role))
   );
 
   const handleLogout = async () => {

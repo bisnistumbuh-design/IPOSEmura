@@ -5,6 +5,7 @@ import { AuthProvider, useAuth } from './context/AuthContext';
 import { EmuraDataProvider } from './context/EmuraDataContext';
 import { AkuntansiPage } from './pages/AkuntansiPage';
 import { DashboardPage } from './pages/DashboardPage';
+import { KekuranganKasirPage } from './pages/KekuranganKasirPage';
 import { LaporanPage } from './pages/LaporanPage';
 import { LoginPage } from './pages/LoginPage';
 import { MasterPage } from './pages/MasterPage';
@@ -12,6 +13,7 @@ import { PelangganPage } from './pages/PelangganPage';
 import { PembelianPage } from './pages/PembelianPage';
 import { PengaturanPage } from './pages/PengaturanPage';
 import { PosPage } from './pages/PosPage';
+import { RekapHarianPage } from './pages/RekapHarianPage';
 
 function ProtectedRoute({ children }: { children: React.ReactNode }) {
   const { user } = useAuth();
@@ -83,6 +85,22 @@ function AppRoutes() {
         element={
           <ProtectedRoute>
             <LaporanPage />
+          </ProtectedRoute>
+        }
+      />
+      <Route
+        path="/rekap-harian"
+        element={
+          <ProtectedRoute>
+            <RekapHarianPage />
+          </ProtectedRoute>
+        }
+      />
+      <Route
+        path="/kekurangan-kasir"
+        element={
+          <ProtectedRoute>
+            <KekuranganKasirPage />
           </ProtectedRoute>
         }
       />

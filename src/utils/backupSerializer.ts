@@ -151,6 +151,16 @@ export function parseAndValidateBackupJson(
       };
     }
 
+    if (
+      parsed.data.dailyCashierRecaps !== undefined &&
+      !Array.isArray(parsed.data.dailyCashierRecaps)
+    ) {
+      return {
+        ok: false,
+        message: 'Bagian "dailyCashierRecaps" pada file backup tidak valid.',
+      };
+    }
+
     const expectedChecksum = computeBackupChecksum(parsed.data as EmuraBackupPayload['data']);
     if (parsed.checksum && parsed.checksum !== expectedChecksum) {
       return {
