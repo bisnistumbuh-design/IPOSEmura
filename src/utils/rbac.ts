@@ -36,6 +36,13 @@ export const ACCESS_CHECKLIST_ITEMS: AccessChecklistItem[] = [
     moduleId: 'pos',
   },
   {
+    key: 'penjualan',
+    label: 'Daftar Penjualan (POS)',
+    description: 'Melihat daftar penjualan Harian, Bulanan & Range serta hapus transaksi terintegrasi (hapus khusus Master/Owner/Admin).',
+    isModule: true,
+    moduleId: 'penjualan',
+  },
+  {
     key: 'pembelian',
     label: 'Pembelian & Mutasi Gudang→Toko',
     description: 'Input faktur pembelian barang serta Mutasi Gudang ke Toko (kecuali Kasir & Keuangan).',
@@ -66,7 +73,7 @@ export const ACCESS_CHECKLIST_ITEMS: AccessChecklistItem[] = [
   {
     key: 'rekap_harian',
     label: 'Rekap Pendapatan Harian',
-    description: 'Rekap saldo akhir deposit, tunai fisik per jenis, pengeluaran KAS & balance laci kasir.',
+    description: 'Rekap total penjualan saldo terjual per saldo, tunai fisik per jenis, pengeluaran KAS & balance laci kasir.',
     isModule: true,
     moduleId: 'rekap_harian',
   },
@@ -145,6 +152,7 @@ export const ROLE_PERMISSION_MATRIX: Record<
   MASTER: {
     dashboard: ['VIEW', 'EXPORT'],
     pos: ['VIEW', 'CREATE', 'EDIT', 'APPROVE', 'VOID', 'EXPORT'],
+    penjualan: ['VIEW', 'VOID', 'EXPORT'],
     pembelian: ['VIEW', 'CREATE', 'EDIT', 'APPROVE', 'VOID', 'EXPORT'],
     master: ['VIEW', 'CREATE', 'EDIT', 'APPROVE', 'EXPORT', 'ADMIN'],
     akuntansi: ['VIEW', 'CREATE', 'EDIT', 'APPROVE', 'VOID', 'EXPORT'],
@@ -157,6 +165,7 @@ export const ROLE_PERMISSION_MATRIX: Record<
   OWNER: {
     dashboard: ['VIEW', 'EXPORT'],
     pos: ['VIEW', 'CREATE', 'APPROVE', 'VOID', 'EXPORT'],
+    penjualan: ['VIEW', 'VOID', 'EXPORT'],
     pembelian: ['VIEW', 'CREATE', 'APPROVE', 'VOID', 'EXPORT'],
     master: ['VIEW', 'CREATE', 'EDIT', 'APPROVE', 'EXPORT'],
     akuntansi: ['VIEW', 'CREATE', 'APPROVE', 'EXPORT'],
@@ -169,6 +178,7 @@ export const ROLE_PERMISSION_MATRIX: Record<
   ADMIN: {
     dashboard: ['VIEW'],
     pos: ['VIEW', 'CREATE', 'EDIT', 'EXPORT'],
+    penjualan: ['VIEW', 'VOID', 'EXPORT'],
     pembelian: ['VIEW', 'CREATE', 'EDIT', 'EXPORT'],
     master: ['VIEW', 'CREATE', 'EDIT', 'EXPORT'],
     akuntansi: [],
@@ -181,6 +191,7 @@ export const ROLE_PERMISSION_MATRIX: Record<
   KEUANGAN: {
     dashboard: ['VIEW', 'EXPORT'],
     pos: ['VIEW'],
+    penjualan: ['VIEW', 'EXPORT'],
     pembelian: ['VIEW', 'APPROVE', 'EXPORT'],
     master: ['VIEW', 'CREATE', 'EDIT'],
     akuntansi: ['VIEW', 'CREATE', 'EDIT', 'APPROVE', 'EXPORT'],
@@ -193,6 +204,7 @@ export const ROLE_PERMISSION_MATRIX: Record<
   KASIR: {
     dashboard: ['VIEW'],
     pos: ['VIEW', 'CREATE'],
+    penjualan: ['VIEW'],
     pembelian: [],
     master: [],
     akuntansi: [],
@@ -205,6 +217,7 @@ export const ROLE_PERMISSION_MATRIX: Record<
   GUDANG: {
     dashboard: ['VIEW'],
     pos: [],
+    penjualan: [],
     pembelian: ['VIEW', 'CREATE', 'EDIT'],
     master: ['VIEW', 'CREATE', 'EDIT'],
     akuntansi: [],
@@ -312,6 +325,10 @@ export function canResetMasterData(role: EmuraRole): boolean {
 
 export function canDeletePosTransactions(role: EmuraRole): boolean {
   return role === 'ADMIN';
+}
+
+export function canDeleteSalesFromList(role: EmuraRole): boolean {
+  return role === 'ADMIN' || role === 'OWNER' || role === 'MASTER';
 }
 
 export function canBackdatePosSale(role: EmuraRole): boolean {

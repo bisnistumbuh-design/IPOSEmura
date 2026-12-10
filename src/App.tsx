@@ -12,6 +12,7 @@ import { MasterPage } from './pages/MasterPage';
 import { PelangganPage } from './pages/PelangganPage';
 import { PembelianPage } from './pages/PembelianPage';
 import { PengaturanPage } from './pages/PengaturanPage';
+import { PenjualanPage } from './pages/PenjualanPage';
 import { PosPage } from './pages/PosPage';
 import { RekapHarianPage } from './pages/RekapHarianPage';
 
@@ -45,6 +46,14 @@ function AppRoutes() {
         element={
           <ProtectedRoute>
             <PosPage />
+          </ProtectedRoute>
+        }
+      />
+      <Route
+        path="/penjualan"
+        element={
+          <ProtectedRoute>
+            <PenjualanPage />
           </ProtectedRoute>
         }
       />

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -10,6 +10,7 @@ import {
   Trash2,
   Upload,
 } from 'lucide-react';
+import { useSearchParams } from 'react-router-dom';
 import { AccessDeniedView } from '../components/AccessDeniedView';
 import { AccessChecklistSection } from '../components/settings/AccessChecklistSection';
 import { useAuth } from '../context/AuthContext';
@@ -24,6 +25,8 @@ import {
   downloadMigration0014Sql,
   downloadMigration0015Sql,
   downloadMigration0016Sql,
+  downloadMigration0017Sql,
+  downloadMigration0018Sql,
   SQL_MIGRATION_0008_CONTENT,
   SQL_MIGRATION_0008_FILENAME,
   SQL_MIGRATION_0009_CONTENT,
@@ -42,6 +45,10 @@ import {
   SQL_MIGRATION_0015_FILENAME,
   SQL_MIGRATION_0016_CONTENT,
   SQL_MIGRATION_0016_FILENAME,
+  SQL_MIGRATION_0017_CONTENT,
+  SQL_MIGRATION_0017_FILENAME,
+  SQL_MIGRATION_0018_CONTENT,
+  SQL_MIGRATION_0018_FILENAME,
 } from '../data/sqlMigrations';
 import type { EmuraBackupPayload, EmuraRole, ModuleId } from '../types/emura';
 import { downloadBackupJsonFile, parseAndValidateBackupJson } from '../utils/backupSerializer';
@@ -54,6 +61,7 @@ const ROLES: EmuraRole[] = ['MASTER', 'OWNER', 'ADMIN', 'KEUANGAN', 'KASIR', 'GU
 const MODULES: { id: ModuleId; label: string }[] = [
   { id: 'dashboard', label: 'Dashboard' },
   { id: 'pos', label: 'Penjualan POS' },
+  { id: 'penjualan', label: 'Daftar Penjualan' },
   { id: 'pembelian', label: 'Pembelian & Mutasi' },
   { id: 'master', label: 'Master Data & Impor' },
   { id: 'akuntansi', label: 'Akuntansi & Biaya' },
@@ -64,10 +72,13 @@ const MODULES: { id: ModuleId; label: string }[] = [
   { id: 'pengaturan', label: 'Pengaturan & Akses' },
 ];
 
+const VALID_PENGATURAN_TABS: PengaturanTab[] = ['akses', 'backup', 'reset', 'sql', 'audit'];
+
 export function PengaturanPage({ initialTab = 'akses' }: { initialTab?: PengaturanTab }) {
-  const { user } = useAuth();
+  const { user, isDemoMode } = useAuth();
   const {
     auditLogs,
+    isResetV2Ready,
     canAccessModule,
     exportFullBackup,
     restoreFullBackupJson,
@@ -75,7 +86,19 @@ export function PengaturanPage({ initialTab = 'akses' }: { initialTab?: Pengatur
     resetAllMasterData,
   } = useEmuraData();
 
-  const [tab, setTab] = useState<PengaturanTab>(initialTab);
+  const [searchParams, setSearchParams] = useSearchParams();
+  const queryTab = searchParams.get('tab') as PengaturanTab | null;
+  const [tab, setTab] = useState<PengaturanTab>(() =>
+    queryTab && VALID_PENGATURAN_TABS.includes(queryTab) ? queryTab : initialTab
+  );
+
+  useEffect(() => {
+    const qt = searchParams.get('tab') as PengaturanTab | null;
+    if (qt && VALID_PENGATURAN_TABS.includes(qt)) {
+      setTab(qt);
+    }
+  }, [searchParams]);
+
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
 
   // Backup & Restore state
@@ -90,8 +113,8 @@ export function PengaturanPage({ initialTab = 'akses' }: { initialTab?: Pengatur
 
   // SQL Copy feedback
   const [selectedMigration, setSelectedMigration] = useState<
-    '0016' | '0015' | '0014' | '0013' | '0012' | '0011' | '0010' | '0009' | '0008'
-  >('0016');
+    '0018' | '0017' | '0016' | '0015' | '0014' | '0013' | '0012' | '0011' | '0010' | '0009' | '0008'
+  >('0018');
   const [sqlCopied, setSqlCopied] = useState(false);
 
   if (!user || !canAccessModule('pengaturan')) {
@@ -105,6 +128,7 @@ export function PengaturanPage({ initialTab = 'akses' }: { initialTab?: Pengatur
   }
 
   const allowDestructiveOps = canResetMasterData(user.role);
+  const isTrxResetBlocked = !isDemoMode && !isResetV2Ready;
 
   const handleDownloadBackupJson = () => {
     setFeedback(null);
@@ -145,6 +169,13 @@ export function PengaturanPage({ initialTab = 'akses' }: { initialTab?: Pengatur
   };
 
   const handleResetTransactions = async () => {
+    if (isTrxResetBlocked) {
+      setFeedback({
+        ok: false,
+        text: 'Blokir Keamanan Aktif: Jalankan SQL Migrasi 0017 di tab SQL Migrasi 0017 terlebih dahulu sebelum menggunakan HAPUS TRANSAKSI.',
+      });
+      return;
+    }
     if (trxConfirmInput.trim().toUpperCase() !== 'HAPUS TRANSAKSI') {
       setFeedback({
         ok: false,
@@ -177,7 +208,11 @@ export function PengaturanPage({ initialTab = 'akses' }: { initialTab?: Pengatur
   };
 
   const activeSqlFilename =
-    selectedMigration === '0016'
+    selectedMigration === '0018'
+      ? SQL_MIGRATION_0018_FILENAME
+      : selectedMigration === '0017'
+      ? SQL_MIGRATION_0017_FILENAME
+      : selectedMigration === '0016'
       ? SQL_MIGRATION_0016_FILENAME
       : selectedMigration === '0015'
       ? SQL_MIGRATION_0015_FILENAME
@@ -195,7 +230,11 @@ export function PengaturanPage({ initialTab = 'akses' }: { initialTab?: Pengatur
       ? SQL_MIGRATION_0009_FILENAME
       : SQL_MIGRATION_0008_FILENAME;
   const activeSqlContent =
-    selectedMigration === '0016'
+    selectedMigration === '0018'
+      ? SQL_MIGRATION_0018_CONTENT
+      : selectedMigration === '0017'
+      ? SQL_MIGRATION_0017_CONTENT
+      : selectedMigration === '0016'
       ? SQL_MIGRATION_0016_CONTENT
       : selectedMigration === '0015'
       ? SQL_MIGRATION_0015_CONTENT
@@ -214,7 +253,9 @@ export function PengaturanPage({ initialTab = 'akses' }: { initialTab?: Pengatur
       : SQL_MIGRATION_0008_CONTENT;
 
   const handleDownloadActiveSql = () => {
-    if (selectedMigration === '0016') downloadMigration0016Sql();
+    if (selectedMigration === '0018') downloadMigration0018Sql();
+    else if (selectedMigration === '0017') downloadMigration0017Sql();
+    else if (selectedMigration === '0016') downloadMigration0016Sql();
     else if (selectedMigration === '0015') downloadMigration0015Sql();
     else if (selectedMigration === '0014') downloadMigration0014Sql();
     else if (selectedMigration === '0013') downloadMigration0013Sql();
@@ -239,7 +280,7 @@ export function PengaturanPage({ initialTab = 'akses' }: { initialTab?: Pengatur
     { id: 'akses', label: 'Ceklist Hak Akses' },
     { id: 'backup', label: 'Backup & Restore JSON' },
     { id: 'reset', label: 'Reset Data (2 Mode)' },
-    { id: 'sql', label: 'SQL Migrasi 0016' },
+    { id: 'sql', label: 'SQL Migrasi 0017' },
     { id: 'audit', label: 'Matriks & Audit' },
   ];
 
@@ -251,7 +292,7 @@ export function PengaturanPage({ initialTab = 'akses' }: { initialTab?: Pengatur
             Pengaturan, Hak Akses &amp; Backup Data
           </h1>
           <p className="mt-1 text-sm text-slate-600">
-            Atur ceklist hak akses per akun, backup/restore file JSON lokal (hemat storage Supabase), reset data, dan unduh migrasi SQL 0016.
+            Atur ceklist hak akses per akun, backup/restore file JSON lokal (hemat storage Supabase), reset data, dan unduh migrasi SQL 0017.
           </p>
         </div>
 
@@ -262,6 +303,7 @@ export function PengaturanPage({ initialTab = 'akses' }: { initialTab?: Pengatur
               type="button"
               onClick={() => {
                 setTab(item.id);
+                setSearchParams({ tab: item.id }, { replace: true });
                 setFeedback(null);
               }}
               className={`rounded-md px-3 py-1.5 text-xs font-semibold whitespace-nowrap ${
@@ -397,6 +439,24 @@ export function PengaturanPage({ initialTab = 'akses' }: { initialTab?: Pengatur
                 </p>
               </div>
             </div>
+            {isTrxResetBlocked && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-300 bg-rose-50 px-3 py-2.5 text-xs text-rose-900">
+                <span>
+                  <strong>HAPUS TRANSAKSI versi lama diblokir:</strong> Jalankan SQL Migrasi <strong>0017</strong> terlebih dahulu agar saldo Deposit/KAS dipulihkan dengan aman.
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTab('sql');
+                    setSelectedMigration('0017');
+                    setSearchParams({ tab: 'sql' }, { replace: true });
+                  }}
+                  className="inline-flex h-8 items-center rounded-md bg-rose-700 px-3 text-[11px] font-semibold text-white hover:bg-rose-800 whitespace-nowrap shrink-0"
+                >
+                  Buka SQL Migrasi 0017
+                </button>
+              </div>
+            )}
             <div className="space-y-2 text-xs">
               <label htmlFor="reset-trx-input" className="block font-semibold text-slate-700">
                 Ketik <code>HAPUS TRANSAKSI</code> untuk konfirmasi:
@@ -405,13 +465,14 @@ export function PengaturanPage({ initialTab = 'akses' }: { initialTab?: Pengatur
                 id="reset-trx-input"
                 type="text"
                 value={trxConfirmInput}
+                disabled={isTrxResetBlocked}
                 onChange={(e) => setTrxConfirmInput(e.target.value)}
                 placeholder="HAPUS TRANSAKSI"
-                className="h-10 w-full rounded-lg border border-amber-300 bg-white px-3 font-mono uppercase"
+                className="h-10 w-full rounded-lg border border-amber-300 bg-white px-3 font-mono uppercase disabled:bg-slate-100"
               />
               <button
                 type="button"
-                disabled={resetting || !allowDestructiveOps}
+                disabled={resetting || !allowDestructiveOps || isTrxResetBlocked}
                 onClick={handleResetTransactions}
                 className="inline-flex h-10 w-full items-center justify-center rounded-lg bg-amber-700 px-4 text-xs font-bold text-white hover:bg-amber-800 disabled:opacity-50"
               >
@@ -472,8 +533,12 @@ export function PengaturanPage({ initialTab = 'akses' }: { initialTab?: Pengatur
                   Migrasi Supabase: {activeSqlFilename}
                 </h2>
                 <p className="mt-0.5 text-xs text-slate-600">
-                  {selectedMigration === '0016'
-                    ? 'Terbaru (0016): Tanggal entry POS mundur (khusus Owner/Admin/Master), integrasi rekening Transfer & QRIS di POS untuk semua level (termasuk Kasir), hapus nota POS per tanggal khusus Admin, dan perbaikan HAPUS TRANSAKSI mengembalikan Saldo KAS Konsolidasi & Saldo Digital ke saldo awal.'
+                  {selectedMigration === '0018'
+                    ? 'Terbaru (0018): Modul Daftar Penjualan (/penjualan) dengan filter Harian/Bulanan/Range serta otorisasi hapus nota POS terintegrasi penuh (Stok, Deposit, KAS, Piutang, Poin, Voucher & GL) untuk Master, Owner & Admin.'
+                    : selectedMigration === '0017'
+                    ? 'Migrasi 0017: Penjaga versi skema & pemblokiran HAPUS TRANSAKSI versi lama, penguatan rollback Saldo Digital (fallback produk & selisih saldo awal-akhir) pada reset & hapus POS Admin, serta RPC Koreksi Saldo Deposit beraudit.'
+                    : selectedMigration === '0016'
+                    ? 'Migrasi 0016: Tanggal entry POS mundur (khusus Owner/Admin/Master), integrasi rekening Transfer & QRIS di POS untuk semua level (termasuk Kasir), hapus nota POS per tanggal khusus Admin, dan perbaikan HAPUS TRANSAKSI mengembalikan Saldo KAS Konsolidasi & Saldo Digital ke saldo awal.'
                     : selectedMigration === '0015'
                     ? 'Migrasi 0015: Tabel Rekap Pendapatan Harian (Non-GL) & Laporan Kekurangan Kasir, penegakan blokir akses Kekurangan Kasir bagi Kasir dan Gudang, serta integrasi Reset 2 Mode.'
                     : selectedMigration === '0014'
@@ -498,6 +563,34 @@ export function PengaturanPage({ initialTab = 'akses' }: { initialTab?: Pengatur
                 <button
                   type="button"
                   onClick={() => {
+                    setSelectedMigration('0018');
+                    setSqlCopied(false);
+                  }}
+                  className={`rounded-md px-2.5 py-1 ${
+                    selectedMigration === '0018'
+                      ? 'bg-[#0B5B43] text-white'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  0018 (Terbaru)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectedMigration('0017');
+                    setSqlCopied(false);
+                  }}
+                  className={`rounded-md px-2.5 py-1 ${
+                    selectedMigration === '0017'
+                      ? 'bg-[#0B5B43] text-white'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  0017
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
                     setSelectedMigration('0016');
                     setSqlCopied(false);
                   }}
@@ -507,7 +600,7 @@ export function PengaturanPage({ initialTab = 'akses' }: { initialTab?: Pengatur
                       : 'text-slate-600 hover:text-slate-900'
                   }`}
                 >
-                  0016 (Terbaru)
+                  0016
                 </button>
                 <button
                   type="button"

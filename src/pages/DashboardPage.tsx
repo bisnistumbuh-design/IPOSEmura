@@ -63,7 +63,7 @@ export function DashboardPage() {
         range: resolvedRange,
         products,
         salesRows,
-        useLiveSalesOnly: !isDemoMode && salesRows.length > 0,
+        useLiveSalesOnly: !isDemoMode,
       }),
     [resolvedRange, products, salesRows, isDemoMode]
   );

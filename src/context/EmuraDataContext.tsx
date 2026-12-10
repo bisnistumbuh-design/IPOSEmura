@@ -57,6 +57,7 @@ import type {
 } from '../types/emura';
 import { buildBackupPayload } from '../utils/backupSerializer';
 import { evaluateDailyCashierVariance, toJakartaYmd } from '../utils/dailyRecapCalculator';
+import { formatRupiah } from '../utils/formatters';
 import {
   calculateCartSummary,
   calculateSplitPayment,
@@ -90,6 +91,7 @@ import {
 import {
   canBackdatePosSale,
   canDeletePosTransactions,
+  canDeleteSalesFromList,
   canManageAppUsers,
   canManageCatalogAndSuppliers,
   canManageCustomersAndDiscounts,
@@ -393,6 +395,8 @@ interface EmuraDataContextValue {
   depositTopups: DepositTopupRecord[];
   isLoading: boolean;
   syncNotice: string | null;
+  schemaVersion: string | null;
+  isResetV2Ready: boolean;
   refreshAll: () => Promise<void>;
 
   canAccessModule: (moduleId: ModuleId) => boolean;
@@ -416,6 +420,11 @@ interface EmuraDataContextValue {
 
   addDepositAccount: (input: DepositAccountInput) => Promise<MutationResult>;
   updateDepositAccount: (id: string, input: DepositAccountInput) => Promise<MutationResult>;
+  adjustDepositBalance: (
+    depositAccountId: string,
+    newBalance: number,
+    reason: string
+  ) => Promise<MutationResult>;
   deleteDepositAccount: (id: string) => Promise<MutationResult>;
 
   addCashAccount: (input: CashAccountInput) => Promise<MutationResult>;
@@ -486,6 +495,7 @@ function makeCode(raw: string, fallbackPrefix: string): string {
 const ALL_MODULE_IDS: ModuleId[] = [
   'dashboard',
   'pos',
+  'penjualan',
   'pembelian',
   'master',
   'akuntansi',
@@ -531,6 +541,10 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
   const [depositTopups, setDepositTopups] = useState<DepositTopupRecord[]>([]);
   const [isLoading, setIsLoading] = useState(false);
   const [syncNotice, setSyncNotice] = useState<string | null>(null);
+  const [schemaVersion, setSchemaVersion] = useState<string | null>(() =>
+    isDemoMode ? '0017' : null
+  );
+  const [isResetV2Ready, setIsResetV2Ready] = useState<boolean>(() => isDemoMode);
 
   const registerLocalProductKind = useCallback((rawName?: string, stockMode: ProductType = 'FISIK') => {
     const clean = (rawName ?? '').trim().replace(/\s+/g, ' ');
@@ -770,6 +784,8 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
     if (!user) return;
     if (isDemoMode || !isSupabaseConfigured || !supabaseClient) {
       setSyncNotice(null);
+      setSchemaVersion('0017');
+      setIsResetV2Ready(true);
       return;
     }
 
@@ -807,6 +823,7 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
         adjRes,
         adjItemsRes,
         recapRes,
+        schemaProbeRes,
       ] = await Promise.all([
         supabaseClient.from('products').select('*').order('created_at', { ascending: false }),
         supabaseClient.from('categories').select('*').order('code'),
@@ -841,7 +858,19 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
           .select('*')
           .order('recap_date', { ascending: false })
           .order('created_at', { ascending: false }),
+        supabaseClient.rpc('emura_get_schema_version'),
       ]);
+
+      const schemaData =
+        !schemaProbeRes.error &&
+        schemaProbeRes.data &&
+        typeof schemaProbeRes.data === 'object'
+          ? (schemaProbeRes.data as Record<string, unknown>)
+          : null;
+      const detectedSchemaVersion = schemaData?.version ? String(schemaData.version) : null;
+      const detectedResetV2Ready = Boolean(schemaData?.reset_v2_ready);
+      setSchemaVersion(detectedSchemaVersion);
+      setIsResetV2Ready(detectedResetV2Ready);
 
       const loadedDepositList: DepositAccount[] = (depRes.data ?? []).map((d) => ({
         id: d.id,
@@ -1169,7 +1198,8 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
         kindRes.error ||
         promoRes.error ||
         adjRes.error ||
-        recapRes.error
+        recapRes.error ||
+        !detectedResetV2Ready
       ) {
         setSyncNotice(
           recapRes.error
@@ -1178,7 +1208,9 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
               ? 'Fitur Penyesuaian Stok (Stok Opname) belum dimigrasi di Supabase. Jalankan SQL Migrasi 0014_stock_opname_and_bulk_import_fixes.sql di Pengaturan.'
               : kindRes.error || promoRes.error
                 ? 'Sebagian fitur terbaru (Jenis Produk Custom & Kode Diskon Promo) belum dimigrasi. Jalankan SQL Migrasi 0010_custom_jenis_deposit_pos_and_promo_codes.sql di Pengaturan.'
-                : 'Sebagian tabel/RPC terbaru belum dimigrasi di Supabase. Jalankan migrasi SQL terbaru melalui tab SQL Migrasi di Pengaturan.'
+                : !detectedResetV2Ready
+                  ? 'Pengaman HAPUS TRANSAKSI v2 & Koreksi Saldo Deposit belum dimigrasi di Supabase. Jalankan SQL Migrasi 0017 di Pengaturan → SQL Migrasi 0017.'
+                  : 'Sebagian tabel/RPC terbaru belum dimigrasi di Supabase. Jalankan migrasi SQL terbaru melalui tab SQL Migrasi di Pengaturan.'
         );
       }
 
@@ -1274,6 +1306,7 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
             return {
               id: tx.id,
               createdAt: tx.createdAt,
+              saleDate: tx.saleDate,
               grandTotal: tx.grandTotal,
               cogsTotal: tx.cogsTotal,
               hasDigitalItem: tx.items.some((i) => i.productType === 'SALDO_DIGITAL'),
@@ -1660,6 +1693,8 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
     if (isDemoMode) {
       setAppUsers((prev) => (prev.length > 0 ? prev : DEMO_APP_USERS));
       setSyncNotice(null);
+      setSchemaVersion('0017');
+      setIsResetV2Ready(true);
       return;
     }
     void refreshAll();
@@ -2373,6 +2408,89 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
     await recordSupabaseAudit('Master Data', 'UPDATE_DEPOSIT', 'deposit_accounts', id, `Edit deposit ${cleanCode}`, input);
     await refreshAll();
     return { ok: true, message: `Akun deposit ${cleanCode} berhasil diperbarui.` };
+  };
+
+  const adjustDepositBalance = async (
+    depositAccountId: string,
+    newBalance: number,
+    reason: string
+  ): Promise<MutationResult> => {
+    if (!user || !canManageFinanceAccounts(user.role)) {
+      return {
+        ok: false,
+        message: 'Hanya MASTER, OWNER, atau KEUANGAN yang dapat melakukan koreksi saldo deposit.',
+      };
+    }
+    const target = depositAccounts.find((d) => d.id === depositAccountId);
+    if (!target) {
+      return { ok: false, message: 'Akun deposit tidak ditemukan.' };
+    }
+    if (!Number.isFinite(newBalance) || newBalance < 0) {
+      return { ok: false, message: 'Nominal saldo baru tidak valid atau tidak boleh negatif.' };
+    }
+    const cleanReason = reason.trim();
+    if (cleanReason.length < 3) {
+      return {
+        ok: false,
+        message: 'Alasan koreksi saldo wajib diisi (minimal 3 karakter) untuk log audit.',
+      };
+    }
+
+    const beforeBalance = roundCurrency(target.balance);
+    const afterBalance = roundCurrency(newBalance);
+    const delta = roundCurrency(afterBalance - beforeBalance);
+    const depLabel = resolveDepositBalanceName(target);
+    const deltaSign = delta >= 0 ? '+' : '-';
+
+    if (isDemoMode || !supabaseClient || !user.tenantId) {
+      setDepositAccounts((prev) =>
+        prev.map((d) => (d.id === depositAccountId ? { ...d, balance: afterBalance } : d))
+      );
+      appendLocalAudit(
+        'Master Data',
+        'ADJUST_DEPOSIT_BALANCE',
+        `Koreksi saldo ${depLabel} (${formatRupiah(beforeBalance)} -> ${formatRupiah(
+          afterBalance
+        )}, ${deltaSign}${formatRupiah(Math.abs(delta))}): ${cleanReason}`
+      );
+      return {
+        ok: true,
+        message: `Saldo ${depLabel} berhasil dikoreksi dari ${formatRupiah(
+          beforeBalance
+        )} menjadi ${formatRupiah(afterBalance)} (${deltaSign}${formatRupiah(
+          Math.abs(delta)
+        )}).`,
+      };
+    }
+
+    const { error } = await supabaseClient.rpc('emura_adjust_deposit_balance', {
+      p_deposit_account_id: depositAccountId,
+      p_new_balance: afterBalance,
+      p_reason: cleanReason,
+    });
+
+    if (error) {
+      const isMissingRpc =
+        error.message.includes('emura_adjust_deposit_balance') ||
+        error.message.includes('PGRST202') ||
+        error.message.includes('Could not find the function');
+      return {
+        ok: false,
+        message: isMissingRpc
+          ? 'Fitur Koreksi Saldo beraudit memerlukan SQL Migrasi 0017 di Supabase. Silakan salin & jalankan Migrasi 0017 melalui Pengaturan → SQL Migrasi 0017.'
+          : `Gagal menyimpan koreksi saldo deposit: ${error.message}`,
+      };
+    }
+
+    await refreshAll();
+    return {
+      ok: true,
+      message: `Saldo ${depLabel} berhasil dikoreksi dari ${formatRupiah(
+        beforeBalance
+      )} menjadi ${formatRupiah(afterBalance)} (${deltaSign}${formatRupiah(
+        Math.abs(delta)
+      )}) dan tercatat di Log Audit.`,
+    };
   };
 
   const deleteDepositAccount = async (id: string): Promise<MutationResult> => {
@@ -3295,18 +3413,39 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
       };
     }
 
-    const { error } = await supabaseClient.rpc('emura_reset_transactions_only');
+    const { data: resetData, error } = await supabaseClient.rpc(
+      'emura_reset_transactions_only_v2'
+    );
     if (error) {
+      const isMissingV2 =
+        error.message.includes('emura_reset_transactions_only_v2') ||
+        error.message.includes('PGRST202') ||
+        error.message.includes('Could not find the function');
       return {
         ok: false,
-        message: `Gagal menghapus data transaksi: ${error.message}. Pastikan migrasi 0016 sudah dijalankan di Supabase.`,
+        message: isMissingV2
+          ? 'Blokir Keamanan Aktif: Fungsi reset versi lama diblokir agar saldo Digipos/Deposit & KAS tidak terhapus tanpa rollback. Jalankan SQL Migrasi 0017 melalui Pengaturan → SQL Migrasi 0017 terlebih dahulu.'
+          : `Gagal menghapus data transaksi: ${error.message}`,
       };
     }
+
     await refreshAll();
+    const resObj =
+      typeof resetData === 'object' && resetData !== null
+        ? (resetData as Record<string, unknown>)
+        : {};
+    const deletedSalesCount = Number(resObj.deleted_sales ?? 0);
+    const depositDelta = Number(resObj.deposit_net_delta ?? 0);
+    const cashDelta = Number(resObj.cash_net_delta ?? 0);
+    const productsUpdated = Number(resObj.products_updated ?? 0);
+    const formatSignedRp = (val: number) =>
+      `${val >= 0 ? '+' : '-'}${formatRupiah(Math.abs(val))}`;
+
     return {
       ok: true,
-      message:
-        'Seluruh data transaksi di Supabase berhasil dihapus & saldo KAS Konsolidasi / Saldo Digital kembali ke saldo awal.',
+      message: `HAPUS TRANSAKSI v2 (0017) selesai: ${deletedSalesCount} nota POS dihapus, penyesuaian Saldo Digital ${formatSignedRp(
+        depositDelta
+      )}, Saldo KAS Konsolidasi ${formatSignedRp(cashDelta)}, dan ${productsUpdated} SKU stok dikembalikan ke saldo awal.`,
     };
   };
 
@@ -3388,16 +3527,16 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
     };
   };
 
-  // --- HAPUS TRANSAKSI KASIR POS PER TANGGAL / PER NOTA (KHUSUS ADMIN) ---
+  // --- HAPUS TRANSAKSI PENJUALAN POS (MENU PENJUALAN & KHUSUS ADMIN PER TANGGAL) ---
   const deletePosSalesByIds = async (
     saleIds: string[],
     reason?: string
   ): Promise<MutationResult> => {
-    if (!user || !canDeletePosTransactions(user.role)) {
+    if (!user || !canDeleteSalesFromList(user.role)) {
       return {
         ok: false,
         message:
-          'Akses ditolak: penghapusan transaksi Kasir POS per tanggal hanya diperbolehkan khusus untuk akun ADMIN.',
+          'Akses ditolak: penghapusan transaksi Penjualan POS hanya diperbolehkan untuk MASTER, OWNER, atau ADMIN.',
       };
     }
     const cleanIds = Array.from(new Set(saleIds.map((id) => id.trim()).filter(Boolean)));
@@ -3431,9 +3570,9 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
       setJournalEntries(res.journalEntries);
 
       appendLocalAudit(
-        'Kasir POS',
+        'Penjualan',
         'DELETE_POS_SALES',
-        `Admin menghapus ${res.deletedCount} nota POS (Omzet Rp${res.deletedOmzet.toLocaleString(
+        `${user.role} menghapus ${res.deletedCount} nota POS (Omzet Rp${res.deletedOmzet.toLocaleString(
           'id-ID'
         )})${reason?.trim() ? ` — ${reason.trim()}` : ''}`
       );
@@ -3454,9 +3593,13 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
       p_reason: reason?.trim() || null,
     });
     if (error) {
+      const needs0018 =
+        user.role !== 'ADMIN' && error.message.toLowerCase().includes('admin');
       return {
         ok: false,
-        message: `Gagal menghapus transaksi POS: ${error.message}. Pastikan migrasi 0016 sudah dijalankan.`,
+        message: needs0018
+          ? `Gagal menghapus transaksi POS sebagai ${user.role}: ${error.message} Jalankan SQL Migrasi 0018 di Pengaturan → SQL Migrasi 0018.`
+          : `Gagal menghapus transaksi POS: ${error.message}. Pastikan migrasi 0018 sudah dijalankan.`,
       };
     }
     await refreshAll();
@@ -3925,6 +4068,7 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
         {
           id: saleId,
           createdAt: txRecord.createdAt,
+          saleDate: txRecord.saleDate,
           grandTotal: netGrandTotal,
           cogsTotal,
           hasDigitalItem: saleItems.some((i) => i.productType === 'SALDO_DIGITAL'),
@@ -6514,6 +6658,8 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
       depositTopups,
       isLoading,
       syncNotice,
+      schemaVersion,
+      isResetV2Ready,
       refreshAll,
       canAccessModule,
       canViewSensitiveFinance,
@@ -6528,6 +6674,7 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
       deleteProduct,
       addDepositAccount,
       updateDepositAccount,
+      adjustDepositBalance,
       deleteDepositAccount,
       addCashAccount,
       updateCashAccount,
@@ -6596,6 +6743,8 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
       depositTopups,
       isLoading,
       syncNotice,
+      schemaVersion,
+      isResetV2Ready,
       refreshAll,
       canAccessModule,
       canViewSensitiveFinance,

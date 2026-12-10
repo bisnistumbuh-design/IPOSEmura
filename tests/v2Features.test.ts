@@ -39,6 +39,7 @@ import {
 import {
   canBackdatePosSale,
   canDeletePosTransactions,
+  canDeleteSalesFromList,
   canManageStockTransfer,
   canViewCashierShortageReport,
   resolveEffectiveModuleAccess,
@@ -57,6 +58,7 @@ import {
   evaluateDailyCashierVariance,
   filterAndSummarizeCashierRecaps,
 } from '../src/utils/dailyRecapCalculator';
+import { filterSalesList } from '../src/utils/salesList';
 import {
   calculateCartSummary,
   findExactBarcodeOrSkuMatch,
@@ -1551,7 +1553,7 @@ test('Impor XLSX DEFLATE (>130KB sharedStrings) & 5 template resmi berjalan tanp
   assert.equal(legacyRes.errors[0].includes('.xls'), true);
 });
 
-test('Rekap Pendapatan Harian: Poin 1 saldo deposit + rollback, Poin 2 uang tunai fisik per jenis, Poin 3 pengeluaran KAS, dan rumus selisih laci', () => {
+test('Rekap Pendapatan Harian: Poin 1 total penjualan saldo terjual per saldo, Poin 2 uang tunai fisik per jenis, Poin 3 pengeluaran KAS, dan rumus selisih laci', () => {
   const targetDate = '2026-12-08';
 
   const deposits = [
@@ -1569,7 +1571,8 @@ test('Rekap Pendapatan Harian: Poin 1 saldo deposit + rollback, Poin 2 uang tuna
 
   const sampleSales: SalesTransactionRecord[] = [
     // Nota hari target: campuran Fisik Voucher (30k) + Aksesoris (70k) + Saldo Digital (50k) = 150k, dibayar Tunai 90k + QRIS 60k
-    // Porsi fisik = 100k / 150k * 90k = 60k -> Voucher = 18k, Aksesoris = 42k
+    // Poin 1 (Penjualan Saldo Terjual) dep-a = 50k
+    // Poin 2 (Uang Tunai Fisik): porsi fisik = 100k / 150k * 90k = 60k -> Voucher = 18k, Aksesoris = 42k
     {
       id: 'sale-1',
       invoiceNumber: 'INV-1',
@@ -1671,7 +1674,7 @@ test('Rekap Pendapatan Harian: Poin 1 saldo deposit + rollback, Poin 2 uang tuna
         },
       ],
     },
-    // Penjualan Saldo Digital SETELAH targetDate (2026-12-09) memotong dep-a sebesar 100k -> harus di-rollback (+100k) ke saldo Poin 1 pada 2026-12-08
+    // Penjualan Saldo Digital SETELAH targetDate (2026-12-09) -> tidak boleh masuk Poin 1 pada 2026-12-08
     {
       id: 'sale-next-day',
       invoiceNumber: 'INV-3',
@@ -1712,7 +1715,6 @@ test('Rekap Pendapatan Harian: Poin 1 saldo deposit + rollback, Poin 2 uang tuna
     },
   ];
 
-  // Topup SETELAH targetDate ke dep-b sebesar 300k -> di-rollback (-300k) ke saldo Poin 1 pada 2026-12-08
   const topups = [
     {
       id: 'tp-next',
@@ -1788,9 +1790,15 @@ test('Rekap Pendapatan Harian: Poin 1 saldo deposit + rollback, Poin 2 uang tuna
     products: sampleProducts,
   });
 
-  // Poin 1: dep-a (1.5M + 100k rollback = 1.6M) + dep-b (800k - 300k rollback = 500k) = 2.1M (dep-off tidak aktif diabaikan)
+  // Poin 1: Total Penjualan Saldo Terjual pada 2026-12-08 = dep-a Rp 50.000 + dep-b Rp 0 = Rp 50.000
   assert.equal(comp.point1Details.length, 2);
-  assert.equal(comp.point1Total, 2_100_000);
+  const depALine = comp.point1Details.find((l) => l.depositAccountId === 'dep-a');
+  const depBLine = comp.point1Details.find((l) => l.depositAccountId === 'dep-b');
+  assert.equal(depALine?.soldAmount, 50_000);
+  assert.equal(depALine?.closingBalance, 50_000);
+  assert.equal(depALine?.transactionCount, 1);
+  assert.equal(depBLine?.soldAmount, 0);
+  assert.equal(comp.point1Total, 50_000);
 
   // Poin 2: Total fisik tunai = 60.000 (Voucher 18.000 + Aksesoris 42.000)
   assert.equal(comp.point2Total, 60_000);
@@ -1803,35 +1811,35 @@ test('Rekap Pendapatan Harian: Poin 1 saldo deposit + rollback, Poin 2 uang tuna
   assert.equal(comp.point3Details.length, 1);
   assert.equal(comp.point3Total, 25_000);
 
-  // Total sistem = (2.100.000 + 60.000) - 25.000 = 2.135.000
-  assert.equal(comp.systemTargetTotal, 2_135_000);
+  // Total sistem = (50.000 + 60.000) - 25.000 = 85.000
+  assert.equal(comp.systemTargetTotal, 85_000);
 
   // Uji rumus Selisih = ((Poin 1 + Poin 2) - Poin 3) - Uang di Laci
   const kurangEval = evaluateDailyCashierVariance({
     point1Total: comp.point1Total,
     point2Total: comp.point2Total,
     point3Total: comp.point3Total,
-    drawerCashAmount: 2_100_000,
+    drawerCashAmount: 80_000,
   });
   assert.equal(kurangEval.status, 'KURANG');
   assert.equal(kurangEval.isShortage, true);
-  assert.equal(kurangEval.varianceAmount, 35_000);
+  assert.equal(kurangEval.varianceAmount, 5_000);
 
   const lebihEval = evaluateDailyCashierVariance({
     point1Total: comp.point1Total,
     point2Total: comp.point2Total,
     point3Total: comp.point3Total,
-    drawerCashAmount: 2_150_000,
+    drawerCashAmount: 95_000,
   });
   assert.equal(lebihEval.status, 'LEBIH');
   assert.equal(lebihEval.isShortage, false);
-  assert.equal(lebihEval.varianceAmount, -15_000);
+  assert.equal(lebihEval.varianceAmount, -10_000);
 
   const pasEval = evaluateDailyCashierVariance({
     point1Total: comp.point1Total,
     point2Total: comp.point2Total,
     point3Total: comp.point3Total,
-    drawerCashAmount: 2_135_000,
+    drawerCashAmount: 85_000,
   });
   assert.equal(pasEval.status, 'PAS');
   assert.equal(pasEval.isShortage, false);
@@ -2728,11 +2736,530 @@ test('Kasir POS Tanggal Entry Backdate, Tujuan Akun QRIS & Transfer, & SQL Migra
   assert.equal(sql0016.includes('UPDATE public.deposit_accounts'), true);
 });
 
+test('Pemulihan Saldo Digipos (1.499.881 <-> 1.309.881), Fallback Produk/Selisih & Pengaman Migrasi 0017', () => {
+  const digiposAfterSale = {
+    id: 'dep-digipos',
+    code: 'DEP-DIGIPOS',
+    provider: 'Digipos Telkomsel',
+    accountName: '081200001111',
+    balance: 1_309_881,
+    isActive: true,
+  };
+  const kasTunai = {
+    id: 'kas-tunai',
+    code: 'KAS-1',
+    name: 'Kas Laci Tunai',
+    type: 'TUNAI' as const,
+    balance: 1_205_000,
+    isActive: true,
+  };
+  const digitalProduct = {
+    ...DEMO_PRODUCTS[0],
+    id: 'prod-digipos-190',
+    sku: 'DIGI-190',
+    itemName: 'Pulsa / Paket Digipos 190rb',
+    productType: 'SALDO_DIGITAL' as const,
+    depositAccountId: 'dep-digipos',
+    purchasePrice: 190_000,
+    sellingPrice: 205_000,
+  };
 
+  // Kasus 1: item.depositAccountId kosong & purchasePrice = 0, hanya tercatat product.depositAccountId dan opening-closing delta
+  const legacySale: SalesTransactionRecord = {
+    id: 'sale-nayla-1',
+    invoiceNumber: 'INV-NAYLA-001',
+    saleDate: '2026-12-10',
+    customerId: null,
+    customerCode: 'UMUM',
+    customerName: 'UMUM',
+    customerLevel: 'BARU',
+    cashierId: 'kasir-nayla',
+    cashierName: 'Nayla',
+    cashierUsername: 'nayla',
+    cashierRole: 'KASIR',
+    subtotal: 205_000,
+    discountTotal: 0,
+    grandTotal: 205_000,
+    cogsTotal: 190_000,
+    cashAllocated: 205_000,
+    qrisAllocated: 0,
+    transferAllocated: 0,
+    cashAccountId: 'kas-tunai',
+    transferAccountName: '',
+    receivableAmount: 0,
+    changeDue: 0,
+    paymentStatus: 'LUNAS',
+    createdAt: '2026-12-10T04:00:00.000Z',
+    items: [
+      {
+        id: 'si-nayla-1',
+        productId: digitalProduct.id,
+        sku: digitalProduct.sku,
+        itemName: digitalProduct.itemName,
+        productType: 'SALDO_DIGITAL',
+        // Sengaja dikosongkan untuk menguji fallback ke product.depositAccountId & selisih opening-closing
+        depositAccountId: undefined,
+        depositOpeningBalance: 1_499_881,
+        depositClosingBalance: 1_309_881,
+        qty: 1,
+        unitPrice: 205_000,
+        purchasePrice: 0,
+        lineTotal: 205_000,
+      },
+    ],
+  };
 
+  // 1a. Hapus per-nota Admin memulihkan Digipos dari 1.309.881 kembali persis ke 1.499.881
+  const singleRollback = rollbackPosSalesBatch({
+    saleIdsToDelete: ['sale-nayla-1'],
+    salesTransactions: [legacySale],
+    salesRows: [],
+    products: [digitalProduct],
+    depositAccounts: [digiposAfterSale],
+    cashAccounts: [kasTunai],
+    customers: [],
+    rewardRedemptions: [],
+    journalEntries: [],
+  });
+  assert.equal(singleRollback.totalDepositRestored, 190_000);
+  assert.equal(singleRollback.depositAccounts[0].balance, 1_499_881);
+  assert.equal(singleRollback.cashAccounts[0].balance, 1_000_000);
 
+  // 1b. Reset HAPUS TRANSAKSI juga memulihkan Digipos kembali persis ke 1.499.881
+  const resetRollback = rollbackAllTransactionsForReset({
+    cashAccounts: [kasTunai],
+    depositAccounts: [digiposAfterSale],
+    products: [digitalProduct],
+    customers: [],
+    salesTransactions: [legacySale],
+    purchases: [],
+    stockTransfers: [],
+    stockAdjustments: [],
+    expenses: [],
+    depositTopups: [],
+    customerPayments: [],
+    rewardRedemptions: [],
+    journalEntries: [],
+  });
+  assert.equal(resetRollback.depositAccounts[0].balance, 1_499_881);
+  assert.equal(resetRollback.cashAccounts[0].balance, 1_000_000);
 
+  // 2. Verifikasi SQL Migrasi 0017
+  const sql0017 = fs.readFileSync(
+    path.resolve(
+      process.cwd(),
+      'supabase',
+      'migrations',
+      '0017_versioned_reset_guard_and_deposit_balance_correction.sql'
+    ),
+    'utf8'
+  );
+  assert.equal(sql0017.includes('emura_get_schema_version()'), true);
+  assert.equal(sql0017.includes('emura_reset_transactions_only_v2()'), true);
+  assert.equal(sql0017.includes('emura_adjust_deposit_balance('), true);
+  assert.equal(sql0017.includes("v_role NOT IN ('MASTER', 'OWNER', 'KEUANGAN')"), true);
+  assert.equal(sql0017.includes('COALESCE(si.deposit_account_id, pr.deposit_account_id)'), true);
+  assert.equal(sql0017.includes('si.deposit_opening_balance - si.deposit_closing_balance'), true);
+  assert.equal(sql0017.includes('ADJUST_DEPOSIT_BALANCE'), true);
+  assert.equal(sql0017.includes('RESET_TRANSACTIONS_V2'), true);
 
+  // 3. Verifikasi EmuraDataContext hanya memanggil RPC v2 & memblokir fallback reset versi lama
+  const ctxSource = fs.readFileSync(
+    path.resolve(process.cwd(), 'src', 'context', 'EmuraDataContext.tsx'),
+    'utf8'
+  );
+  assert.equal(ctxSource.includes("'emura_reset_transactions_only_v2'"), true);
+  assert.equal(ctxSource.includes("'emura_reset_transactions_only'"), false);
+  assert.equal(ctxSource.includes("'emura_get_schema_version'"), true);
+  assert.equal(ctxSource.includes("'emura_adjust_deposit_balance'"), true);
+});
 
+test('Menu Penjualan (Harian/Bulanan/Range), RBAC & integrasi penuh hapus transaksi ke Laba/Rugi, Neraca, Buku Kas, Stok, Deposit, & Rekap Harian', () => {
+  // 1. RBAC Menu Penjualan & izin hapus daftar
+  assert.equal(resolveEffectiveModuleAccess('MASTER', 'penjualan', null), true);
+  assert.equal(resolveEffectiveModuleAccess('OWNER', 'penjualan', null), true);
+  assert.equal(resolveEffectiveModuleAccess('ADMIN', 'penjualan', null), true);
+  assert.equal(resolveEffectiveModuleAccess('KEUANGAN', 'penjualan', null), true);
+  assert.equal(resolveEffectiveModuleAccess('KASIR', 'penjualan', null), true);
+  assert.equal(resolveEffectiveModuleAccess('GUDANG', 'penjualan', null), false);
 
+  assert.equal(canDeleteSalesFromList('MASTER'), true);
+  assert.equal(canDeleteSalesFromList('OWNER'), true);
+  assert.equal(canDeleteSalesFromList('ADMIN'), true);
+  assert.equal(canDeleteSalesFromList('KEUANGAN'), false);
+  assert.equal(canDeleteSalesFromList('KASIR'), false);
+  assert.equal(canDeleteSalesFromList('GUDANG'), false);
+
+  // 2. Simulasi state toko setelah 2 transaksi POS (1 campuran tgl 2026-12-08 oleh Nayla, 1 fisik tgl 2026-11-20 oleh Budi)
+  const products = [
+    {
+      ...DEMO_PRODUCTS[0],
+      id: 'prod-vcr',
+      sku: 'VCR-10G',
+      name: 'Voucher Data 10GB',
+      jenisProduk: 'Voucher',
+      productType: 'FISIK' as const,
+      stockGudang: 10,
+      stockToko: 7, // 10 awal -> terjual 2 (sale-a) & 1 (sale-b)
+      stockQty: 17,
+      soldQty: 3,
+      soldRevenue: 75_000,
+      purchasePrice: 18_000,
+      sellingPrice: 25_000,
+    },
+  ];
+  const deposits = [
+    {
+      ...DEMO_DEPOSIT_ACCOUNTS[0],
+      id: 'dep-digipos',
+      code: 'DGP-1',
+      provider: 'Digipos',
+      accountName: 'Digipos Utama',
+      balance: 1_309_881, // 1.499.881 - 190.000 modal dari sale-a
+      isActive: true,
+    },
+  ];
+  const cashAccounts = [
+    { id: 'kas-tunai', code: 'KAS-1', name: 'Kas Laci', type: 'TUNAI' as const, balance: 1_075_000, isActive: true }, // 1jt + 50k (sale-a) + 25k (sale-b)
+    { id: 'kas-qris', code: 'QRS-1', name: 'QRIS Toko', type: 'QRIS' as const, balance: 300_000, isActive: true }, // 200k + 100k (sale-a)
+    { id: 'kas-bca', code: 'BCA-1', name: 'Bank BCA', type: 'BANK' as const, balance: 3_105_000, isActive: true }, // 3jt + 105k (sale-a)
+  ];
+  const customers = [
+    {
+      ...DEMO_CUSTOMERS[1],
+      id: 'cust-vip',
+      code: 'CUST-VIP',
+      name: 'Bima Member',
+      invoiceCount: 1,
+      totalBilled: 255_000,
+      totalPaid: 255_000,
+      receivableBalance: 0,
+      pointsBalance: 25,
+    },
+  ];
+
+  const salesTransactions: SalesTransactionRecord[] = [
+    {
+      id: 'sale-a',
+      invoiceNumber: 'INV-20261208-001',
+      saleDate: '2026-12-08',
+      createdAt: '2026-12-08T05:00:00.000Z',
+      cashierId: 'kasir-nayla',
+      cashierName: 'Nayla',
+      cashierUsername: 'nayla',
+      cashierRole: 'KASIR',
+      customerId: 'cust-vip',
+      customerCode: 'CUST-VIP',
+      customerName: 'Bima Member',
+      customerLevel: 'VIP',
+      paymentStatus: 'LUNAS',
+      subtotal: 255_000,
+      discountTotal: 0,
+      grandTotal: 255_000,
+      cogsTotal: 226_000, // 36k fisik + 190k deposit
+      cashAllocated: 50_000,
+      qrisAllocated: 100_000,
+      transferAllocated: 105_000,
+      receivableAmount: 0,
+      changeDue: 0,
+      cashAccountId: 'kas-tunai',
+      qrisAccountId: 'kas-qris',
+      qrisAccountName: 'QRIS Toko',
+      transferAccountId: 'kas-bca',
+      transferAccountName: 'Bank BCA',
+      items: [
+        {
+          id: 'item-a1',
+          productId: 'prod-vcr',
+          sku: 'VCR-10G',
+          itemName: 'Voucher Data 10GB',
+          productType: 'FISIK',
+          jenisProduk: 'Voucher',
+          qty: 2,
+          unitPrice: 25_000,
+          purchasePrice: 18_000,
+          lineTotal: 50_000,
+        },
+        {
+          id: 'item-a2',
+          productId: '__DIRECT_DEPOSIT__',
+          sku: 'DEP-DIRECT',
+          itemName: 'Isi Ulang Digipos 205K',
+          productType: 'SALDO_DIGITAL',
+          depositAccountId: 'dep-digipos',
+          depositAccountName: 'Digipos',
+          depositOpeningBalance: 1_499_881,
+          depositClosingBalance: 1_309_881,
+          qty: 1,
+          unitPrice: 205_000,
+          purchasePrice: 190_000,
+          lineTotal: 205_000,
+        },
+      ],
+    },
+    {
+      id: 'sale-b',
+      invoiceNumber: 'INV-20261120-001',
+      saleDate: '2026-11-20',
+      createdAt: '2026-11-20T06:00:00.000Z',
+      cashierId: 'kasir-budi',
+      cashierName: 'Budi',
+      cashierUsername: 'budi',
+      cashierRole: 'KASIR',
+      customerId: null,
+      customerCode: 'UMUM',
+      customerName: 'UMUM',
+      customerLevel: 'BARU',
+      paymentStatus: 'LUNAS',
+      subtotal: 25_000,
+      discountTotal: 0,
+      grandTotal: 25_000,
+      cogsTotal: 18_000,
+      cashAllocated: 25_000,
+      qrisAllocated: 0,
+      transferAllocated: 0,
+      receivableAmount: 0,
+      changeDue: 0,
+      cashAccountId: 'kas-tunai',
+      transferAccountName: '',
+      items: [
+        {
+          id: 'item-b1',
+          productId: 'prod-vcr',
+          sku: 'VCR-10G',
+          itemName: 'Voucher Data 10GB',
+          productType: 'FISIK',
+          jenisProduk: 'Voucher',
+          qty: 1,
+          unitPrice: 25_000,
+          purchasePrice: 18_000,
+          lineTotal: 25_000,
+        },
+      ],
+    },
+  ];
+
+  const ownerUser = {
+    id: 'owner-1',
+    fullName: 'Owner Emura',
+    email: 'owner@emura.id',
+    username: 'owner',
+    role: 'OWNER' as const,
+    storeName: 'EMURA Pusat',
+    tenantName: 'EMURA',
+  };
+  const naylaUser = {
+    id: 'kasir-nayla',
+    fullName: 'Nayla',
+    email: 'nayla@emura.id',
+    username: 'nayla',
+    role: 'KASIR' as const,
+    storeName: 'EMURA Pusat',
+    tenantName: 'EMURA',
+  };
+
+  // Uji filter Harian, Bulanan, Range Tanggal, & isolasi KASIR
+  const harianRes = filterSalesList({
+    transactions: salesTransactions,
+    period: 'harian',
+    dailyDate: '2026-12-08',
+    monthlyValue: '2026-12',
+    rangeStart: '2026-12-01',
+    rangeEnd: '2026-12-31',
+    cashierId: 'ALL',
+    itemTypeFilter: 'ALL',
+    searchQuery: '',
+    currentUser: ownerUser,
+  });
+  assert.equal(harianRes.invoices.length, 1);
+  assert.equal(harianRes.totals.totalOmzet, 255_000);
+  assert.equal(harianRes.totals.digitalOmzet, 205_000);
+  assert.equal(harianRes.totals.physicalOmzet, 50_000);
+
+  const bulananRes = filterSalesList({
+    transactions: salesTransactions,
+    period: 'bulanan',
+    dailyDate: '2026-12-08',
+    monthlyValue: '2026-11',
+    rangeStart: '',
+    rangeEnd: '',
+    cashierId: 'ALL',
+    itemTypeFilter: 'ALL',
+    searchQuery: '',
+    currentUser: ownerUser,
+  });
+  assert.equal(bulananRes.invoices.length, 1);
+  assert.equal(bulananRes.invoices[0].id, 'sale-b');
+
+  const rangeRes = filterSalesList({
+    transactions: salesTransactions,
+    period: 'rentang',
+    dailyDate: '',
+    monthlyValue: '',
+    rangeStart: '2026-11-01',
+    rangeEnd: '2026-12-31',
+    cashierId: 'ALL',
+    itemTypeFilter: 'ALL',
+    searchQuery: '',
+    currentUser: ownerUser,
+  });
+  assert.equal(rangeRes.invoices.length, 2);
+  assert.equal(rangeRes.totals.totalOmzet, 280_000);
+
+  // Kasir Nayla hanya melihat transaksinya sendiri meski range mencakup November
+  const kasirRangeRes = filterSalesList({
+    transactions: salesTransactions,
+    period: 'rentang',
+    dailyDate: '',
+    monthlyValue: '',
+    rangeStart: '2026-11-01',
+    rangeEnd: '2026-12-31',
+    cashierId: 'ALL',
+    itemTypeFilter: 'ALL',
+    searchQuery: '',
+    currentUser: naylaUser,
+  });
+  assert.equal(kasirRangeRes.invoices.length, 1);
+  assert.equal(kasirRangeRes.invoices[0].id, 'sale-a');
+
+  // 3. Hapus sale-a dari Menu Penjualan -> verifikasi integrasi ke SEMUA laporan keuangan
+  const rollback = rollbackPosSalesBatch({
+    saleIdsToDelete: ['sale-a'],
+    salesTransactions,
+    salesRows: salesTransactions.map((tx) => ({
+      id: tx.id,
+      createdAt: tx.createdAt,
+      saleDate: tx.saleDate,
+      grandTotal: tx.grandTotal,
+      cogsTotal: tx.cogsTotal,
+      cashierId: tx.cashierId,
+      cashierName: tx.cashierName,
+    })),
+    products,
+    depositAccounts: deposits,
+    cashAccounts,
+    customers,
+    rewardRedemptions: [],
+    journalEntries: [
+      {
+        id: 'j-sale-a',
+        entryDate: '2026-12-08',
+        referenceType: 'POS_SALE',
+        referenceId: 'sale-a',
+        referenceNumber: 'INV-20261208-001',
+        description: 'POS A',
+        totalDebit: 481_000,
+        totalCredit: 481_000,
+        lines: [],
+        createdBy: 'Nayla',
+        createdAt: '2026-12-08T05:00:00.000Z',
+      },
+      {
+        id: 'j-sale-b',
+        entryDate: '2026-11-20',
+        referenceType: 'POS_SALE',
+        referenceId: 'sale-b',
+        referenceNumber: 'INV-20261120-001',
+        description: 'POS B',
+        totalDebit: 43_000,
+        totalCredit: 43_000,
+        lines: [],
+        createdBy: 'Budi',
+        createdAt: '2026-11-20T06:00:00.000Z',
+      },
+    ],
+  });
+
+  // Saldo KAS & Digipos & Stok Toko & Pelanggan & Jurnal kembali sesuai sebelum sale-a
+  assert.equal(rollback.depositAccounts[0].balance, 1_499_881);
+  assert.equal(rollback.cashAccounts[0].balance, 1_025_000); // 1jt + 25k dari sale-b
+  assert.equal(rollback.cashAccounts[1].balance, 200_000);
+  assert.equal(rollback.cashAccounts[2].balance, 3_000_000);
+  assert.equal(rollback.products[0].stockToko, 9);
+  assert.equal(rollback.products[0].soldQty, 1);
+  assert.equal(rollback.customers[0].pointsBalance, 0);
+  assert.equal(rollback.journalEntries.length, 1);
+  assert.equal(rollback.journalEntries[0].id, 'j-sale-b');
+
+  // Laba/Rugi hanya tersisa sale-b (omzet 25.000, HPP 18.000, laba bersih 7.000)
+  const pl = buildProfitLossReport({
+    sales: rollback.salesTransactions,
+    expenses: [],
+    depositTopups: [],
+    purchases: [],
+    rewardRedemptions: rollback.rewardRedemptions,
+  });
+  assert.equal(pl.totalRevenue, 25_000);
+  assert.equal(pl.revenueDigital, 0);
+  assert.equal(pl.cogsTotal, 18_000);
+  assert.equal(pl.netProfit, 7_000);
+
+  // Neraca tetap seimbang
+  const bs = buildBalanceSheetReport({
+    asOfDate: '2026-12-08',
+    cashAccounts: rollback.cashAccounts,
+    depositAccounts: rollback.depositAccounts,
+    customers: rollback.customers,
+    products: rollback.products,
+    purchases: [],
+    expenses: [],
+    profitLoss: pl,
+  });
+  assert.equal(bs.isBalanced, true);
+  assert.equal(bs.depositTotal, 1_499_881);
+
+  // Buku Kas tidak lagi memuat arus masuk sale-a (hanya sale-b 25.000)
+  const ledger = buildCashLedgerReport({
+    cashAccounts: rollback.cashAccounts,
+    sales: rollback.salesTransactions,
+    purchases: [],
+    expenses: [],
+    depositTopups: [],
+    customerPayments: [],
+    journals: rollback.journalEntries,
+  });
+  assert.equal(ledger.length, 1);
+  assert.equal(ledger[0].referenceNumber, 'INV-20261120-001');
+  assert.equal(ledger[0].inflow, 25_000);
+
+  // Laporan Kasir & Rekap Harian 2026-12-08 otomatis nol setelah sale-a dihapus
+  const cashierRep = filterCashierTransactions({
+    transactions: rollback.salesTransactions,
+    range: harianRes.range,
+    requestedCashierId: 'ALL',
+    itemTypeFilter: 'ALL',
+    currentUser: ownerUser,
+  });
+  assert.equal(cashierRep.summary.invoiceCount, 0);
+  assert.equal(cashierRep.summary.totalOmzet, 0);
+
+  const recapAfterDelete = buildDailyCashierRecapComputation({
+    recapDate: '2026-12-08',
+    cashierId: 'ALL',
+    depositAccounts: rollback.depositAccounts,
+    salesTransactions: rollback.salesTransactions,
+    depositTopups: [],
+    expenses: [],
+    cashAccounts: rollback.cashAccounts,
+    products: rollback.products,
+  });
+  assert.equal(recapAfterDelete.point1Total, 0);
+  assert.equal(recapAfterDelete.point2Total, 0);
+  assert.equal(recapAfterDelete.systemTargetTotal, 0);
+
+  // 4. Verifikasi SQL Migrasi 0018
+  const sql0018 = fs.readFileSync(
+    path.resolve(
+      process.cwd(),
+      'supabase',
+      'migrations',
+      '0018_penjualan_module_and_sales_delete_rbac.sql'
+    ),
+    'utf8'
+  );
+  assert.equal(sql0018.includes("WHEN 'penjualan' THEN v_role IN ('MASTER', 'OWNER', 'ADMIN', 'KEUANGAN', 'KASIR')"), true);
+  assert.equal(sql0018.includes("NOT IN ('ADMIN', 'OWNER', 'MASTER')"), true);
+  assert.equal(sql0018.includes("'version', '0018'"), true);
+  assert.equal(sql0018.includes("'penjualan_ready', TRUE"), true);
+});
 

@@ -168,7 +168,7 @@ export function RekapHarianPage() {
             Laporan Rekap Pendapatan Harian
           </h1>
           <p className="mt-1 text-sm text-slate-600">
-            Perhitungan langsung balance pendapatan harian kasir: Saldo Akhir Deposit (Poin 1) + Penjualan Tunai Fisik per Jenis (Poin 2) &minus; Pengeluaran KAS (Poin 3).
+            Perhitungan langsung balance pendapatan harian kasir: Jumlah Total Penjualan Saldo Terjual (Poin 1) + Penjualan Tunai Fisik per Jenis (Poin 2) &minus; Pengeluaran KAS (Poin 3).
           </p>
         </div>
 
@@ -244,14 +244,14 @@ export function RekapHarianPage() {
 
       {/* Grid Poin 1, Poin 2, Poin 3 */}
       <div className="grid gap-6 xl:grid-cols-3">
-        {/* POIN 1: Saldo Akhir Berdasarkan Per Saldo */}
+        {/* POIN 1: Jumlah Total Penjualan Saldo Terjual Per Saldo */}
         <section className="flex flex-col rounded-xl border border-slate-200 bg-white">
           <div className="border-b border-slate-200 px-5 py-4">
             <h2 className="text-sm font-bold text-slate-900">
-              1. Jumlah Saldo Akhir Per Saldo
+              1. Jumlah Total Penjualan Saldo Terjual
             </h2>
             <p className="mt-0.5 text-xs text-slate-500">
-              Saldo akhir seluruh akun deposit aktif per {recapDate}.
+              Total penjualan saldo digital terjual per akun saldo pada {recapDate}.
             </p>
           </div>
           <div className="flex-1 overflow-x-auto">
@@ -259,30 +259,36 @@ export function RekapHarianPage() {
               <thead className="border-b border-slate-200 bg-slate-50 text-slate-600">
                 <tr>
                   <th className="px-4 py-2.5 font-semibold">Nama Saldo</th>
-                  <th className="px-4 py-2.5 text-right font-semibold">Saldo Akhir</th>
+                  <th className="px-4 py-2.5 text-right font-semibold">Total Penjualan</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
                 {computation.point1Details.length === 0 ? (
                   <tr>
                     <td colSpan={2} className="px-4 py-6 text-center text-slate-500">
-                      Belum ada akun saldo deposit aktif.
+                      Belum ada akun saldo deposit aktif atau penjualan saldo terjual.
                     </td>
                   </tr>
                 ) : (
-                  computation.point1Details.map((dep) => (
-                    <tr key={dep.depositAccountId}>
-                      <td className="px-4 py-2.5">
-                        <div className="font-semibold text-slate-900">{dep.accountName}</div>
-                        <div className="font-mono text-[11px] text-slate-500">
-                          {dep.code} · {dep.provider}
-                        </div>
-                      </td>
-                      <td className="px-4 py-2.5 text-right font-mono font-semibold text-slate-900 tabular-nums whitespace-nowrap">
-                        {formatRupiah(dep.closingBalance)}
-                      </td>
-                    </tr>
-                  ))
+                  computation.point1Details.map((dep) => {
+                    const soldVal = dep.soldAmount ?? dep.closingBalance;
+                    return (
+                      <tr key={dep.depositAccountId}>
+                        <td className="px-4 py-2.5">
+                          <div className="font-semibold text-slate-900">{dep.accountName}</div>
+                          <div className="font-mono text-[11px] text-slate-500">
+                            {dep.code} · {dep.provider}
+                            {typeof dep.transactionCount === 'number' && dep.transactionCount > 0
+                              ? ` · ${dep.transactionCount} transaksi`
+                              : ''}
+                          </div>
+                        </td>
+                        <td className="px-4 py-2.5 text-right font-mono font-semibold text-slate-900 tabular-nums whitespace-nowrap">
+                          {formatRupiah(soldVal)}
+                        </td>
+                      </tr>
+                    );
+                  })
                 )}
               </tbody>
             </table>
@@ -428,7 +434,7 @@ export function RekapHarianPage() {
           {/* Ringkasan Angka Sistem */}
           <div className="divide-y divide-slate-200 rounded-xl border border-slate-200">
             <div className="flex items-center justify-between px-4 py-3 text-xs">
-              <span className="text-slate-600">Jumlah Seluruh Poin 1 (Saldo Akhir Per Saldo)</span>
+              <span className="text-slate-600">Jumlah Seluruh Poin 1 (Penjualan Saldo Terjual)</span>
               <span className="font-mono font-semibold text-slate-900 tabular-nums">
                 {formatRupiah(computation.point1Total)}
               </span>

@@ -9,6 +9,7 @@ import type {
   ProductItem,
   PurchaseRecord,
   RewardRedemptionRecord,
+  SaleLineItemRecord,
   SalesSummaryRecord,
   SalesTransactionRecord,
   StockAdjustmentRecord,
@@ -83,6 +84,44 @@ export interface PosSaleRollbackResult {
   journalEntries: JournalEntryRecord[];
 }
 
+export function resolveSaleItemDepositRestoration(
+  item: Pick<
+    SaleLineItemRecord,
+    | 'productId'
+    | 'sku'
+    | 'productType'
+    | 'qty'
+    | 'purchasePrice'
+    | 'depositAccountId'
+    | 'depositOpeningBalance'
+    | 'depositClosingBalance'
+  >,
+  productMap: ReadonlyMap<string, ProductItem>
+): { depositAccountId: string; restoreAmount: number } | null {
+  const product = item.productId ? productMap.get(item.productId) : undefined;
+  const isDigital =
+    item.productType === 'SALDO_DIGITAL' ||
+    product?.productType === 'SALDO_DIGITAL' ||
+    item.sku === 'DEP-DIRECT';
+  if (!isDigital) return null;
+
+  const depositAccountId = item.depositAccountId ?? product?.depositAccountId;
+  if (!depositAccountId) return null;
+
+  const qty = Math.max(0, Number(item.qty) || 0);
+  const lineModal = roundCurrency(Math.max(0, Number(item.purchasePrice) || 0) * qty);
+  const openClosingDelta =
+    item.depositOpeningBalance !== undefined &&
+    item.depositClosingBalance !== undefined &&
+    Number(item.depositOpeningBalance) > Number(item.depositClosingBalance)
+      ? roundCurrency(Number(item.depositOpeningBalance) - Number(item.depositClosingBalance))
+      : 0;
+  const restoreAmount = roundCurrency(Math.max(lineModal, openClosingDelta));
+  if (restoreAmount <= 0) return null;
+
+  return { depositAccountId, restoreAmount };
+}
+
 /**
  * Menghapus 1 atau lebih transaksi POS beserta seluruh integrasinya secara bersih:
  * - Mengembalikan Stok Toko & statistik terjual produk
@@ -108,6 +147,7 @@ export function rollbackPosSalesBatch(params: {
     (s) => targetSet.has(s.id) && s.paymentStatus !== 'VOID'
   );
   const deletedIdSet = new Set(targetSales.map((s) => s.id));
+  const productMap = new Map<string, ProductItem>(params.products.map((p) => [p.id, p]));
 
   const tokoRestoreByProduct = new Map<string, number>();
   const soldQtyRevertByProduct = new Map<string, number>();
@@ -131,7 +171,6 @@ export function rollbackPosSalesBatch(params: {
     for (const item of sale.items) {
       const qty = Math.max(0, Number(item.qty) || 0);
       const lineTotal = Math.max(0, Number(item.lineTotal) || 0);
-      const lineModal = roundCurrency(Math.max(0, Number(item.purchasePrice) || 0) * qty);
 
       if (item.productId) {
         soldQtyRevertByProduct.set(
@@ -152,12 +191,15 @@ export function rollbackPosSalesBatch(params: {
         }
       }
 
-      if (item.productType === 'SALDO_DIGITAL' && item.depositAccountId && lineModal > 0) {
+      const depRestore = resolveSaleItemDepositRestoration(item, productMap);
+      if (depRestore) {
         depositRestoreById.set(
-          item.depositAccountId,
-          roundCurrency((depositRestoreById.get(item.depositAccountId) ?? 0) + lineModal)
+          depRestore.depositAccountId,
+          roundCurrency(
+            (depositRestoreById.get(depRestore.depositAccountId) ?? 0) + depRestore.restoreAmount
+          )
         );
-        totalDepositRestored = roundCurrency(totalDepositRestored + lineModal);
+        totalDepositRestored = roundCurrency(totalDepositRestored + depRestore.restoreAmount);
       }
     }
 
@@ -346,6 +388,7 @@ export function rollbackAllTransactionsForReset(params: {
   const gudangDelta = new Map<string, number>();
   const tokoDelta = new Map<string, number>();
   const customerPointsDelta = new Map<string, number>();
+  const productMap = new Map<string, ProductItem>(params.products.map((p) => [p.id, p]));
 
   const addCashDelta = (accId: string | undefined | null, delta: number) => {
     if (!accId || Math.abs(delta) < 0.001) return;
@@ -394,12 +437,12 @@ export function rollbackAllTransactionsForReset(params: {
 
     for (const item of sale.items) {
       const qty = Math.max(0, Number(item.qty) || 0);
-      const modal = roundCurrency(Math.max(0, Number(item.purchasePrice) || 0) * qty);
       if (item.productType === 'FISIK' && item.productId && qty > 0) {
         tokoDelta.set(item.productId, (tokoDelta.get(item.productId) ?? 0) + qty);
       }
-      if (item.productType === 'SALDO_DIGITAL' && item.depositAccountId && modal > 0) {
-        addDepositDelta(item.depositAccountId, modal);
+      const depRestore = resolveSaleItemDepositRestoration(item, productMap);
+      if (depRestore) {
+        addDepositDelta(depRestore.depositAccountId, depRestore.restoreAmount);
       }
     }
 

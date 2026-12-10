@@ -9,6 +9,7 @@ export type EmuraRole =
 export type ModuleId =
   | 'dashboard'
   | 'pos'
+  | 'penjualan'
   | 'pembelian'
   | 'master'
   | 'akuntansi'
@@ -217,6 +218,7 @@ export interface AuditLogItem {
 export interface SalesSummaryRecord {
   id: string;
   createdAt: string;
+  saleDate?: string;
   grandTotal: number;
   cogsTotal: number;
   hasDigitalItem?: boolean;
@@ -538,6 +540,9 @@ export interface DailyRecapDepositLine {
   accountName: string;
   provider: string;
   closingBalance: number;
+  soldAmount?: number;
+  soldQty?: number;
+  transactionCount?: number;
 }
 
 export interface DailyRecapPhysicalKindLine {

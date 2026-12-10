@@ -14,6 +14,7 @@ import type {
 } from '../types/emura';
 import { getJakartaDateParts, roundCurrency } from './posCalculator';
 import { resolveDepositBalanceName } from './purchaseAndAccounting';
+import { resolveSaleTransactionYmd } from './transactionReversal';
 
 export interface DailyCashierRecapComputation {
   recapDate: string;
@@ -78,7 +79,7 @@ export function toJakartaYmd(raw: string): string {
 
 /**
  * Menghitung komposisi Rekap Pendapatan Harian:
- * 1. Jumlah Saldo Akhir berdasarkan Per Saldo (Akun Deposit aktif pada akhir tanggal terpilih).
+ * 1. Jumlah total Penjualan Saldo terjual berdasarkan Per Saldo (per Akun Deposit) pada tanggal terpilih.
  * 2. Penjualan Jumlah Uang Fisik (Tunai) berdasarkan Jenis Produk Fisik pada tanggal terpilih.
  * 3. Pengeluaran dari pendapatan langsung penjualan KAS (rekening TUNAI) pada tanggal yang sama.
  */
@@ -97,62 +98,104 @@ export function buildDailyCashierRecapComputation(params: {
     cashierId,
     depositAccounts,
     salesTransactions,
-    depositTopups,
     expenses,
     cashAccounts,
     products,
   } = params;
 
   const targetDate = toJakartaYmd(recapDate);
+  const productById = new Map<string, ProductItem>(products.map((p) => [p.id, p]));
+  const depositById = new Map<string, DepositAccount>(depositAccounts.map((d) => [d.id, d]));
 
-  // --- Poin 1: Saldo Akhir berdasarkan Per Saldo (Akun Deposit) ---
-  // Jika tanggal laporan di masa lampau, roll-back mutasi deposit yang terjadi setelah targetDate.
-  const depositAdjustmentAfterDate = new Map<string, number>();
+  // --- Poin 1: Jumlah Total Penjualan Saldo Terjual berdasarkan Per Saldo (Akun Deposit) ---
+  const soldByDeposit = new Map<
+    string,
+    { soldAmount: number; soldQty: number; transactionIds: Set<string>; fallbackName?: string }
+  >();
+
   for (const tx of salesTransactions) {
     if (tx.paymentStatus === 'VOID') continue;
-    const txYmd = toJakartaYmd(tx.createdAt);
-    if (txYmd <= targetDate) continue;
+    if (resolveSaleTransactionYmd(tx) !== targetDate) continue;
+    if (cashierId && cashierId !== 'ALL' && tx.cashierId !== cashierId) continue;
+
+    const allItemsSum = roundCurrency(
+      tx.items.reduce((sum, it) => sum + Math.max(0, Number(it.lineTotal || 0)), 0)
+    );
+    const txRatio =
+      allItemsSum > 0 && Number(tx.grandTotal || 0) < allItemsSum
+        ? Math.max(0, Number(tx.grandTotal || 0)) / allItemsSum
+        : 1;
+
     for (const item of tx.items) {
-      if (item.productType === 'SALDO_DIGITAL' && item.depositAccountId) {
-        const deducted = roundCurrency(
-          Math.max(0, Number(item.purchasePrice || 0) * Math.max(0, Number(item.qty || 0)))
-        );
-        if (deducted > 0) {
-          depositAdjustmentAfterDate.set(
-            item.depositAccountId,
-            (depositAdjustmentAfterDate.get(item.depositAccountId) ?? 0) + deducted
-          );
-        }
-      }
-    }
-  }
-  for (const tp of depositTopups) {
-    const tpYmd = toJakartaYmd(tp.createdAt);
-    if (tpYmd <= targetDate) continue;
-    if (tp.depositAccountId && tp.nominal > 0) {
-      depositAdjustmentAfterDate.set(
-        tp.depositAccountId,
-        (depositAdjustmentAfterDate.get(tp.depositAccountId) ?? 0) - Math.max(0, tp.nominal)
-      );
+      const prod = item.productId ? productById.get(item.productId) : undefined;
+      const isDigital =
+        item.productType === 'SALDO_DIGITAL' ||
+        prod?.productType === 'SALDO_DIGITAL' ||
+        item.sku === 'DEP-DIRECT';
+      if (!isDigital) continue;
+
+      const resolvedDepositId = item.depositAccountId ?? prod?.depositAccountId ?? '__UNASSIGNED__';
+      const itemSalesAmount = roundCurrency(Math.max(0, Number(item.lineTotal || 0)) * txRatio);
+      const qty = Math.max(0, Number(item.qty || 0));
+
+      const prev = soldByDeposit.get(resolvedDepositId) ?? {
+        soldAmount: 0,
+        soldQty: 0,
+        transactionIds: new Set<string>(),
+        fallbackName: item.depositAccountName || prod?.depositAccountName,
+      };
+      prev.soldAmount = roundCurrency(prev.soldAmount + itemSalesAmount);
+      prev.soldQty = Math.round((prev.soldQty + qty) * 1000) / 1000;
+      prev.transactionIds.add(tx.id);
+      soldByDeposit.set(resolvedDepositId, prev);
     }
   }
 
-  const point1Details: DailyRecapDepositLine[] = depositAccounts
-    .filter((d) => d.isActive !== false)
-    .map((d) => {
-      const rollbackDelta = depositAdjustmentAfterDate.get(d.id) ?? 0;
-      const closingBalance = roundCurrency(Math.max(0, Number(d.balance || 0) + rollbackDelta));
-      return {
-        depositAccountId: d.id,
-        code: d.code,
-        accountName: resolveDepositBalanceName(d),
-        provider: d.provider,
-        closingBalance,
-      };
+  const seenDepositIds = new Set<string>();
+  const point1Raw: DailyRecapDepositLine[] = [];
+
+  for (const d of depositAccounts) {
+    if (d.isActive === false && !soldByDeposit.has(d.id)) continue;
+    seenDepositIds.add(d.id);
+    const agg = soldByDeposit.get(d.id);
+    const soldAmount = roundCurrency(agg?.soldAmount ?? 0);
+    point1Raw.push({
+      depositAccountId: d.id,
+      code: d.code,
+      accountName: resolveDepositBalanceName(d),
+      provider: d.provider,
+      closingBalance: soldAmount,
+      soldAmount,
+      soldQty: agg?.soldQty ?? 0,
+      transactionCount: agg?.transactionIds.size ?? 0,
     });
+  }
+
+  for (const [depId, agg] of soldByDeposit.entries()) {
+    if (seenDepositIds.has(depId) || agg.soldAmount <= 0) continue;
+    const dep = depositById.get(depId);
+    point1Raw.push({
+      depositAccountId: depId,
+      code: dep?.code ?? 'DEP',
+      accountName: dep
+        ? resolveDepositBalanceName(dep)
+        : agg.fallbackName || 'Saldo Digital Lainnya',
+      provider: dep?.provider ?? 'Digital',
+      closingBalance: agg.soldAmount,
+      soldAmount: agg.soldAmount,
+      soldQty: agg.soldQty,
+      transactionCount: agg.transactionIds.size,
+    });
+  }
+
+  const point1Details: DailyRecapDepositLine[] = point1Raw.sort((a, b) => {
+    const amtDiff = (b.soldAmount ?? b.closingBalance) - (a.soldAmount ?? a.closingBalance);
+    if (Math.abs(amtDiff) >= 0.01) return amtDiff;
+    return a.accountName.localeCompare(b.accountName);
+  });
 
   const point1Total = roundCurrency(
-    point1Details.reduce((sum, item) => sum + item.closingBalance, 0)
+    point1Details.reduce((sum, item) => sum + (item.soldAmount ?? item.closingBalance), 0)
   );
 
   // --- Poin 2: Penjualan Uang Fisik (Tunai) Berdasarkan Jenis Produk Fisik ---
@@ -171,7 +214,7 @@ export function buildDailyCashierRecapComputation(params: {
 
   for (const tx of salesTransactions) {
     if (tx.paymentStatus === 'VOID') continue;
-    if (toJakartaYmd(tx.createdAt) !== targetDate) continue;
+    if (resolveSaleTransactionYmd(tx) !== targetDate) continue;
     if (cashierId && cashierId !== 'ALL' && tx.cashierId !== cashierId) continue;
 
     const cashAllocated = roundCurrency(Math.max(0, Number(tx.cashAllocated || 0)));

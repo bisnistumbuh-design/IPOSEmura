@@ -9,6 +9,7 @@ import {
   LogOut,
   Menu,
   PackagePlus,
+  ReceiptText,
   Settings,
   ShoppingCart,
   UserMinus,
@@ -39,6 +40,7 @@ interface NavItem {
 const NAV_ITEMS: NavItem[] = [
   { id: 'dashboard', moduleId: 'dashboard', path: '/dashboard', label: 'Dashboard', icon: LayoutDashboard },
   { id: 'pos', moduleId: 'pos', path: '/pos', label: 'Kasir POS', icon: ShoppingCart },
+  { id: 'penjualan', moduleId: 'penjualan', path: '/penjualan', label: 'Penjualan', icon: ReceiptText },
   { id: 'pembelian', moduleId: 'pembelian', path: '/pembelian', label: 'Pembelian', icon: PackagePlus },
   {
     id: 'mutasi',

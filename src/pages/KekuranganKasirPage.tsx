@@ -111,7 +111,7 @@ export function KekuranganKasirPage() {
       'No Rekap',
       'Tanggal Rekap',
       'Nama Kasir',
-      'Poin 1 (Saldo Deposit)',
+      'Poin 1 (Penjualan Saldo)',
       'Poin 2 (Tunai Fisik)',
       'Poin 3 (Pengeluaran KAS)',
       'Target Sistem',
@@ -152,7 +152,7 @@ export function KekuranganKasirPage() {
       'No Rekap',
       'Tanggal Rekap',
       'Nama Kasir',
-      'Poin 1 (Saldo Deposit)',
+      'Poin 1 (Penjualan Saldo)',
       'Poin 2 (Tunai Fisik)',
       'Poin 3 (Pengeluaran KAS)',
       'Target Sistem',
@@ -591,10 +591,10 @@ export function KekuranganKasirPage() {
                             <div className="grid gap-4 lg:grid-cols-3 text-xs">
                               <div className="rounded-lg border border-slate-200 bg-white p-3">
                                 <div className="font-bold text-slate-800 mb-2">
-                                  Snapshot Poin 1 (Saldo Per Saldo)
+                                  Snapshot Poin 1 (Penjualan Saldo Per Saldo)
                                 </div>
                                 {rec.point1Details.length === 0 ? (
-                                  <p className="text-slate-500">Tidak ada rincian saldo.</p>
+                                  <p className="text-slate-500">Tidak ada rincian penjualan saldo.</p>
                                 ) : (
                                   <ul className="space-y-1">
                                     {rec.point1Details.map((d) => (
@@ -606,7 +606,7 @@ export function KekuranganKasirPage() {
                                           {d.accountName}
                                         </span>
                                         <span className="font-mono font-semibold tabular-nums">
-                                          {formatRupiah(d.closingBalance)}
+                                          {formatRupiah(d.soldAmount ?? d.closingBalance)}
                                         </span>
                                       </li>
                                     ))}

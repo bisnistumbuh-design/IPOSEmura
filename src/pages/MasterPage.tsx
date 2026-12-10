@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { AlertTriangle, RotateCcw, Trash2 } from 'lucide-react';
-import { useSearchParams } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import { AccessDeniedView } from '../components/AccessDeniedView';
 import { MasterCashTab, MasterDepositTab } from '../components/master/MasterAccountsTab';
 import { MasterCustomersDiscountsTab } from '../components/master/MasterCustomersDiscountsTab';
@@ -34,9 +34,11 @@ const VALID_MASTER_TABS: MasterTab[] = [
 ];
 
 export function MasterPage() {
+  const navigate = useNavigate();
   const { user, isDemoMode } = useAuth();
   const {
     syncNotice,
+    isResetV2Ready,
     products,
     depositAccounts,
     cashAccounts,
@@ -85,9 +87,17 @@ export function MasterPage() {
     discountRules.length;
 
   const expectedKeyword = resetMode === 'TRX_ONLY' ? 'HAPUS TRANSAKSI' : 'HAPUS SEMUA';
+  const isTrxResetBlocked = resetMode === 'TRX_ONLY' && !isDemoMode && !isResetV2Ready;
 
   const handleConfirmReset = async () => {
     if (resetMode === 'NONE') return;
+    if (isTrxResetBlocked) {
+      setResetFeedback({
+        ok: false,
+        text: 'Blokir Keamanan Aktif: Jalankan SQL Migrasi 0017 terlebih dahulu melalui Pengaturan → SQL Migrasi 0017 sebelum menggunakan HAPUS TRANSAKSI.',
+      });
+      return;
+    }
     if (resetConfirmText.trim().toUpperCase() !== expectedKeyword) {
       setResetFeedback({
         ok: false,
@@ -210,20 +220,35 @@ export function MasterPage() {
                 </p>
               </div>
             </div>
+            {isTrxResetBlocked && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-300 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-900">
+                <span>
+                  <strong>HAPUS TRANSAKSI versi lama diblokir:</strong> SQL Migrasi <strong>0017</strong> belum aktif di Supabase, sehingga berisiko menghapus nota tanpa memulihkan saldo Deposit/KAS.
+                </span>
+                <button
+                  type="button"
+                  onClick={() => navigate('/pengaturan?tab=sql')}
+                  className="inline-flex h-8 items-center rounded-md bg-rose-700 px-3 text-[11px] font-semibold text-white hover:bg-rose-800 whitespace-nowrap shrink-0"
+                >
+                  Buka SQL Migrasi 0017
+                </button>
+              </div>
+            )}
             <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
               <input
                 type="text"
                 aria-label={`Ketik ${expectedKeyword} untuk konfirmasi`}
                 value={resetConfirmText}
+                disabled={isTrxResetBlocked}
                 onChange={(e) => setResetConfirmText(e.target.value)}
                 placeholder={`Ketik: ${expectedKeyword}`}
-                className="h-9 rounded-lg border border-slate-300 bg-white px-3 text-xs font-mono uppercase focus:border-[#0B5B43] focus:outline-none sm:w-64"
+                className="h-9 rounded-lg border border-slate-300 bg-white px-3 text-xs font-mono uppercase focus:border-[#0B5B43] focus:outline-none disabled:bg-slate-100 sm:w-64"
               />
               <button
                 type="button"
-                disabled={isResetting}
+                disabled={isResetting || isTrxResetBlocked}
                 onClick={handleConfirmReset}
-                className={`inline-flex h-9 items-center justify-center rounded-lg px-4 text-xs font-bold text-white disabled:opacity-50 ${
+                className={`inline-flex h-9 items-center justify-center rounded-lg px-4 text-xs font-bold text-white disabled:opacity-50 whitespace-nowrap shrink-0 ${
                   resetMode === 'TRX_ONLY'
                     ? 'bg-amber-700 hover:bg-amber-800'
                     : 'bg-rose-700 hover:bg-rose-800'
@@ -241,7 +266,7 @@ export function MasterPage() {
                   setResetMode('NONE');
                   setResetConfirmText('');
                 }}
-                className="inline-flex h-9 items-center justify-center rounded-lg border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                className="inline-flex h-9 items-center justify-center rounded-lg border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0"
               >
                 Batal
               </button>

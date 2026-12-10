@@ -267,7 +267,10 @@ export function computeDashboardKpiForRange(params: {
 
   if (useLiveSalesOnly || salesRows.length > 0) {
     const filtered = salesRows.filter((row) => {
-      const ymd = row.createdAt.slice(0, 10);
+      const ymd =
+        row.saleDate && /^\d{4}-\d{2}-\d{2}$/.test(row.saleDate)
+          ? row.saleDate
+          : row.createdAt.slice(0, 10);
       return ymd >= range.startDate && ymd <= range.endDate;
     });
     const omzet = filtered.reduce((sum, s) => sum + s.grandTotal, 0);
