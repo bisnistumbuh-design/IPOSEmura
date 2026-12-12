@@ -61,6 +61,7 @@ export function LaporanPage() {
     cashAccounts,
     depositAccounts,
     depositTopups,
+    depositTransfers,
     customers,
     customerPayments,
     rewardRedemptions,
@@ -191,6 +192,14 @@ export function LaporanPage() {
     });
   }, [depositTopups, resolvedRange]);
 
+  const periodDepositTransfers = useMemo(() => {
+    if (!resolvedRange.isValid) return depositTransfers;
+    return depositTransfers.filter((trf) => {
+      const ymd = trf.transferDate || trf.createdAt.slice(0, 10);
+      return ymd >= resolvedRange.startDate && ymd <= resolvedRange.endDate;
+    });
+  }, [depositTransfers, resolvedRange]);
+
   const periodPurchases = useMemo(() => {
     if (!resolvedRange.isValid) return purchases;
     return purchases.filter(
@@ -221,6 +230,7 @@ export function LaporanPage() {
         sales: periodSales,
         expenses: periodExpenses,
         depositTopups: periodTopups,
+        depositTransfers: periodDepositTransfers,
         purchases: periodPurchases,
         rewardRedemptions: periodRewards,
         stockAdjustments: periodStockAdjustments,
@@ -229,6 +239,7 @@ export function LaporanPage() {
       periodSales,
       periodExpenses,
       periodTopups,
+      periodDepositTransfers,
       periodPurchases,
       periodRewards,
       periodStockAdjustments,
@@ -241,11 +252,20 @@ export function LaporanPage() {
         sales: salesTransactions,
         expenses,
         depositTopups,
+        depositTransfers,
         purchases,
         rewardRedemptions,
         stockAdjustments,
       }),
-    [salesTransactions, expenses, depositTopups, purchases, rewardRedemptions, stockAdjustments]
+    [
+      salesTransactions,
+      expenses,
+      depositTopups,
+      depositTransfers,
+      purchases,
+      rewardRedemptions,
+      stockAdjustments,
+    ]
   );
 
   const balanceSheet = useMemo(
@@ -1558,11 +1578,29 @@ export function LaporanPage() {
                   {formatRupiah(balanceSheet.payableTotal)}
                 </span>
               </div>
-              <div className="flex justify-between">
-                <span className="text-slate-700">Modal Disetor &amp; Saldo Awal</span>
-                <span className="font-mono font-semibold tabular-nums">
-                  {formatRupiah(balanceSheet.capitalPaidIn)}
-                </span>
+              <div className="space-y-1">
+                <div className="flex justify-between">
+                  <span className="text-slate-700">Modal Disetor &amp; Saldo Awal</span>
+                  <span className="font-mono font-semibold tabular-nums">
+                    {formatRupiah(balanceSheet.capitalPaidIn)}
+                  </span>
+                </div>
+                {(balanceSheet.recordedCapitalAdditions ?? 0) > 0 && (
+                  <div className="pl-3 text-[11px] text-slate-500 space-y-0.5">
+                    <div className="flex justify-between">
+                      <span>Saldo Awal Master</span>
+                      <span className="font-mono tabular-nums">
+                        {formatRupiah(balanceSheet.openingCapital ?? 0)}
+                      </span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span>Setoran Modal Pemilik (GL 3101)</span>
+                      <span className="font-mono text-[#0B5B43] tabular-nums">
+                        +{formatRupiah(balanceSheet.recordedCapitalAdditions ?? 0)}
+                      </span>
+                    </div>
+                  </div>
+                )}
               </div>
               <div className="flex justify-between">
                 <span className="text-slate-700">Prive Pemilik (-)</span>
@@ -1640,7 +1678,9 @@ export function LaporanPage() {
               </span>
             </div>
             <div className="flex justify-between py-2.5">
-              <span className="text-slate-700">Beban Admin Bank &amp; Top Up Deposit</span>
+              <span className="text-slate-700">
+                Beban Admin Bank, Top Up &amp; Transfer Saldo
+              </span>
               <span className="font-mono text-amber-700 tabular-nums">
                 ({formatRupiah(profitLossPeriod.adminBankExpenses)})
               </span>

@@ -10,7 +10,9 @@ import {
   buildCashLedgerReport,
   buildCustomerPaymentJournalLines,
   buildDepositTopupJournalLines,
+  buildDepositTransferJournalLines,
   buildExpenseOrCapitalJournalLines,
+  buildInternalTransferJournalLines,
   buildPosSaleJournalLines,
   buildProfitLossReport,
   buildRewardRedemptionJournalLines,
@@ -46,8 +48,19 @@ import {
   resolveEffectiveSensitiveFinance,
 } from '../src/utils/rbac';
 import {
+  cancelPurchaseApPaymentRecord,
+  deleteDepositTransferRecord,
+  deleteExpenseRecord,
+  deleteInternalCashTransfer,
+  deletePurchaseRecord,
+  isSyntheticTopupExpense,
   rollbackAllTransactionsForReset,
   rollbackPosSalesBatch,
+  updateDepositTransferRecord,
+  updateExpenseRecord,
+  updateInternalCashTransfer,
+  updatePurchaseApPaymentRecord,
+  updatePurchaseRecord,
 } from '../src/utils/transactionReversal';
 import {
   describePaymentSummary,
@@ -68,7 +81,9 @@ import {
   getCartLinePurchasePrice,
   getCartLineUnitPrice,
   getJakartaDateParts,
+  pickAnchorSearchToken,
   resolvePromoCodeDiscount,
+  searchPosProductsPaged,
 } from '../src/utils/posCalculator';
 import type {
   CartItem,
@@ -3262,4 +3277,953 @@ test('Menu Penjualan (Harian/Bulanan/Range), RBAC & integrasi penuh hapus transa
   assert.equal(sql0018.includes("'version', '0018'"), true);
   assert.equal(sql0018.includes("'penjualan_ready', TRUE"), true);
 });
+
+test('Setoran Modal Pemilik, Transfer Antar Saldo Digital (Seabank -> Shopeepay), Reset, Backup & SQL 0019', () => {
+  // 1. Jurnal GL Setoran Modal ke BANK BCA
+  const bcaAcc = {
+    id: 'kas-bca',
+    code: 'BCA',
+    name: 'BANK BCA',
+    type: 'BANK' as const,
+    balance: 0,
+    isActive: true,
+  };
+  const modalGl = buildExpenseOrCapitalJournalLines({
+    idPrefix: 'mdl-1',
+    entryType: 'MODAL',
+    description: 'Modal Pemilik',
+    amount: 2_000_000,
+    cashAccount: bcaAcc,
+  });
+  assert.equal(modalGl.totalDebit, 2_000_000);
+  assert.equal(modalGl.totalCredit, 2_000_000);
+  assert.equal(modalGl.lines[0].accountCode, '1102');
+  assert.equal(modalGl.lines[1].accountCode, '3101');
+
+  // 2. Jurnal GL Transfer Antar Saldo Digital (Seabank (25) -> Shopeepay + Admin 2.500 & tanpa Admin)
+  const trfWithFeeGl = buildDepositTransferJournalLines({
+    idPrefix: 'dtrf-1',
+    fromDepositLabel: 'Seabank (25)',
+    toDepositLabel: 'Shopeepay',
+    amount: 500_000,
+    adminFee: 2_500,
+  });
+  assert.equal(trfWithFeeGl.totalDebit, 502_500);
+  assert.equal(trfWithFeeGl.totalCredit, 502_500);
+  assert.equal(trfWithFeeGl.lines.length, 3);
+  assert.equal(trfWithFeeGl.lines[0].accountCode, '1302');
+  assert.equal(trfWithFeeGl.lines[0].debit, 500_000);
+  assert.equal(trfWithFeeGl.lines[1].accountCode, '6105');
+  assert.equal(trfWithFeeGl.lines[1].debit, 2_500);
+  assert.equal(trfWithFeeGl.lines[2].accountCode, '1302');
+  assert.equal(trfWithFeeGl.lines[2].credit, 502_500);
+
+  const trfNoFeeGl = buildDepositTransferJournalLines({
+    idPrefix: 'dtrf-2',
+    fromDepositLabel: 'Seabank (25)',
+    toDepositLabel: 'Shopeepay',
+    amount: 300_000,
+    adminFee: 0,
+  });
+  assert.equal(trfNoFeeGl.lines.length, 2);
+  assert.equal(trfNoFeeGl.totalDebit, 300_000);
+  assert.equal(trfNoFeeGl.totalCredit, 300_000);
+
+  // 3. Integrasi Laba/Rugi, Neraca (Breakdown Modal Awal vs Tambahan Modal), Buku Kas & Rekap Harian
+  const modalExpenses = [
+    {
+      id: 'exp-modal-1',
+      expenseCode: 'MDL-20261207-001',
+      entryType: 'MODAL' as const,
+      customCategoryId: null,
+      description: 'Modal Pemilik',
+      cashAccountId: 'kas-bca',
+      cashAccountName: 'BANK BCA',
+      amount: 2_000_000,
+      entryDate: '2026-12-07',
+      createdBy: 'Owner',
+      createdAt: '2026-12-07T08:00:00.000Z',
+    },
+  ];
+  const depositTransfers = [
+    {
+      id: 'dtrf-rec-1',
+      transferNumber: 'DTRF-20261207-001',
+      transferDate: '2026-12-07',
+      fromDepositAccountId: 'dep-seabank',
+      fromDepositAccountName: 'Seabank (25)',
+      toDepositAccountId: 'dep-shopee',
+      toDepositAccountName: 'Shopeepay',
+      amount: 500_000,
+      adminFee: 2_500,
+      totalFromOut: 502_500,
+      notes: 'Isi saldo Shopeepay dari Seabank 25',
+      createdBy: 'Owner',
+      createdAt: '2026-12-07T09:00:00.000Z',
+    },
+  ];
+
+  // Saldo sesudah transaksi: BCA 2.000.000, Seabank (1.500.000 - 502.500 = 997.500), Shopeepay (200.000 + 500.000 = 700.000)
+  const postCash = [{ ...bcaAcc, balance: 2_000_000 }];
+  const postDeposits = [
+    {
+      id: 'dep-seabank',
+      code: 'SEABANK25',
+      provider: 'Seabank',
+      accountName: 'Seabank (25)',
+      balance: 997_500,
+      isActive: true,
+    },
+    {
+      id: 'dep-shopee',
+      code: 'SHOPEEPAY',
+      provider: 'Shopeepay',
+      accountName: 'Shopeepay',
+      balance: 700_000,
+      isActive: true,
+    },
+  ];
+
+  const pl = buildProfitLossReport({
+    sales: [],
+    expenses: modalExpenses,
+    depositTopups: [],
+    depositTransfers,
+    purchases: [],
+    rewardRedemptions: [],
+  });
+  assert.equal(pl.totalRevenue, 0);
+  assert.equal(pl.adminBankExpenses, 2_500);
+  assert.equal(pl.netProfit, -2_500);
+
+  const bs = buildBalanceSheetReport({
+    asOfDate: '2026-12-07',
+    cashAccounts: postCash,
+    depositAccounts: postDeposits,
+    customers: [],
+    products: [],
+    purchases: [],
+    expenses: modalExpenses,
+    profitLoss: pl,
+  });
+  assert.equal(bs.isBalanced, true);
+  assert.equal(bs.cashTotal, 2_000_000);
+  assert.equal(bs.depositTotal, 1_697_500);
+  assert.equal(bs.capitalPaidIn, 3_700_000);
+  assert.equal(bs.openingCapital, 1_700_000);
+  assert.equal(bs.recordedCapitalAdditions, 2_000_000);
+
+  const ledger = buildCashLedgerReport({
+    cashAccounts: postCash,
+    sales: [],
+    purchases: [],
+    expenses: modalExpenses,
+    depositTopups: [],
+    customerPayments: [],
+    journals: [],
+  });
+  assert.equal(ledger.length, 1);
+  assert.equal(ledger[0].sourceType, 'SETOR_MODAL');
+  assert.equal(ledger[0].inflow, 2_000_000);
+
+  const recap = buildDailyCashierRecapComputation({
+    recapDate: '2026-12-07',
+    cashierId: 'ALL',
+    depositAccounts: postDeposits,
+    salesTransactions: [],
+    depositTopups: [],
+    expenses: modalExpenses,
+    cashAccounts: postCash,
+    products: [],
+  });
+  // Setoran Modal tidak boleh masuk pengeluaran harian kasir (Poin 3 = 0)
+  assert.equal(recap.point3Total, 0);
+
+  // 4. Rollback HAPUS TRANSAKSI mengembalikan saldo BCA (0) dan Seabank (1.500.000) / Shopeepay (200.000)
+  const rolled = rollbackAllTransactionsForReset({
+    cashAccounts: postCash,
+    depositAccounts: postDeposits,
+    products: [],
+    customers: [],
+    salesTransactions: [],
+    purchases: [],
+    stockTransfers: [],
+    stockAdjustments: [],
+    expenses: modalExpenses,
+    depositTopups: [],
+    depositTransfers,
+    customerPayments: [],
+    rewardRedemptions: [],
+    journalEntries: [],
+  });
+  assert.equal(rolled.cashAccounts[0].balance, 0);
+  assert.equal(rolled.depositAccounts[0].balance, 1_500_000);
+  assert.equal(rolled.depositAccounts[1].balance, 200_000);
+
+  // 5. Backup JSON mencakup depositTransfers dan tervalidasi checksum
+  const backup = buildBackupPayload({
+    exportedBy: 'Master',
+    tenantName: 'EMURA',
+    data: {
+      products: [],
+      cashAccounts: postCash,
+      depositAccounts: postDeposits,
+      suppliers: [],
+      customers: [],
+      discountRules: [],
+      customExpenseCategories: [],
+      salesTransactions: [],
+      purchases: [],
+      stockTransfers: [],
+      expenses: modalExpenses,
+      depositTopups: [],
+      depositTransfers,
+      customerPayments: [],
+      rewardRedemptions: [],
+      journalEntries: [],
+      permissionOverrides: [],
+    },
+  });
+  const parsedBackup = parseAndValidateBackupJson(JSON.stringify(backup));
+  assert.equal(parsedBackup.ok, true);
+  if (parsedBackup.ok) {
+    assert.equal(parsedBackup.payload.data.depositTransfers?.length, 1);
+  }
+
+  // 6. Verifikasi SQL Migrasi 0019 bebas v_cat RECORD unassigned & lengkap RPC
+  const sql0019 = fs.readFileSync(
+    path.resolve(
+      process.cwd(),
+      'supabase',
+      'migrations',
+      '0019_fix_expense_modal_vcat_and_deposit_transfers.sql'
+    ),
+    'utf8'
+  );
+  assert.equal(sql0019.includes('v_cat RECORD'), false);
+  assert.equal(sql0019.includes('v_cat_id UUID'), true);
+  assert.equal(sql0019.includes('DROP FUNCTION IF EXISTS public.emura_post_expense(TEXT, TEXT, UUID, NUMERIC, DATE)'), true);
+  assert.equal(sql0019.includes('DROP FUNCTION IF EXISTS public.emura_post_expense(TEXT, TEXT, UUID, NUMERIC, DATE, UUID)'), true);
+  assert.equal(sql0019.includes('CREATE TABLE IF NOT EXISTS public.deposit_transfers'), true);
+  assert.equal(sql0019.includes('CREATE OR REPLACE FUNCTION public.emura_post_deposit_transfer'), true);
+  assert.equal(sql0019.includes('DELETE FROM public.deposit_transfers'), true);
+  assert.equal(sql0019.includes("'version', '0019'"), true);
+  assert.equal(sql0019.includes("'expense_vcat_fixed', TRUE"), true);
+  assert.equal(sql0019.includes("'deposit_transfer_ready', TRUE"), true);
+});
+
+test('Edit & Hapus Mutasi Internal, Transfer Saldo Digital, Biaya & Modal, Utang Supplier (AP) & Faktur Pembelian + SQL 0020', () => {
+  // --- A. Mutasi Internal Antar Rekening KAS ---
+  const kasTunai = {
+    id: 'kas-tunai',
+    code: 'TUNAI',
+    name: 'KAS LACI TOKO',
+    type: 'TUNAI' as const,
+    balance: 2_500_000,
+    isActive: true,
+  };
+  const kasBca = {
+    id: 'kas-bca',
+    code: 'BCA',
+    name: 'BANK BCA',
+    type: 'BANK' as const,
+    balance: 1_500_000,
+    isActive: true,
+  };
+  const kasBri = {
+    id: 'kas-bri',
+    code: 'BRI',
+    name: 'BANK BRI',
+    type: 'BANK' as const,
+    balance: 500_000,
+    isActive: true,
+  };
+
+  // Simulasi mutasi awal: KAS LACI TOKO -> BANK BCA Rp 500.000
+  const initIntGl = buildInternalTransferJournalLines({
+    idPrefix: 'int-1',
+    amount: 500_000,
+    fromCashAccount: kasTunai,
+    toCashAccount: kasBca,
+  });
+  const initJournalInt = {
+    id: 'j-int-1',
+    entryDate: '2026-12-09',
+    referenceType: 'INTERNAL_TRANSFER' as const,
+    referenceId: 'int-1',
+    referenceNumber: 'MUT-20261209-001',
+    description: 'Mutasi Internal: KAS LACI TOKO → BANK BCA (Setor kasir)',
+    totalDebit: initIntGl.totalDebit,
+    totalCredit: initIntGl.totalCredit,
+    lines: initIntGl.lines,
+    createdBy: 'Owner',
+    createdAt: '2026-12-09T09:00:00.000Z',
+  };
+  const postIntCash = [
+    { ...kasTunai, balance: 2_000_000 },
+    { ...kasBca, balance: 2_000_000 },
+    kasBri,
+  ];
+
+  // Edit Mutasi: pindah ke BANK BRI nominal Rp 750.000 pada tanggal 2026-12-10
+  const editedInt = updateInternalCashTransfer({
+    journalId: 'j-int-1',
+    fromCashAccountId: 'kas-tunai',
+    toCashAccountId: 'kas-bri',
+    amount: 750_000,
+    entryDate: '2026-12-10',
+    notes: 'Revisi pindah ke BRI',
+    cashAccounts: postIntCash,
+    journalEntries: [initJournalInt],
+  });
+  assert.equal(editedInt.ok, true);
+  assert.equal(editedInt.data?.cashAccounts[0].balance, 1_750_000); // 2.500.000 - 750.000
+  assert.equal(editedInt.data?.cashAccounts[1].balance, 1_500_000); // BCA kembali 1.500.000
+  assert.equal(editedInt.data?.cashAccounts[2].balance, 1_250_000); // 500.000 + 750.000
+  assert.equal(editedInt.data?.updatedJournal.entryDate, '2026-12-10');
+  assert.equal(editedInt.data?.updatedJournal.totalDebit, 750_000);
+
+  // Guard: gagal hapus jika saldo tujuan kurang dari nominal mutasi masuk
+  const lowDestCash = editedInt.data!.cashAccounts.map((c) =>
+    c.id === 'kas-bri' ? { ...c, balance: 100_000 } : c
+  );
+  const failDelInt = deleteInternalCashTransfer({
+    journalId: 'j-int-1',
+    cashAccounts: lowDestCash,
+    journalEntries: editedInt.data!.journalEntries,
+  });
+  assert.equal(failDelInt.ok, false);
+
+  // Hapus Mutasi: saldo kembali ke awal (2.500.000 / 1.500.000 / 500.000) & jurnal hilang
+  const delInt = deleteInternalCashTransfer({
+    journalId: 'j-int-1',
+    cashAccounts: editedInt.data!.cashAccounts,
+    journalEntries: editedInt.data!.journalEntries,
+  });
+  assert.equal(delInt.ok, true);
+  assert.equal(delInt.data?.cashAccounts[0].balance, 2_500_000);
+  assert.equal(delInt.data?.cashAccounts[1].balance, 1_500_000);
+  assert.equal(delInt.data?.cashAccounts[2].balance, 500_000);
+  assert.equal(delInt.data?.journalEntries.length, 0);
+
+  // --- B. Transfer Antar Saldo Digital (Seabank -> Shopeepay + Biaya Admin) ---
+  const depSeabank = {
+    id: 'dep-sb',
+    code: 'SB25',
+    provider: 'Seabank',
+    accountName: 'Seabank (25)',
+    balance: 997_500, // Awal 1.500.000 - (500.000 + 2.500)
+    isActive: true,
+  };
+  const depShopee = {
+    id: 'dep-sp',
+    code: 'SPAY',
+    provider: 'Shopeepay',
+    accountName: 'Shopeepay',
+    balance: 700_000, // Awal 200.000 + 500.000
+    isActive: true,
+  };
+  const depTransferRec = {
+    id: 'dtrf-1',
+    transferNumber: 'DTRF-20261209-001',
+    transferDate: '2026-12-09',
+    fromDepositAccountId: 'dep-sb',
+    fromDepositAccountName: 'Seabank (25)',
+    toDepositAccountId: 'dep-sp',
+    toDepositAccountName: 'Shopeepay',
+    amount: 500_000,
+    adminFee: 2_500,
+    totalFromOut: 502_500,
+    notes: 'Isi Shopeepay',
+    createdBy: 'Owner',
+    createdAt: '2026-12-09T10:00:00.000Z',
+  };
+  const depTrfGl = buildDepositTransferJournalLines({
+    idPrefix: 'dtrf-1',
+    fromDepositLabel: 'Seabank (25)',
+    toDepositLabel: 'Shopeepay',
+    amount: 500_000,
+    adminFee: 2_500,
+  });
+  const depTrfJournal = {
+    id: 'j-dtrf-1',
+    entryDate: '2026-12-09',
+    referenceType: 'DEPOSIT_TRANSFER' as const,
+    referenceId: 'dtrf-1',
+    referenceNumber: 'DTRF-20261209-001',
+    description: 'Transfer Saldo Digital Seabank (25) → Shopeepay Rp500.000 + Admin Rp2.500',
+    totalDebit: depTrfGl.totalDebit,
+    totalCredit: depTrfGl.totalCredit,
+    lines: depTrfGl.lines,
+    createdBy: 'Owner',
+    createdAt: '2026-12-09T10:00:00.000Z',
+  };
+
+  // Edit transfer: ubah nominal jadi Rp 300.000 tanpa admin
+  const editedDepTrf = updateDepositTransferRecord({
+    transferId: 'dtrf-1',
+    fromDepositAccountId: 'dep-sb',
+    toDepositAccountId: 'dep-sp',
+    amount: 300_000,
+    adminFee: 0,
+    transferDate: '2026-12-10',
+    notes: 'Koreksi tanpa admin',
+    depositAccounts: [depSeabank, depShopee],
+    depositTransfers: [depTransferRec],
+    journalEntries: [depTrfJournal],
+  });
+  assert.equal(editedDepTrf.ok, true);
+  assert.equal(editedDepTrf.data?.depositAccounts[0].balance, 1_200_000); // 1.500.000 - 300.000
+  assert.equal(editedDepTrf.data?.depositAccounts[1].balance, 500_000); // 200.000 + 300.000
+  assert.equal(editedDepTrf.data?.journalEntries[0].lines.length, 2);
+
+  // Hapus transfer: saldo kembali ke awal (1.500.000 & 200.000), admin di Laba/Rugi jadi 0
+  const delDepTrf = deleteDepositTransferRecord({
+    transferId: 'dtrf-1',
+    depositAccounts: editedDepTrf.data!.depositAccounts,
+    depositTransfers: editedDepTrf.data!.depositTransfers,
+    journalEntries: editedDepTrf.data!.journalEntries,
+  });
+  assert.equal(delDepTrf.ok, true);
+  assert.equal(delDepTrf.data?.depositAccounts[0].balance, 1_500_000);
+  assert.equal(delDepTrf.data?.depositAccounts[1].balance, 200_000);
+  assert.equal(delDepTrf.data?.depositTransfers.length, 0);
+  assert.equal(delDepTrf.data?.journalEntries.length, 0);
+
+  // --- C. Biaya & Modal (OPERASIONAL <-> CUSTOM <-> MODAL + Proteksi ADM-DEP) ---
+  const listricCat = {
+    id: 'cat-listrik',
+    code: 'EXP-LISTRIK',
+    name: 'Biaya Listrik & Internet',
+    accountCode: '6102',
+    isActive: true,
+    createdAt: '2026-12-01T00:00:00.000Z',
+  };
+  const expOper = {
+    id: 'exp-1',
+    expenseCode: 'BOP-20261209-001',
+    entryType: 'OPERASIONAL' as const,
+    customCategoryId: null,
+    description: 'Token Listrik Salah Jenis',
+    cashAccountId: 'kas-tunai',
+    cashAccountName: 'KAS LACI TOKO',
+    amount: 200_000,
+    entryDate: '2026-12-09',
+    createdBy: 'Owner',
+    createdAt: '2026-12-09T11:00:00.000Z',
+  };
+  const expSynth = {
+    id: 'exp-adm-topup',
+    expenseCode: 'ADM-DEP-20261209-001',
+    entryType: 'ADMIN_BANK' as const,
+    customCategoryId: null,
+    description: 'Biaya Admin Top Up Deposit',
+    cashAccountId: 'kas-bca',
+    cashAccountName: 'BANK BCA',
+    amount: 2_500,
+    entryDate: '2026-12-09',
+    createdBy: 'Owner',
+    createdAt: '2026-12-09T11:00:00.000Z',
+  };
+  const expGlInit = buildExpenseOrCapitalJournalLines({
+    idPrefix: 'exp-1',
+    entryType: 'OPERASIONAL',
+    description: expOper.description,
+    amount: 200_000,
+    cashAccount: kasTunai,
+  });
+  const expJournal = {
+    id: 'j-exp-1',
+    entryDate: '2026-12-09',
+    referenceType: 'EXPENSE' as const,
+    referenceId: 'exp-1',
+    referenceNumber: 'BOP-20261209-001',
+    description: 'OPERASIONAL: Token Listrik Salah Jenis (KAS LACI TOKO)',
+    totalDebit: expGlInit.totalDebit,
+    totalCredit: expGlInit.totalCredit,
+    lines: expGlInit.lines,
+    createdBy: 'Owner',
+    createdAt: '2026-12-09T11:00:00.000Z',
+  };
+
+  // Proteksi ADM-DEP tidak bisa diedit atau dihapus langsung
+  assert.equal(isSyntheticTopupExpense(expSynth, []), true);
+  assert.equal(
+    deleteExpenseRecord({
+      expenseId: 'exp-adm-topup',
+      expenses: [expOper, expSynth],
+      cashAccounts: [kasTunai, kasBca],
+      journalEntries: [expJournal],
+    }).ok,
+    false
+  );
+
+  // Edit exp-1 dari OPERASIONAL (Tunai 200rb keluar) -> SETORAN MODAL (BCA +1.000.000 masuk)
+  const cashAfterExp1 = [
+    { ...kasTunai, balance: 2_300_000 }, // 2.500.000 - 200.000
+    kasBca,
+  ];
+  const editedToModal = updateExpenseRecord({
+    expenseId: 'exp-1',
+    entryType: 'MODAL',
+    customCategoryId: null,
+    description: 'Koreksi ternyata Setoran Modal BCA',
+    cashAccountId: 'kas-bca',
+    amount: 1_000_000,
+    entryDate: '2026-12-10',
+    expenses: [expOper],
+    cashAccounts: cashAfterExp1,
+    customExpenseCategories: [listricCat],
+    journalEntries: [expJournal],
+  });
+  assert.equal(editedToModal.ok, true);
+  assert.equal(editedToModal.data?.cashAccounts[0].balance, 2_500_000); // Tunai pulih!
+  assert.equal(editedToModal.data?.cashAccounts[1].balance, 2_500_000); // BCA 1.5jt + 1jt
+  assert.equal(editedToModal.data?.journalEntries[0].referenceType, 'CAPITAL');
+
+  // Edit lagi ke CUSTOM Listrik via Tunai Rp 150.000 -> cek Laba/Rugi & Buku Kas
+  const editedToCustom = updateExpenseRecord({
+    expenseId: 'exp-1',
+    entryType: 'CUSTOM',
+    customCategoryId: 'cat-listrik',
+    description: 'Token Listrik 150rb',
+    cashAccountId: 'kas-tunai',
+    amount: 150_000,
+    entryDate: '2026-12-10',
+    expenses: editedToModal.data!.expenses,
+    cashAccounts: editedToModal.data!.cashAccounts,
+    customExpenseCategories: [listricCat],
+    journalEntries: editedToModal.data!.journalEntries,
+  });
+  assert.equal(editedToCustom.ok, true);
+  assert.equal(editedToCustom.data?.cashAccounts[0].balance, 2_350_000);
+  assert.equal(editedToCustom.data?.cashAccounts[1].balance, 1_500_000);
+  assert.equal(editedToCustom.data?.journalEntries[0].referenceType, 'EXPENSE');
+
+  const plExp = buildProfitLossReport({
+    sales: [],
+    expenses: editedToCustom.data!.expenses,
+    depositTopups: [],
+    purchases: [],
+    rewardRedemptions: [],
+  });
+  assert.equal(plExp.customExpenses, 150_000);
+
+  // Hapus biaya -> Tunai kembali ke 2.500.000 & beban di Laba/Rugi kembali 0
+  const delExp = deleteExpenseRecord({
+    expenseId: 'exp-1',
+    expenses: editedToCustom.data!.expenses,
+    cashAccounts: editedToCustom.data!.cashAccounts,
+    journalEntries: editedToCustom.data!.journalEntries,
+  });
+  assert.equal(delExp.ok, true);
+  assert.equal(delExp.data?.cashAccounts[0].balance, 2_500_000);
+  assert.equal(delExp.data?.expenses.length, 0);
+  assert.equal(delExp.data?.journalEntries.length, 0);
+
+  // --- D. Utang Supplier (AP): Edit Faktur, Edit Pelunasan & Batal Lunas, Hapus Faktur ---
+  const supplier1 = {
+    id: 'sup-1',
+    code: 'SUP-01',
+    name: 'PT Distributor Prima',
+    phone: '0812',
+    address: 'Jakarta',
+    paymentTermDays: 14,
+    isActive: true,
+  };
+  const prodSim = {
+    id: 'prod-sim',
+    sku: 'SP-TSEL-10GB',
+    barcode: '888001',
+    name: 'Perdana Telkomsel 10GB',
+    productType: 'FISIK' as const,
+    categoryCode: 'KARTU_PERDANA',
+    categoryName: 'Kartu Perdana',
+    brandName: 'Telkomsel',
+    supplierName: 'PT Distributor Prima',
+    unitName: 'Pcs',
+    purchasePrice: 30_000,
+    sellingPrice: 38_000,
+    stockQty: 15, // 5 lama + 10 dari PO-1
+    stockGudang: 15,
+    stockToko: 0,
+    minimumStock: 5,
+    rackLocation: 'RAK-A1',
+    soldQty: 0,
+    soldRevenue: 0,
+    expiryDate: '2027-06-30',
+    warrantyMonths: 0,
+    isActive: true,
+  };
+  const po1 = {
+    id: 'po-1',
+    invoiceNumber: 'PO-20261209-001',
+    supplierInvoiceNo: 'SJ-001',
+    purchaseDate: '2026-12-09',
+    supplierId: 'sup-1',
+    supplierName: 'PT Distributor Prima',
+    targetLocation: 'GUDANG' as const,
+    paymentMethod: 'KREDIT' as const,
+    cashAccountId: 'kas-bca', // Sudah dilunasi dari BCA
+    cashAccountName: 'BANK BCA',
+    paymentStatus: 'LUNAS' as const,
+    subtotal: 300_000,
+    otherCost: 10_000,
+    grandTotal: 310_000,
+    paidAmount: 310_000,
+    remainingDebt: 0,
+    notes: 'Batch awal',
+    items: [
+      {
+        id: 'po1-i1',
+        productId: 'prod-sim',
+        sku: 'SP-TSEL-10GB',
+        itemName: 'Perdana Telkomsel 10GB',
+        categoryCode: 'KARTU_PERDANA',
+        qty: 10,
+        unitCost: 30_000,
+        lineTotal: 300_000,
+        expiryDate: '2027-06-30',
+      },
+    ],
+    createdBy: 'Owner',
+    createdAt: '2026-12-09T08:00:00.000Z',
+  };
+  const poJournal = {
+    id: 'j-po-1',
+    entryDate: '2026-12-09',
+    referenceType: 'PURCHASE' as const,
+    referenceId: 'po-1',
+    referenceNumber: 'PO-20261209-001',
+    description: 'Pembelian [GUDANG] PO-20261209-001',
+    totalDebit: 310_000,
+    totalCredit: 310_000,
+    lines: [],
+    createdBy: 'Owner',
+    createdAt: '2026-12-09T08:00:00.000Z',
+  };
+  const apPayJournal = {
+    id: 'j-ap-1',
+    entryDate: '2026-12-09',
+    referenceType: 'AP_PAYMENT' as const,
+    referenceId: 'po-1',
+    referenceNumber: 'AP-PO-20261209-001',
+    description: 'Pelunasan Utang PO-20261209-001 via BANK BCA',
+    totalDebit: 310_000,
+    totalCredit: 310_000,
+    lines: [],
+    createdBy: 'Owner',
+    createdAt: '2026-12-09T12:00:00.000Z',
+  };
+  const cashAfterAp = [
+    { ...kasTunai, balance: 2_500_000 },
+    { ...kasBca, balance: 1_190_000 }, // 1.500.000 - 310.000
+    { ...kasBri, balance: 500_000 },
+  ];
+
+  // D1. Edit Pelunasan AP: pindah dari BCA ke BRI pada tanggal 2026-12-10
+  const editedAp = updatePurchaseApPaymentRecord({
+    purchaseId: 'po-1',
+    cashAccountId: 'kas-bri',
+    paymentDate: '2026-12-10',
+    purchases: [po1],
+    cashAccounts: cashAfterAp,
+    journalEntries: [poJournal, apPayJournal],
+  });
+  assert.equal(editedAp.ok, true);
+  assert.equal(editedAp.data?.cashAccounts[1].balance, 1_500_000); // BCA pulih
+  assert.equal(editedAp.data?.cashAccounts[2].balance, 190_000); // BRI terpotong 310.000
+  assert.equal(editedAp.data?.updatedPurchase.cashAccountId, 'kas-bri');
+  assert.equal(editedAp.data?.journalEntries[1].entryDate, '2026-12-10');
+
+  // D2. Batal Lunas AP: utang kembali aktif BELUM_LUNAS (310.000), BRI pulih ke 500.000, AP_PAYMENT terhapus
+  const canceledAp = cancelPurchaseApPaymentRecord({
+    purchaseId: 'po-1',
+    purchases: editedAp.data!.purchases,
+    cashAccounts: editedAp.data!.cashAccounts,
+    journalEntries: editedAp.data!.journalEntries,
+  });
+  assert.equal(canceledAp.ok, true);
+  assert.equal(canceledAp.data?.updatedPurchase.paymentStatus, 'BELUM_LUNAS');
+  assert.equal(canceledAp.data?.updatedPurchase.remainingDebt, 310_000);
+  assert.equal(canceledAp.data?.cashAccounts[2].balance, 500_000);
+  assert.equal(canceledAp.data?.journalEntries.length, 1);
+
+  // D3. Edit Faktur Pembelian: ubah masuk langsung ke TOKO, qty 12 @ 32.000, ongkir 16.000, bayar TUNAI_KAS dari TUNAI
+  const editedPo = updatePurchaseRecord({
+    purchaseId: 'po-1',
+    supplierId: 'sup-1',
+    supplierInvoiceNo: 'SJ-001-REV',
+    purchaseDate: '2026-12-10',
+    targetLocation: 'TOKO',
+    paymentMethod: 'TUNAI_KAS',
+    cashAccountId: 'kas-tunai',
+    otherCost: 16_000,
+    notes: 'Revisi masuk toko tunai',
+    items: [
+      {
+        productId: 'prod-sim',
+        qty: 12,
+        unitCost: 32_000,
+        expiryDate: '2027-08-31',
+      },
+    ],
+    purchases: canceledAp.data!.purchases,
+    suppliers: [supplier1],
+    products: [prodSim],
+    cashAccounts: canceledAp.data!.cashAccounts,
+    journalEntries: canceledAp.data!.journalEntries,
+  });
+  assert.equal(editedPo.ok, true);
+  assert.equal(editedPo.data?.products[0].stockGudang, 5); // 15 - 10 lama = 5
+  assert.equal(editedPo.data?.products[0].stockToko, 12); // +12 langsung ke TOKO
+  assert.equal(editedPo.data?.updatedPurchase.grandTotal, 400_000); // 12 * 32.000 + 16.000
+  assert.equal(editedPo.data?.updatedPurchase.paymentStatus, 'LUNAS');
+  assert.equal(editedPo.data?.cashAccounts[0].balance, 2_100_000); // 2.500.000 - 400.000
+
+  // Cek Neraca tetap seimbang setelah seluruh edit
+  const bsAfterPoEdit = buildBalanceSheetReport({
+    asOfDate: '2026-12-10',
+    cashAccounts: editedPo.data!.cashAccounts,
+    depositAccounts: [],
+    customers: [],
+    products: editedPo.data!.products,
+    purchases: editedPo.data!.purchases,
+    expenses: [],
+    profitLoss: buildProfitLossReport({
+      sales: [],
+      expenses: [],
+      depositTopups: [],
+      purchases: editedPo.data!.purchases,
+      rewardRedemptions: [],
+    }),
+  });
+  assert.equal(bsAfterPoEdit.isBalanced, true);
+
+  // D4. Guard: gagal hapus faktur jika stok TOKO sudah berkurang (misal tersisa 4 unit < 12 unit)
+  const lowTokoProducts = editedPo.data!.products.map((p) => ({
+    ...p,
+    stockToko: 4,
+    stockQty: (p.stockGudang ?? 0) + 4,
+  }));
+  assert.equal(
+    deletePurchaseRecord({
+      purchaseId: 'po-1',
+      purchases: editedPo.data!.purchases,
+      products: lowTokoProducts,
+      cashAccounts: editedPo.data!.cashAccounts,
+      journalEntries: editedPo.data!.journalEntries,
+    }).ok,
+    false
+  );
+
+  // D5. Hapus Faktur Pembelian: stok TOKO kembali 0, Gudang tetap 5, KAS Tunai kembali 2.500.000, jurnal hilang
+  const delPo = deletePurchaseRecord({
+    purchaseId: 'po-1',
+    purchases: editedPo.data!.purchases,
+    products: editedPo.data!.products,
+    cashAccounts: editedPo.data!.cashAccounts,
+    journalEntries: editedPo.data!.journalEntries,
+  });
+  assert.equal(delPo.ok, true);
+  assert.equal(delPo.data?.products[0].stockGudang, 5);
+  assert.equal(delPo.data?.products[0].stockToko, 0);
+  assert.equal(delPo.data?.cashAccounts[0].balance, 2_500_000);
+  assert.equal(delPo.data?.purchases.length, 0);
+  assert.equal(delPo.data?.journalEntries.length, 0);
+
+  // --- E. Verifikasi SQL Migrasi 0020 & integrasi context ---
+  const sql0020 = fs.readFileSync(
+    path.resolve(
+      process.cwd(),
+      'supabase',
+      'migrations',
+      '0020_edit_delete_internal_expense_ap.sql'
+    ),
+    'utf8'
+  );
+  assert.equal(sql0020.includes("'version', '0020'"), true);
+  assert.equal(sql0020.includes("'edit_delete_accounting_ready', TRUE"), true);
+  for (const fnName of [
+    'emura_update_internal_transfer',
+    'emura_delete_internal_transfer',
+    'emura_update_deposit_transfer',
+    'emura_delete_deposit_transfer',
+    'emura_update_expense',
+    'emura_delete_expense',
+    'emura_cancel_purchase_ap_payment',
+    'emura_update_purchase_ap_payment',
+    'emura_update_purchase',
+    'emura_delete_purchase',
+  ]) {
+    assert.equal(sql0020.includes(`CREATE OR REPLACE FUNCTION public.${fnName}`), true);
+  }
+
+  const ctxSource = fs.readFileSync(
+    path.resolve(process.cwd(), 'src', 'context', 'EmuraDataContext.tsx'),
+    'utf8'
+  );
+  assert.equal(ctxSource.includes("supabaseClient.rpc('emura_update_internal_transfer'"), true);
+  assert.equal(ctxSource.includes("supabaseClient.rpc('emura_delete_internal_transfer'"), true);
+  assert.equal(ctxSource.includes("supabaseClient.rpc('emura_update_deposit_transfer'"), true);
+  assert.equal(ctxSource.includes("supabaseClient.rpc('emura_delete_deposit_transfer'"), true);
+  assert.equal(ctxSource.includes("supabaseClient.rpc('emura_update_expense'"), true);
+  assert.equal(ctxSource.includes("supabaseClient.rpc('emura_delete_expense'"), true);
+  assert.equal(ctxSource.includes("supabaseClient.rpc('emura_cancel_purchase_ap_payment'"), true);
+  assert.equal(ctxSource.includes("supabaseClient.rpc('emura_update_purchase_ap_payment'"), true);
+  assert.equal(ctxSource.includes("supabaseClient.rpc('emura_update_purchase'"), true);
+  assert.equal(ctxSource.includes("supabaseClient.rpc('emura_delete_purchase'"), true);
+});
+
+test('Pencarian Barang POS: telko, telkomsel, 7gb, 7gb/7hr, telkomsel 7gb, SKU lengkap, ranking & pagination bertahap', () => {
+  const baseProd = {
+    ...DEMO_PRODUCTS[0],
+    productType: 'FISIK' as const,
+    categoryCode: 'VCR',
+    categoryName: 'Voucher Data',
+    brandName: 'Telkomsel',
+    stockGudang: 10,
+    stockToko: 12,
+    stockQty: 22,
+    isActive: true,
+  };
+
+  // Simulasi katalog besar: 28 produk Telkomsel dengan awalan nama lebih dulu secara abjad (A..U)
+  // ditambah target "Voucher Telkomsel 7GB/7hr" yang berada jauh di belakang (> batas 8 atau 15 per halaman)
+  const manyTelkomselProducts = Array.from({ length: 28 }, (_, idx) => {
+    const num = String(idx + 1).padStart(2, '0');
+    return {
+      ...baseProd,
+      id: `p-tsel-${num}`,
+      sku: `SKU-TSEL-DATA-${num}`,
+      barcode: `8991000000${num}`,
+      name: `Data Telkomsel Paket ${num}GB/30hr`,
+      sellingPrice: 25_000 + idx * 1_000,
+    };
+  });
+
+  const targetVoucher7Gb = {
+    ...baseProd,
+    id: 'p-vcr-tsel-7gb-7hr',
+    sku: 'VCR-TSEL-7GB-7HR',
+    barcode: '899777888999',
+    name: 'Voucher Telkomsel 7GB/7hr',
+    sellingPrice: 28_000,
+    stockToko: 15,
+    stockQty: 25,
+  };
+
+  const outOfStockVoucher = {
+    ...baseProd,
+    id: 'p-vcr-tsel-7gb-empty',
+    sku: 'VCR-TSEL-7GB-HABIS',
+    barcode: '899777888000',
+    name: 'Voucher Telkomsel 7GB/7hr Promo',
+    sellingPrice: 27_500,
+    stockToko: 0,
+    stockQty: 5,
+  };
+
+  const telcoPrefixProduct = {
+    ...baseProd,
+    id: 'p-telko-prefix',
+    sku: 'SKU-TELKO-01',
+    barcode: '899111222333',
+    name: 'Telkom Orbit Starter 10GB',
+    brandName: 'Telkomsel',
+    sellingPrice: 120_000,
+  };
+
+  const catalog = [
+    ...manyTelkomselProducts,
+    outOfStockVoucher,
+    targetVoucher7Gb,
+    telcoPrefixProduct,
+  ];
+
+  // 1. Uji "telko" -> seluruh produk Telkomsel / Telkom ditemukan lewat pagination bertahap (pageSize=15)
+  const page1 = searchPosProductsPaged(catalog, 'telko', { offset: 0, limit: 15 });
+  const page2 = searchPosProductsPaged(catalog, 'telko', { offset: 15, limit: 15 });
+  const page3 = searchPosProductsPaged(catalog, 'telko', { offset: 30, limit: 15 });
+  assert.equal(page1.items.length, 15);
+  assert.equal(page1.hasMore, true);
+  assert.equal(page1.totalMatched, 31);
+  // Produk dengan awalan "Telko..." harus menjadi prioritas teratas
+  assert.equal(page1.items[0].id, 'p-telko-prefix');
+  assert.equal(page2.items.length, 15);
+  assert.equal(page2.hasMore, true);
+  assert.equal(page3.items.length, 1);
+  assert.equal(page3.hasMore, false);
+
+  const allTelkoIds = new Set([
+    ...page1.items.map((p) => p.id),
+    ...page2.items.map((p) => p.id),
+    ...page3.items.map((p) => p.id),
+  ]);
+  assert.equal(allTelkoIds.size, 31);
+  // "Voucher Telkomsel 7GB/7hr" sebelumnya hilang saat limit=8; kini pasti ditemukan via pagination
+  assert.equal(allTelkoIds.has('p-vcr-tsel-7gb-7hr'), true);
+
+  // 2. Uji "telkomsel" (case-insensitive) -> menemukan semua produk Telkomsel melalui pagination
+  const tselPage1 = searchPosProductsPaged(catalog, 'TELKOMSEL', { offset: 0, limit: 15 });
+  const tselPage2 = searchPosProductsPaged(catalog, 'TELKOMSEL', { offset: 15, limit: 15 });
+  const combinedTselIds = new Set([
+    ...tselPage1.items.map((p) => p.id),
+    ...tselPage2.items.map((p) => p.id),
+  ]);
+  assert.equal(tselPage1.totalMatched, 31); // termasuk brand Telkomsel pada Telkom Orbit
+  assert.equal(combinedTselIds.has('p-vcr-tsel-7gb-7hr'), true);
+
+  // 3. Uji "7gb" -> "Voucher Telkomsel 7GB/7hr" ditemukan langsung & stok tersedia di atas stok 0
+  const res7gb = searchPosProductsPaged(catalog, '7gb', { offset: 0, limit: 15 });
+  assert.equal(res7gb.items.some((p) => p.id === 'p-vcr-tsel-7gb-7hr'), true);
+  const idxInStock = res7gb.items.findIndex((p) => p.id === 'p-vcr-tsel-7gb-7hr');
+  const idxOutStock = res7gb.items.findIndex((p) => p.id === 'p-vcr-tsel-7gb-empty');
+  assert.equal(idxInStock >= 0 && idxOutStock >= 0 && idxInStock < idxOutStock, true);
+
+  // 4. Uji "7gb/7hr" -> cocok persis dan muncul paling atas (yang punya stok di atas yang kosong)
+  const res7gb7hr = searchPosProductsPaged(catalog, '7gb/7hr', { offset: 0, limit: 15 });
+  assert.equal(res7gb7hr.items[0]?.id, 'p-vcr-tsel-7gb-7hr');
+  assert.equal(res7gb7hr.totalMatched, 2);
+
+  // 5. Uji "telkomsel 7gb" dan urutan kata terbalik "7gb telkomsel" (multi-kata tidak berurutan, case-insensitive)
+  const resMulti = searchPosProductsPaged(catalog, 'telkomsel 7gb', { offset: 0, limit: 15 });
+  assert.equal(resMulti.items[0]?.id, 'p-vcr-tsel-7gb-7hr');
+  const resReversed = searchPosProductsPaged(catalog, '7GB telkomsel', { offset: 0, limit: 15 });
+  assert.equal(resReversed.items[0]?.id, 'p-vcr-tsel-7gb-7hr');
+  const resPartialMulti = searchPosProductsPaged(catalog, '7hr telko', { offset: 0, limit: 15 });
+  assert.equal(resPartialMulti.items[0]?.id, 'p-vcr-tsel-7gb-7hr');
+
+  // 6. Uji Kode SKU lengkap & scanner barcode (Enter exact match + findPosProductsByQuery)
+  const resSku = searchPosProductsPaged(catalog, 'vcr-tsel-7gb-7hr', { offset: 0, limit: 15 });
+  assert.equal(resSku.items[0]?.id, 'p-vcr-tsel-7gb-7hr');
+  assert.equal(findExactBarcodeOrSkuMatch(catalog, 'VCR-TSEL-7GB-7HR')?.id, 'p-vcr-tsel-7gb-7hr');
+  assert.equal(findExactBarcodeOrSkuMatch(catalog, '899777888999')?.id, 'p-vcr-tsel-7gb-7hr');
+
+  // 7. Uji pemilihan anchor token untuk query Supabase bertahap tanpa menarik semua produk
+  assert.equal(pickAnchorSearchToken('telkomsel 7gb'), '7gb');
+  assert.equal(pickAnchorSearchToken('7gb/7hr'), '7gb/7hr');
+  assert.equal(pickAnchorSearchToken('telko'), 'telko');
+
+  // 8. Verifikasi koneksi query bertahap di EmuraDataContext & komponen autocomplete di PosPage
+  const ctxCode = fs.readFileSync(
+    path.resolve(process.cwd(), 'src', 'context', 'EmuraDataContext.tsx'),
+    'utf8'
+  );
+  assert.equal(ctxCode.includes('const searchPosProducts = useCallback'), true);
+  assert.equal(ctxCode.includes('const lookupPosProductByExactCode = useCallback'), true);
+  assert.equal(ctxCode.includes('.range(serverCursor, rangeEnd)'), true);
+
+  const posPageCode = fs.readFileSync(
+    path.resolve(process.cwd(), 'src', 'pages', 'PosPage.tsx'),
+    'utf8'
+  );
+  assert.equal(posPageCode.includes('POS_SEARCH_PAGE_SIZE'), true);
+  assert.equal(posPageCode.includes('handleLoadMoreRowMatches'), true);
+  assert.equal(posPageCode.includes('Muat lebih banyak'), true);
+  assert.equal(posPageCode.includes('lookupPosProductByExactCode'), true);
+});
+
+
+
 

@@ -386,6 +386,7 @@ export type JournalRefType =
   | 'AR_PAYMENT'
   | 'REWARD_REDEMPTION'
   | 'DEPOSIT_TOPUP'
+  | 'DEPOSIT_TRANSFER'
   | 'INTERNAL_TRANSFER'
   | 'EXPENSE'
   | 'CAPITAL'
@@ -455,6 +456,22 @@ export interface DepositTopupRecord {
   createdAt: string;
 }
 
+export interface DepositTransferRecord {
+  id: string;
+  transferNumber: string;
+  transferDate: string;
+  fromDepositAccountId: string;
+  fromDepositAccountName: string;
+  toDepositAccountId: string;
+  toDepositAccountName: string;
+  amount: number;
+  adminFee: number;
+  totalFromOut: number;
+  notes: string;
+  createdBy: string;
+  createdAt: string;
+}
+
 export interface CustomerPaymentRecord {
   id: string;
   paymentNumber: string;
@@ -512,6 +529,8 @@ export interface BalanceSheetReport {
   payableTotal: number;
   totalLiabilities: number;
   capitalPaidIn: number;
+  openingCapital?: number;
+  recordedCapitalAdditions?: number;
   priveDrawings: number;
   retainedNetProfit: number;
   totalEquity: number;
@@ -621,6 +640,7 @@ export interface EmuraBackupPayload {
     dailyCashierRecaps?: DailyCashierRecapRecord[];
     expenses: ExpenseRecord[];
     depositTopups: DepositTopupRecord[];
+    depositTransfers?: DepositTransferRecord[];
     customerPayments: CustomerPaymentRecord[];
     rewardRedemptions: RewardRedemptionRecord[];
     journalEntries: JournalEntryRecord[];

@@ -29,7 +29,6 @@ import {
   calculateCartSummary,
   calculateSplitPayment,
   findExactBarcodeOrSkuMatch,
-  findPosProductsByQuery,
   formatPromoTermsSummary,
   getCartLinePurchasePrice,
   getJakartaDateParts,
@@ -37,6 +36,7 @@ import {
   resolveCustomerDiscount,
   resolvePromoCodeDiscount,
   roundCurrency,
+  searchPosProductsPaged,
 } from '../utils/posCalculator';
 import {
   formatDepositDropdownLabel,
@@ -53,6 +53,7 @@ import {
 
 const VIRTUAL_UMUM_ID = '__UMUM__';
 const DIRECT_DEPOSIT_PRODUCT_ID = '__DIRECT_DEPOSIT__';
+const POS_SEARCH_PAGE_SIZE = 15;
 
 const NO_SPINNER_CLS =
   '[appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none';
@@ -69,6 +70,15 @@ interface PosTableRow {
   customItemName: string;
   purchasePriceInput: string;
   sellingPriceInput: string;
+}
+
+interface RowSearchPageState {
+  query: string;
+  items: ProductItem[];
+  totalMatched: number;
+  hasMore: boolean;
+  loading: boolean;
+  loadingMore: boolean;
 }
 
 function createIdempotencyKey(): string {
@@ -108,13 +118,20 @@ export function PosPage() {
     rewardRedemptions,
     currentUserOverride,
     canAccessModule,
+    searchPosProducts,
+    lookupPosProductByExactCode,
     submitPosSale,
   } = useEmuraData();
 
   const [rows, setRows] = useState<PosTableRow[]>(() => [createEmptyPosRow('FISIK')]);
   const [highlightIdxByRow, setHighlightIdxByRow] = useState<Record<string, number>>({});
+  const [searchStateByRow, setSearchStateByRow] = useState<Record<string, RowSearchPageState>>({});
+  const [resolvedProductCache, setResolvedProductCache] = useState<Record<string, ProductItem>>({});
   const [pendingFocusRowId, setPendingFocusRowId] = useState<string | null>(null);
   const searchInputRefs = useRef<Record<string, HTMLInputElement | null>>({});
+  const searchSeqRef = useRef<Record<string, number>>({});
+  const searchStateRef = useRef<Record<string, RowSearchPageState>>({});
+  searchStateRef.current = searchStateByRow;
 
   const [selectedCustomerId, setSelectedCustomerId] = useState<string>(VIRTUAL_UMUM_ID);
   const [selectedVoucherId, setSelectedVoucherId] = useState<string>('');
@@ -139,10 +156,96 @@ export function PosPage() {
   const [lastReceipt, setLastReceipt] = useState<SalesTransactionRecord | null>(null);
 
   const activeProducts = useMemo(() => products.filter((p) => p.isActive), [products]);
-  const productLookup = useMemo(
-    () => new Map(activeProducts.map((p) => [p.id, p])),
-    [activeProducts]
+  const productLookup = useMemo(() => {
+    const map = new Map<string, ProductItem>();
+    for (const p of Object.values(resolvedProductCache)) {
+      if (p.isActive) map.set(p.id, p);
+    }
+    for (const p of activeProducts) {
+      map.set(p.id, p);
+    }
+    return map;
+  }, [activeProducts, resolvedProductCache]);
+
+  const activeSearchTargets = useMemo(
+    () =>
+      rows
+        .filter((r) => r.mode === 'FISIK' && !r.selectedProductId && r.searchText.trim().length > 0)
+        .map((r) => ({ rowId: r.rowId, trimmed: r.searchText.trim() })),
+    [rows]
   );
+
+  const activeSearchKey = useMemo(
+    () => activeSearchTargets.map((t) => `${t.rowId}::${t.trimmed}`).join('|'),
+    [activeSearchTargets]
+  );
+
+  useEffect(() => {
+    if (activeSearchTargets.length === 0) return;
+
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      for (const target of activeSearchTargets) {
+        const { rowId, trimmed } = target;
+        const existing = searchStateRef.current[rowId];
+        if (existing && existing.query === trimmed && !existing.loading) {
+          continue;
+        }
+        const nextSeq = (searchSeqRef.current[rowId] ?? 0) + 1;
+        searchSeqRef.current[rowId] = nextSeq;
+
+        setSearchStateByRow((prev) => {
+          const cur = prev[rowId];
+          const instant = searchPosProductsPaged(activeProducts, trimmed, {
+            offset: 0,
+            limit: POS_SEARCH_PAGE_SIZE,
+          });
+          return {
+            ...prev,
+            [rowId]: {
+              query: trimmed,
+              items: cur?.query === trimmed ? cur.items : instant.items,
+              totalMatched: cur?.query === trimmed ? cur.totalMatched : instant.totalMatched,
+              hasMore: cur?.query === trimmed ? cur.hasMore : instant.hasMore,
+              loading: true,
+              loadingMore: false,
+            },
+          };
+        });
+
+        void searchPosProducts({
+          query: trimmed,
+          offset: 0,
+          limit: POS_SEARCH_PAGE_SIZE,
+        }).then((res) => {
+          if (cancelled || searchSeqRef.current[rowId] !== nextSeq) return;
+          if (res.items.length > 0) {
+            setResolvedProductCache((prev) => {
+              const next = { ...prev };
+              for (const item of res.items) next[item.id] = item;
+              return next;
+            });
+          }
+          setSearchStateByRow((prev) => ({
+            ...prev,
+            [rowId]: {
+              query: trimmed,
+              items: res.items,
+              totalMatched: res.totalMatched,
+              hasMore: res.hasMore,
+              loading: false,
+              loadingMore: false,
+            },
+          }));
+        });
+      }
+    }, 120);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [activeSearchKey, activeSearchTargets, activeProducts, searchPosProducts]);
   const activeDepositAccounts = useMemo(
     () => depositAccounts.filter((d) => d.isActive !== false),
     [depositAccounts]
@@ -708,17 +811,90 @@ export function PosPage() {
     });
   };
 
-  const handleRowSearchKeyDown = (
+  const handleLoadMoreRowMatches = async (rowId: string, searchText: string) => {
+    const trimmed = searchText.trim();
+    if (!trimmed) return;
+    const current = searchStateRef.current[rowId];
+    const baseItems =
+      current && current.query === trimmed
+        ? current.items
+        : searchPosProductsPaged(activeProducts, trimmed, {
+            offset: 0,
+            limit: POS_SEARCH_PAGE_SIZE,
+          }).items;
+
+    if (current?.query === trimmed && (!current.hasMore || current.loadingMore)) {
+      return;
+    }
+
+    const seq = searchSeqRef.current[rowId] ?? 0;
+    setSearchStateByRow((prev) => ({
+      ...prev,
+      [rowId]: {
+        query: trimmed,
+        items: baseItems,
+        totalMatched: prev[rowId]?.totalMatched ?? baseItems.length,
+        hasMore: prev[rowId]?.hasMore ?? true,
+        loading: false,
+        loadingMore: true,
+      },
+    }));
+
+    const res = await searchPosProducts({
+      query: trimmed,
+      offset: baseItems.length,
+      limit: POS_SEARCH_PAGE_SIZE,
+    });
+    if ((searchSeqRef.current[rowId] ?? 0) !== seq) return;
+
+    if (res.items.length > 0) {
+      setResolvedProductCache((prev) => {
+        const next = { ...prev };
+        for (const item of res.items) next[item.id] = item;
+        return next;
+      });
+    }
+
+    setSearchStateByRow((prev) => {
+      const existing = prev[rowId]?.items ?? baseItems;
+      const seen = new Set(existing.map((it) => it.id));
+      const merged = [...existing];
+      for (const item of res.items) {
+        if (!seen.has(item.id)) {
+          seen.add(item.id);
+          merged.push(item);
+        }
+      }
+      return {
+        ...prev,
+        [rowId]: {
+          query: trimmed,
+          items: merged,
+          totalMatched: Math.max(res.totalMatched, merged.length),
+          hasMore: res.hasMore,
+          loading: false,
+          loadingMore: false,
+        },
+      };
+    });
+  };
+
+  const handleRowSearchKeyDown = async (
     e: React.KeyboardEvent<HTMLInputElement>,
     row: PosTableRow,
-    matches: ProductItem[]
+    matches: ProductItem[],
+    hasMore: boolean
   ) => {
     if (e.key === 'ArrowDown') {
       if (matches.length === 0) return;
       e.preventDefault();
+      const nextIdx = (highlightIdxByRow[row.rowId] ?? 0) + 1;
+      if (nextIdx >= matches.length - 2 && hasMore) {
+        void handleLoadMoreRowMatches(row.rowId, row.searchText);
+      }
       setHighlightIdxByRow((prev) => ({
         ...prev,
-        [row.rowId]: ((prev[row.rowId] ?? 0) + 1) % matches.length,
+        [row.rowId]: nextIdx % matches.length,
       }));
       return;
     }
@@ -733,11 +909,25 @@ export function PosPage() {
     }
     if (e.key === 'Enter') {
       e.preventDefault();
-      const exact = findExactBarcodeOrSkuMatch(products, row.searchText);
-      if (exact) {
-        handlePickProductForRow(row.rowId, exact, true);
+      const trimmed = row.searchText.trim();
+      if (!trimmed) return;
+
+      const localExact = findExactBarcodeOrSkuMatch(
+        Array.from(productLookup.values()),
+        trimmed
+      );
+      if (localExact) {
+        handlePickProductForRow(row.rowId, localExact, true);
         return;
       }
+
+      const serverExact = await lookupPosProductByExactCode(trimmed);
+      if (serverExact) {
+        setResolvedProductCache((prev) => ({ ...prev, [serverExact.id]: serverExact }));
+        handlePickProductForRow(row.rowId, serverExact, true);
+        return;
+      }
+
       if (matches.length === 1) {
         handlePickProductForRow(row.rowId, matches[0], true);
         return;
@@ -747,12 +937,26 @@ export function PosPage() {
         handlePickProductForRow(row.rowId, matches[idx], true);
         return;
       }
-      if (row.searchText.trim()) {
-        setFeedback({
-          ok: false,
-          text: `Barang dengan kata kunci "${row.searchText.trim()}" tidak ditemukan di produk fisik aktif.`,
+
+      const freshRes = await searchPosProducts({
+        query: trimmed,
+        offset: 0,
+        limit: POS_SEARCH_PAGE_SIZE,
+      });
+      if (freshRes.items.length > 0) {
+        setResolvedProductCache((prev) => {
+          const next = { ...prev };
+          for (const item of freshRes.items) next[item.id] = item;
+          return next;
         });
+        handlePickProductForRow(row.rowId, freshRes.items[0], true);
+        return;
       }
+
+      setFeedback({
+        ok: false,
+        text: `Barang dengan kata kunci "${trimmed}" tidak ditemukan di produk fisik aktif.`,
+      });
     }
   };
 
@@ -780,6 +984,8 @@ export function PosPage() {
     const fresh = createEmptyPosRow('FISIK');
     setRows([fresh]);
     setHighlightIdxByRow({});
+    setSearchStateByRow({});
+    setResolvedProductCache({});
     setPendingFocusRowId(fresh.rowId);
     setSelectedVoucherId('');
     setPromoCodeInput('');
@@ -898,6 +1104,8 @@ export function PosPage() {
         const fresh = createEmptyPosRow('FISIK');
         setRows([fresh]);
         setHighlightIdxByRow({});
+        setSearchStateByRow({});
+        setResolvedProductCache({});
         setPendingFocusRowId(fresh.rowId);
         setSelectedVoucherId('');
         setPromoCodeInput('');
@@ -1134,10 +1342,31 @@ export function PosPage() {
                   row.mode === 'FISIK' && row.selectedProductId
                     ? productLookup.get(row.selectedProductId)
                     : undefined;
+                const trimmedQuery = row.searchText.trim();
+                const rowSearchState = searchStateByRow[row.rowId];
+                const isSyncedSearchState =
+                  Boolean(rowSearchState) && rowSearchState.query === trimmedQuery;
+                const instantSearch =
+                  row.mode === 'FISIK' && !selectedProd && trimmedQuery.length > 0
+                    ? searchPosProductsPaged(activeProducts, trimmedQuery, {
+                        offset: 0,
+                        limit: POS_SEARCH_PAGE_SIZE,
+                      })
+                    : { items: [] as ProductItem[], totalMatched: 0, hasMore: false };
                 const matches =
                   row.mode === 'FISIK' && !selectedProd
-                    ? findPosProductsByQuery(activeProducts, row.searchText, 8)
+                    ? isSyncedSearchState
+                      ? rowSearchState.items
+                      : instantSearch.items
                     : [];
+                const totalMatched = isSyncedSearchState
+                  ? rowSearchState.totalMatched
+                  : instantSearch.totalMatched;
+                const hasMoreMatches = isSyncedSearchState
+                  ? rowSearchState.hasMore
+                  : instantSearch.hasMore;
+                const isLoadingMore = isSyncedSearchState ? rowSearchState.loadingMore : false;
+                const isSearching = isSyncedSearchState ? rowSearchState.loading : false;
                 const highlightIdx = Math.min(
                   highlightIdxByRow[row.rowId] ?? 0,
                   Math.max(0, matches.length - 1)
@@ -1245,8 +1474,10 @@ export function PosPage() {
                                     [row.rowId]: 0,
                                   }));
                                 }}
-                                onKeyDown={(e) => handleRowSearchKeyDown(e, row, matches)}
-                                placeholder="Scan barcode atau cari SKU, nama barang, kategori..."
+                                onKeyDown={(e) =>
+                                  void handleRowSearchKeyDown(e, row, matches, hasMoreMatches)
+                                }
+                                placeholder="Scan barcode atau cari nama barang, beberapa kata, SKU..."
                                 className="h-9 w-full rounded-lg border border-slate-200 bg-white pl-8 pr-3 text-xs text-slate-900 focus:border-[#0B5B43] focus:outline-none"
                               />
                             </div>
@@ -1255,59 +1486,91 @@ export function PosPage() {
                               <div
                                 role="listbox"
                                 aria-label={`Hasil pencarian baris ${rowIdx + 1}`}
-                                className="max-h-48 overflow-y-auto rounded-lg border border-slate-200 bg-white divide-y divide-slate-100"
+                                onScroll={(e) => {
+                                  if (!hasMoreMatches || isLoadingMore) return;
+                                  const el = e.currentTarget;
+                                  if (el.scrollHeight - el.scrollTop - el.clientHeight <= 40) {
+                                    void handleLoadMoreRowMatches(row.rowId, row.searchText);
+                                  }
+                                }}
+                                className="max-h-64 overflow-y-auto rounded-lg border border-slate-200 bg-white divide-y divide-slate-100"
                               >
                                 {matches.length === 0 ? (
                                   <div className="px-3 py-2 text-[11px] text-slate-500">
-                                    Tidak ada barang fisik cocok untuk "{row.searchText.trim()}".
+                                    {isSearching
+                                      ? `Mencari "${row.searchText.trim()}"...`
+                                      : `Tidak ada barang fisik cocok untuk "${row.searchText.trim()}".`}
                                   </div>
                                 ) : (
-                                  matches.map((prod, idx) => {
-                                    const { stockToko, stockGudang } = resolveProductStocks(prod);
-                                    const out = stockToko <= 0;
-                                    return (
-                                      <button
-                                        key={prod.id}
-                                        type="button"
-                                        role="option"
-                                        aria-selected={idx === highlightIdx}
-                                        onClick={() =>
-                                          handlePickProductForRow(row.rowId, prod, true)
-                                        }
-                                        className={`flex w-full items-center justify-between gap-3 px-3 py-2 text-left text-xs transition-colors ${
-                                          idx === highlightIdx
-                                            ? 'bg-emerald-50'
-                                            : 'hover:bg-slate-50'
-                                        }`}
-                                      >
-                                        <div className="min-w-0">
-                                          <div className="truncate font-semibold text-slate-900">
-                                            {prod.name}
-                                          </div>
-                                          <div className="font-mono text-[10px] text-slate-500">
-                                            {prod.sku}
-                                            {prod.barcode ? ` · ${prod.barcode}` : ''} ·{' '}
-                                            {prod.categoryName} · Stok Toko:{' '}
-                                            <span
-                                              className={
-                                                out ? 'font-bold text-rose-700' : 'text-slate-700'
-                                              }
-                                            >
-                                              {formatNumberId(stockToko)}
-                                            </span>
-                                            {out && stockGudang > 0 && (
-                                              <span className="ml-1 font-semibold text-amber-700">
-                                                (Gudang: {formatNumberId(stockGudang)} · Perlu Mutasi)
+                                  <>
+                                    {matches.map((prod, idx) => {
+                                      const { stockToko, stockGudang } = resolveProductStocks(prod);
+                                      const out = stockToko <= 0;
+                                      return (
+                                        <button
+                                          key={prod.id}
+                                          type="button"
+                                          role="option"
+                                          aria-selected={idx === highlightIdx}
+                                          onClick={() =>
+                                            handlePickProductForRow(row.rowId, prod, true)
+                                          }
+                                          className={`flex w-full items-center justify-between gap-3 px-3 py-2 text-left text-xs transition-colors ${
+                                            idx === highlightIdx
+                                              ? 'bg-emerald-50'
+                                              : 'hover:bg-slate-50'
+                                          }`}
+                                        >
+                                          <div className="min-w-0">
+                                            <div className="truncate font-semibold text-slate-900">
+                                              {prod.name}
+                                            </div>
+                                            <div className="font-mono text-[10px] text-slate-500">
+                                              Kode: {prod.sku}
+                                              {prod.barcode ? ` · ${prod.barcode}` : ''} ·{' '}
+                                              {prod.categoryName} · Stok Toko:{' '}
+                                              <span
+                                                className={
+                                                  out ? 'font-bold text-rose-700' : 'text-slate-700'
+                                                }
+                                              >
+                                                {formatNumberId(stockToko)}
                                               </span>
-                                            )}
+                                              {out && stockGudang > 0 && (
+                                                <span className="ml-1 font-semibold text-amber-700">
+                                                  (Gudang: {formatNumberId(stockGudang)} · Perlu Mutasi)
+                                                </span>
+                                              )}
+                                            </div>
                                           </div>
-                                        </div>
-                                        <span className="shrink-0 font-mono font-bold text-[#0B5B43] tabular-nums">
-                                          {formatRupiah(prod.sellingPrice)}
-                                        </span>
-                                      </button>
-                                    );
-                                  })
+                                          <span className="shrink-0 font-mono font-bold text-[#0B5B43] tabular-nums">
+                                            {formatRupiah(prod.sellingPrice)}
+                                          </span>
+                                        </button>
+                                      );
+                                    })}
+                                    <div className="flex items-center justify-between gap-2 bg-slate-50 px-3 py-1.5 text-[11px] text-slate-500">
+                                      <span className="font-mono tabular-nums">
+                                        Menampilkan {formatNumberId(matches.length)}
+                                        {totalMatched > matches.length
+                                          ? ` dari ${formatNumberId(totalMatched)}`
+                                          : ''}{' '}
+                                        barang cocok
+                                      </span>
+                                      {hasMoreMatches && (
+                                        <button
+                                          type="button"
+                                          disabled={isLoadingMore}
+                                          onClick={() =>
+                                            void handleLoadMoreRowMatches(row.rowId, row.searchText)
+                                          }
+                                          className="font-semibold text-[#0B5B43] hover:underline disabled:opacity-50 whitespace-nowrap"
+                                        >
+                                          {isLoadingMore ? 'Memuat...' : 'Muat lebih banyak'}
+                                        </button>
+                                      )}
+                                    </div>
+                                  </>
                                 )}
                               </div>
                             )}

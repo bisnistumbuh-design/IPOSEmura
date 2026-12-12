@@ -6,22 +6,30 @@ import {
   ClipboardCheck,
   Download,
   FileSpreadsheet,
+  Pencil,
   Plus,
   Search,
   ShieldCheck,
   Trash2,
   Wallet,
+  X,
 } from 'lucide-react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { AccessDeniedView } from '../components/AccessDeniedView';
 import { useAuth } from '../context/AuthContext';
 import { useEmuraData } from '../context/EmuraDataContext';
-import type { PurchasePaymentMethod, StockLocation } from '../types/emura';
+import type {
+  DepositTransferRecord,
+  PurchasePaymentMethod,
+  PurchaseRecord,
+  StockLocation,
+} from '../types/emura';
 import { formatJakartaDateTime, formatNumberId, formatRupiah } from '../utils/formatters';
 import {
   aggregateAndValidateStockAdjustments,
   aggregateStockTransferItems,
   buildDepositTopupJournalLines,
+  buildDepositTransferJournalLines,
   buildPurchaseJournalLines,
   buildStockAdjustmentJournalLines,
   calculatePurchaseSummary,
@@ -89,14 +97,23 @@ export function PembelianPage({
     stockTransfers,
     stockAdjustments,
     depositTopups,
+    depositTransfers,
+    journalEntries,
     currentUserOverride,
     canAccessModule,
     canViewSensitiveFinance,
     submitPurchase,
+    updatePurchase,
+    deletePurchase,
     submitStockTransfer,
     submitStockAdjustment,
     payPurchaseDebt,
+    cancelPurchaseApPayment,
+    updatePurchaseApPayment,
     submitDepositTopup,
+    submitDepositTransfer,
+    updateDepositTransfer,
+    deleteDepositTransfer,
   } = useEmuraData();
 
   const [searchParams, setSearchParams] = useSearchParams();
@@ -114,6 +131,8 @@ export function PembelianPage({
   const [submitting, setSubmitting] = useState(false);
 
   // State Form Pembelian Barang
+  const [editingPurchaseId, setEditingPurchaseId] = useState<string | null>(null);
+  const [confirmDeletePurchaseId, setConfirmDeletePurchaseId] = useState<string | null>(null);
   const [supplierId, setSupplierId] = useState('');
   const [supplierInvoiceNo, setSupplierInvoiceNo] = useState('');
   const [purchaseDate, setPurchaseDate] = useState(() => getTodayLocalYmd());
@@ -140,13 +159,31 @@ export function PembelianPage({
   // State Pelunasan Utang Supplier
   const [settlingId, setSettlingId] = useState<string | null>(null);
   const [settleCashId, setSettleCashId] = useState('');
+  const [editingApPaymentId, setEditingApPaymentId] = useState<string | null>(null);
+  const [editApCashId, setEditApCashId] = useState('');
+  const [editApDate, setEditApDate] = useState(() => getTodayLocalYmd());
+  const [confirmCancelApId, setConfirmCancelApId] = useState<string | null>(null);
 
-  // State Form Top Up Deposit
+  // State Form Top Up Deposit & Transfer Antar Saldo Digital
+  const [depositMode, setDepositMode] = useState<'topup' | 'transfer'>(() =>
+    searchParams.get('mode') === 'transfer' && searchParams.get('tab') === 'deposit'
+      ? 'transfer'
+      : 'topup'
+  );
   const [depositAccountId, setDepositAccountId] = useState('');
   const [topupCashId, setTopupCashId] = useState('');
   const [nominalDeposit, setNominalDeposit] = useState('500000');
   const [biayaBank, setBiayaBank] = useState('2500');
   const [topupNotes, setTopupNotes] = useState('');
+
+  const [editingDepTransferId, setEditingDepTransferId] = useState<string | null>(null);
+  const [confirmDeleteDepTransferId, setConfirmDeleteDepTransferId] = useState<string | null>(null);
+  const [fromDepId, setFromDepId] = useState('');
+  const [toDepId, setToDepId] = useState('');
+  const [depTransferAmount, setDepTransferAmount] = useState('100000');
+  const [depTransferAdminFee, setDepTransferAdminFee] = useState('0');
+  const [depTransferDate, setDepTransferDate] = useState(() => getTodayLocalYmd());
+  const [depTransferNotes, setDepTransferNotes] = useState('');
 
   const physicalProducts = useMemo(
     () => products.filter((p) => p.productType === 'FISIK' && p.isActive),
@@ -185,7 +222,15 @@ export function PembelianPage({
     if (!depositAccountId && depositAccounts.length > 0) {
       setDepositAccountId(depositAccounts[0].id);
     }
-  }, [depositAccounts, depositAccountId]);
+    if (depositAccounts.length > 0) {
+      if (!fromDepId || !depositAccounts.some((d) => d.id === fromDepId)) {
+        setFromDepId(depositAccounts[0].id);
+      }
+      if (!toDepId || !depositAccounts.some((d) => d.id === toDepId)) {
+        setToDepId(depositAccounts[1]?.id ?? depositAccounts[0].id);
+      }
+    }
+  }, [depositAccounts, depositAccountId, fromDepId, toDepId]);
 
   useEffect(() => {
     if (draftLines.length === 0 && physicalProducts.length > 0) {
@@ -211,7 +256,9 @@ export function PembelianPage({
       setTab(initialTab);
     }
     const queryMode = searchParams.get('mode');
-    if (queryMode === 'opname') {
+    if (queryTab === 'deposit' && (queryMode === 'topup' || queryMode === 'transfer')) {
+      setDepositMode(queryMode);
+    } else if (queryMode === 'opname') {
       setMutasiMode('opname');
     } else if (queryMode === 'transfer') {
       setMutasiMode('transfer');
@@ -284,7 +331,27 @@ export function PembelianPage({
     });
   }, [warehouseProducts, searchParams, transferLines.length]);
 
-  const productLookup = useMemo(() => new Map(physicalProducts.map((p) => [p.id, p])), [physicalProducts]);
+  const allPhysicalProducts = useMemo(
+    () => products.filter((p) => p.productType === 'FISIK'),
+    [products]
+  );
+
+  const selectablePurchaseProducts = useMemo(() => {
+    const editingPurchase = editingPurchaseId
+      ? purchases.find((p) => p.id === editingPurchaseId)
+      : undefined;
+    if (!editingPurchase) return physicalProducts;
+    const activeIds = new Set(physicalProducts.map((p) => p.id));
+    const extras = editingPurchase.items
+      .map((it) => allPhysicalProducts.find((p) => p.id === it.productId))
+      .filter((p): p is NonNullable<typeof p> => Boolean(p && !activeIds.has(p.id)));
+    return extras.length > 0 ? [...physicalProducts, ...extras] : physicalProducts;
+  }, [editingPurchaseId, purchases, physicalProducts, allPhysicalProducts]);
+
+  const productLookup = useMemo(
+    () => new Map(allPhysicalProducts.map((p) => [p.id, p])),
+    [allPhysicalProducts]
+  );
 
   const parsedLines = useMemo(
     () =>
@@ -370,6 +437,33 @@ export function PembelianPage({
         adminFee: Math.max(0, Number(biayaBank) || 0),
       }),
     [selectedTopupDeposit, selectedTopupCash, nominalDeposit, biayaBank]
+  );
+
+  const selectedFromDep = useMemo(
+    () => depositAccounts.find((d) => d.id === fromDepId) ?? null,
+    [depositAccounts, fromDepId]
+  );
+  const selectedToDep = useMemo(
+    () => depositAccounts.find((d) => d.id === toDepId) ?? null,
+    [depositAccounts, toDepId]
+  );
+  const depTransferAmtNum = Math.max(0, Number(depTransferAmount) || 0);
+  const depTransferAdminNum = Math.max(0, Number(depTransferAdminFee) || 0);
+  const depTransferTotalOut = depTransferAmtNum + depTransferAdminNum;
+  const depTransferJournalPreview = useMemo(
+    () =>
+      buildDepositTransferJournalLines({
+        idPrefix: 'dep-transfer-preview',
+        fromDepositLabel: selectedFromDep
+          ? resolveDepositBalanceName(selectedFromDep)
+          : 'Saldo Sumber',
+        toDepositLabel: selectedToDep
+          ? resolveDepositBalanceName(selectedToDep)
+          : 'Saldo Tujuan',
+        amount: depTransferAmtNum,
+        adminFee: depTransferAdminNum,
+      }),
+    [selectedFromDep, selectedToDep, depTransferAmtNum, depTransferAdminNum]
   );
 
   const totalOutstandingDebt = useMemo(
@@ -600,12 +694,76 @@ export function PembelianPage({
     setDraftLines((prev) => (prev.length > 1 ? prev.filter((r) => r.rowKey !== rowKey) : prev));
   };
 
+  const editingPurchaseRecord = useMemo(
+    () => (editingPurchaseId ? purchases.find((p) => p.id === editingPurchaseId) ?? null : null),
+    [editingPurchaseId, purchases]
+  );
+
+  const resetPurchaseForm = () => {
+    setEditingPurchaseId(null);
+    if (suppliers.length > 0) setSupplierId(suppliers[0].id);
+    setSupplierInvoiceNo('');
+    setPurchaseDate(getTodayLocalYmd());
+    setTargetLocation('GUDANG');
+    setPaymentMethod('KREDIT');
+    if (cashAccounts.length > 0) setCashAccountId(cashAccounts[0].id);
+    setOtherCostInput('0');
+    setNotes('');
+    if (physicalProducts.length > 0) {
+      const first = physicalProducts[0];
+      setDraftLines([
+        {
+          rowKey: createDraftKey(),
+          productId: first.id,
+          qty: '10',
+          unitCost: String(first.purchasePrice || 0),
+          expiryDate: first.expiryDate ?? '',
+          warrantyMonths: String(first.warrantyMonths ?? 0),
+        },
+      ]);
+    }
+  };
+
+  const handleStartEditPurchase = (pur: PurchaseRecord) => {
+    setFeedback(null);
+    setConfirmDeletePurchaseId(null);
+    setSettlingId(null);
+    setEditingApPaymentId(null);
+    setConfirmCancelApId(null);
+    setEditingPurchaseId(pur.id);
+    setSupplierId(pur.supplierId);
+    setSupplierInvoiceNo(pur.supplierInvoiceNo === '-' ? '' : pur.supplierInvoiceNo);
+    setPurchaseDate(pur.purchaseDate);
+    setTargetLocation(pur.targetLocation === 'TOKO' ? 'TOKO' : 'GUDANG');
+    setPaymentMethod(pur.paymentMethod);
+    if (pur.cashAccountId) {
+      setCashAccountId(pur.cashAccountId);
+    } else if (cashAccounts.length > 0) {
+      setCashAccountId(cashAccounts[0].id);
+    }
+    setOtherCostInput(String(pur.otherCost || 0));
+    setNotes(pur.notes ?? '');
+    setDraftLines(
+      pur.items.map((it) => ({
+        rowKey: createDraftKey(),
+        productId: it.productId,
+        qty: String(it.qty),
+        unitCost: String(it.unitCost),
+        expiryDate: it.expiryDate ?? '',
+        warrantyMonths: String(it.warrantyMonths ?? 0),
+      }))
+    );
+    if (typeof window !== 'undefined') {
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+  };
+
   const handleSubmitPurchase = async (e: React.FormEvent) => {
     e.preventDefault();
     setFeedback(null);
     setSubmitting(true);
 
-    const res = await submitPurchase({
+    const payload = {
       supplierId,
       supplierInvoiceNo,
       purchaseDate,
@@ -621,15 +779,35 @@ export function PembelianPage({
         expiryDate: row.expiryDate.trim() || undefined,
         warrantyMonths: Math.max(0, Math.floor(Number(row.warrantyMonths) || 0)),
       })),
-    });
+    };
+
+    const res = editingPurchaseId
+      ? await updatePurchase(editingPurchaseId, payload)
+      : await submitPurchase(payload);
 
     setSubmitting(false);
     setFeedback({ ok: res.ok, text: res.message });
 
     if (res.ok) {
-      setSupplierInvoiceNo('');
-      setOtherCostInput('0');
-      setNotes('');
+      if (editingPurchaseId) {
+        resetPurchaseForm();
+      } else {
+        setSupplierInvoiceNo('');
+        setOtherCostInput('0');
+        setNotes('');
+      }
+    }
+  };
+
+  const handleDeletePurchase = async (purchaseId: string) => {
+    setFeedback(null);
+    setSubmitting(true);
+    const res = await deletePurchase(purchaseId);
+    setSubmitting(false);
+    setConfirmDeletePurchaseId(null);
+    setFeedback({ ok: res.ok, text: res.message });
+    if (res.ok && editingPurchaseId === purchaseId) {
+      resetPurchaseForm();
     }
   };
 
@@ -865,6 +1043,40 @@ export function PembelianPage({
     setFeedback({ ok: res.ok, text: res.message });
   };
 
+  const handleStartEditApPayment = (pur: PurchaseRecord) => {
+    setFeedback(null);
+    setSettlingId(null);
+    setConfirmCancelApId(null);
+    setConfirmDeletePurchaseId(null);
+    const apJournal = journalEntries.find(
+      (j) => j.referenceType === 'AP_PAYMENT' && j.referenceId === pur.id
+    );
+    setEditingApPaymentId(pur.id);
+    setEditApCashId(pur.cashAccountId ?? cashAccounts[0]?.id ?? '');
+    setEditApDate(apJournal?.entryDate ?? getTodayLocalYmd());
+  };
+
+  const handleSaveEditApPayment = async (purchaseId: string) => {
+    if (!editApCashId) return;
+    setFeedback(null);
+    setSubmitting(true);
+    const res = await updatePurchaseApPayment(purchaseId, editApCashId, editApDate);
+    setSubmitting(false);
+    setFeedback({ ok: res.ok, text: res.message });
+    if (res.ok) {
+      setEditingApPaymentId(null);
+    }
+  };
+
+  const handleCancelApPayment = async (purchaseId: string) => {
+    setFeedback(null);
+    setSubmitting(true);
+    const res = await cancelPurchaseApPayment(purchaseId);
+    setSubmitting(false);
+    setConfirmCancelApId(null);
+    setFeedback({ ok: res.ok, text: res.message });
+  };
+
   const handleTopupSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setFeedback(null);
@@ -880,6 +1092,63 @@ export function PembelianPage({
     setFeedback({ ok: res.ok, text: res.message });
     if (res.ok) {
       setTopupNotes('');
+    }
+  };
+
+  const resetDepTransferForm = () => {
+    setEditingDepTransferId(null);
+    setDepTransferAmount('100000');
+    setDepTransferAdminFee('0');
+    setDepTransferDate(getTodayLocalYmd());
+    setDepTransferNotes('');
+  };
+
+  const handleStartEditDepTransfer = (trf: DepositTransferRecord) => {
+    setFeedback(null);
+    setConfirmDeleteDepTransferId(null);
+    setEditingDepTransferId(trf.id);
+    setFromDepId(trf.fromDepositAccountId);
+    setToDepId(trf.toDepositAccountId);
+    setDepTransferAmount(String(trf.amount));
+    setDepTransferAdminFee(String(trf.adminFee || 0));
+    setDepTransferDate(trf.transferDate);
+    setDepTransferNotes(trf.notes ?? '');
+    if (typeof window !== 'undefined') {
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+  };
+
+  const handleDepositTransferSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setFeedback(null);
+    setSubmitting(true);
+    const payload = {
+      fromDepositAccountId: fromDepId,
+      toDepositAccountId: toDepId,
+      amount: Number(depTransferAmount) || 0,
+      adminFee: Number(depTransferAdminFee) || 0,
+      transferDate: depTransferDate,
+      notes: depTransferNotes,
+    };
+    const res = editingDepTransferId
+      ? await updateDepositTransfer(editingDepTransferId, payload)
+      : await submitDepositTransfer(payload);
+    setSubmitting(false);
+    setFeedback({ ok: res.ok, text: res.message });
+    if (res.ok) {
+      resetDepTransferForm();
+    }
+  };
+
+  const handleDeleteDepTransfer = async (transferId: string) => {
+    setFeedback(null);
+    setSubmitting(true);
+    const res = await deleteDepositTransfer(transferId);
+    setSubmitting(false);
+    setConfirmDeleteDepTransferId(null);
+    setFeedback({ ok: res.ok, text: res.message });
+    if (res.ok && editingDepTransferId === transferId) {
+      resetDepTransferForm();
     }
   };
 
@@ -937,7 +1206,7 @@ export function PembelianPage({
               tab === 'deposit' ? 'bg-[#0B5B43] text-white' : 'text-slate-600 hover:text-slate-900'
             }`}
           >
-            Beli / Top Up Saldo Digital ({depositTopups.length})
+            Saldo Digital &amp; Transfer ({depositTopups.length + depositTransfers.length})
           </button>
         </div>
       </div>
@@ -1021,16 +1290,32 @@ export function PembelianPage({
           >
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
               <div>
-                <h2 className="text-base font-bold text-slate-900">Form Pembelian Barang Fisik</h2>
+                <h2 className="text-base font-bold text-slate-900">
+                  {editingPurchaseRecord
+                    ? `Edit Faktur Pembelian (${editingPurchaseRecord.invoiceNumber})`
+                    : 'Form Pembelian Barang Fisik'}
+                </h2>
                 <p className="mt-0.5 text-xs text-slate-500">
-                  Pilih tujuan masuk stok (<strong>Gudang</strong> atau langsung <strong>Toko</strong>), isi Masa Aktif (Perdana/Voucher) atau Masa Garansi (Aksesoris).
+                  {editingPurchaseRecord
+                    ? 'Mengubah faktur akan otomatis menyesuaikan stok Gudang/Toko, utang AP/rekening KAS, dan Jurnal GL terkait.'
+                    : 'Pilih tujuan masuk stok (Gudang atau langsung Toko), isi Masa Aktif (Perdana/Voucher) atau Masa Garansi (Aksesoris).'}
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2">
+                {editingPurchaseRecord && (
+                  <button
+                    type="button"
+                    onClick={resetPurchaseForm}
+                    className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-amber-300 bg-amber-50 px-3 text-xs font-semibold text-amber-900 hover:bg-amber-100 whitespace-nowrap shrink-0"
+                  >
+                    <X className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Batal Edit</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => setTab('deposit')}
-                  className="inline-flex h-9 items-center rounded-lg border border-amber-300 bg-amber-50 px-3 text-xs font-semibold text-amber-900 hover:bg-amber-100"
+                  className="inline-flex h-9 items-center rounded-lg border border-amber-300 bg-amber-50 px-3 text-xs font-semibold text-amber-900 hover:bg-amber-100 whitespace-nowrap shrink-0"
                 >
                   Beli Saldo Digital →
                 </button>
@@ -1038,7 +1323,7 @@ export function PembelianPage({
                   <button
                     type="button"
                     onClick={handleAddLine}
-                    className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#0B5B43] px-3 text-xs font-semibold text-[#0B5B43] hover:bg-emerald-50"
+                    className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#0B5B43] px-3 text-xs font-semibold text-[#0B5B43] hover:bg-emerald-50 whitespace-nowrap shrink-0"
                   >
                     <Plus className="h-3.5 w-3.5" aria-hidden="true" />
                     <span>Tambah Baris Barang</span>
@@ -1209,7 +1494,7 @@ export function PembelianPage({
                               onChange={(e) => handleSelectLineProduct(line.rowKey, e.target.value)}
                               className="h-9 w-full rounded-lg border border-slate-200 bg-white px-2.5 text-xs font-medium text-slate-900 focus:border-[#0B5B43] focus:outline-none"
                             >
-                              {physicalProducts.map((p) => (
+                              {selectablePurchaseProducts.map((p) => (
                                 <option key={p.id} value={p.id}>
                                   {p.sku} — {p.name} ({p.categoryName})
                                 </option>
@@ -1434,18 +1719,34 @@ export function PembelianPage({
                 )}
 
                 <div className="flex flex-wrap items-center justify-end gap-3 pt-1">
+                  {editingPurchaseRecord && (
+                    <button
+                      type="button"
+                      onClick={resetPurchaseForm}
+                      className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-4 text-xs font-semibold text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0"
+                    >
+                      <X className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Batal Edit</span>
+                    </button>
+                  )}
                   <button
                     type="submit"
                     disabled={
                       submitting ||
                       !canCreatePurchase ||
                       suppliers.length === 0 ||
-                      physicalProducts.length === 0
+                      selectablePurchaseProducts.length === 0
                     }
-                    className="inline-flex h-10 items-center gap-2 rounded-lg bg-[#0B5B43] px-5 text-xs font-bold text-white hover:bg-[#084432] disabled:cursor-not-allowed disabled:opacity-50"
+                    className="inline-flex h-10 items-center gap-2 rounded-lg bg-[#0B5B43] px-5 text-xs font-bold text-white hover:bg-[#084432] disabled:cursor-not-allowed disabled:opacity-50 whitespace-nowrap shrink-0"
                   >
                     <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
-                    <span>{submitting ? 'Menyimpan Faktur...' : 'Simpan Faktur Pembelian'}</span>
+                    <span>
+                      {submitting
+                        ? 'Menyimpan...'
+                        : editingPurchaseRecord
+                          ? 'Simpan Perubahan Faktur'
+                          : 'Simpan Faktur Pembelian'}
+                    </span>
                   </button>
                 </div>
               </div>
@@ -1573,56 +1874,190 @@ export function PembelianPage({
                         </td>
 
                         <td className="px-4 py-3 text-right whitespace-nowrap">
-                          {pur.remainingDebt > 0 ? (
-                            canSettleDebt ? (
-                              settlingId === pur.id ? (
-                                <div className="inline-flex flex-col items-end gap-1.5">
-                                  <select
-                                    aria-label={`Pilih KAS pelunasan ${pur.invoiceNumber}`}
-                                    value={settleCashId}
-                                    onChange={(e) => setSettleCashId(e.target.value)}
-                                    className="h-8 rounded border border-slate-200 bg-white px-2 text-[11px]"
-                                  >
-                                    {cashAccounts.map((acc) => (
-                                      <option key={acc.id} value={acc.id}>
-                                        {acc.name} ({formatRupiah(acc.balance)})
-                                      </option>
-                                    ))}
-                                  </select>
-                                  <div className="flex gap-1">
-                                    <button
-                                      type="button"
-                                      onClick={() => handleSettleDebt(pur.id)}
-                                      disabled={submitting}
-                                      className="rounded bg-[#0B5B43] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#084432]"
+                          <div className="inline-flex flex-col items-end gap-1.5">
+                            {pur.remainingDebt > 0 ? (
+                              canSettleDebt ? (
+                                settlingId === pur.id ? (
+                                  <div className="inline-flex flex-col items-end gap-1.5">
+                                    <select
+                                      aria-label={`Pilih KAS pelunasan ${pur.invoiceNumber}`}
+                                      value={settleCashId}
+                                      onChange={(e) => setSettleCashId(e.target.value)}
+                                      className="h-8 rounded border border-slate-200 bg-white px-2 text-[11px]"
                                     >
-                                      Konfirmasi Bayar
-                                    </button>
-                                    <button
-                                      type="button"
-                                      onClick={() => setSettlingId(null)}
-                                      className="rounded border border-slate-200 px-2 py-1 text-[11px] font-semibold text-slate-600"
-                                    >
-                                      Batal
-                                    </button>
+                                      {cashAccounts.map((acc) => (
+                                        <option key={acc.id} value={acc.id}>
+                                          {acc.name} ({formatRupiah(acc.balance)})
+                                        </option>
+                                      ))}
+                                    </select>
+                                    <div className="flex gap-1">
+                                      <button
+                                        type="button"
+                                        onClick={() => handleSettleDebt(pur.id)}
+                                        disabled={submitting}
+                                        className="rounded bg-[#0B5B43] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#084432] whitespace-nowrap"
+                                      >
+                                        Konfirmasi Bayar
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => setSettlingId(null)}
+                                        className="rounded border border-slate-200 px-2 py-1 text-[11px] font-semibold text-slate-600 whitespace-nowrap"
+                                      >
+                                        Batal
+                                      </button>
+                                    </div>
                                   </div>
-                                </div>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setSettlingId(pur.id);
+                                      setConfirmDeletePurchaseId(null);
+                                    }}
+                                    className="inline-flex items-center gap-1 rounded-lg bg-[#F99B17] px-3 py-1.5 text-[11px] font-bold text-slate-950 hover:bg-[#e18910] whitespace-nowrap shrink-0"
+                                  >
+                                    <Wallet className="h-3.5 w-3.5" aria-hidden="true" />
+                                    <span>Lunasi Utang</span>
+                                  </button>
+                                )
                               ) : (
-                                <button
-                                  type="button"
-                                  onClick={() => setSettlingId(pur.id)}
-                                  className="inline-flex items-center gap-1 rounded-lg bg-[#F99B17] px-3 py-1.5 text-[11px] font-bold text-slate-950 hover:bg-[#e18910]"
-                                >
-                                  <Wallet className="h-3.5 w-3.5" aria-hidden="true" />
-                                  <span>Lunasi Utang</span>
-                                </button>
+                                <span className="text-[11px] text-slate-400">Otorisasi Keuangan</span>
                               )
+                            ) : editingApPaymentId === pur.id ? (
+                              <div className="inline-flex flex-col items-end gap-1.5 rounded-lg border border-slate-200 bg-slate-50 p-2">
+                                <select
+                                  aria-label={`Ubah KAS pelunasan ${pur.invoiceNumber}`}
+                                  value={editApCashId}
+                                  onChange={(e) => setEditApCashId(e.target.value)}
+                                  className="h-8 rounded border border-slate-200 bg-white px-2 text-[11px]"
+                                >
+                                  {cashAccounts.map((acc) => (
+                                    <option key={acc.id} value={acc.id}>
+                                      {acc.name} ({formatRupiah(acc.balance)})
+                                    </option>
+                                  ))}
+                                </select>
+                                <input
+                                  aria-label={`Tanggal pelunasan ${pur.invoiceNumber}`}
+                                  type="date"
+                                  value={editApDate}
+                                  onChange={(e) => setEditApDate(e.target.value)}
+                                  className="h-8 rounded border border-slate-200 bg-white px-2 font-mono text-[11px]"
+                                />
+                                <div className="flex gap-1">
+                                  <button
+                                    type="button"
+                                    onClick={() => handleSaveEditApPayment(pur.id)}
+                                    disabled={submitting}
+                                    className="rounded bg-[#0B5B43] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#084432] whitespace-nowrap"
+                                  >
+                                    Simpan Bayar
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setEditingApPaymentId(null)}
+                                    className="rounded border border-slate-200 bg-white px-2 py-1 text-[11px] font-semibold text-slate-600 whitespace-nowrap"
+                                  >
+                                    Batal
+                                  </button>
+                                </div>
+                              </div>
                             ) : (
-                              <span className="text-[11px] text-slate-400">Otorisasi Keuangan</span>
-                            )
-                          ) : (
-                            <span className="text-[11px] font-medium text-emerald-700">Lunas</span>
-                          )}
+                              <div className="flex flex-wrap items-center justify-end gap-1.5">
+                                {pur.paymentMethod === 'KREDIT' && canSettleDebt ? (
+                                  confirmCancelApId === pur.id ? (
+                                    <>
+                                      <button
+                                        type="button"
+                                        onClick={() => handleCancelApPayment(pur.id)}
+                                        disabled={submitting}
+                                        className="rounded bg-rose-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-rose-700 whitespace-nowrap"
+                                      >
+                                        Ya, Batal Lunas
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => setConfirmCancelApId(null)}
+                                        className="rounded border border-slate-200 px-2 py-1 text-[11px] font-semibold text-slate-600 whitespace-nowrap"
+                                      >
+                                        Batal
+                                      </button>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <button
+                                        type="button"
+                                        onClick={() => handleStartEditApPayment(pur)}
+                                        className="rounded border border-slate-200 bg-white px-2 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+                                      >
+                                        Edit Bayar
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setConfirmCancelApId(pur.id);
+                                          setConfirmDeletePurchaseId(null);
+                                        }}
+                                        className="rounded border border-amber-200 bg-amber-50 px-2 py-1 text-[11px] font-semibold text-amber-900 hover:bg-amber-100 whitespace-nowrap"
+                                      >
+                                        Batal Lunas
+                                      </button>
+                                    </>
+                                  )
+                                ) : (
+                                  <span className="text-[11px] font-medium text-emerald-700">Lunas</span>
+                                )}
+                              </div>
+                            )}
+
+                            {canCreatePurchase &&
+                              settlingId !== pur.id &&
+                              editingApPaymentId !== pur.id &&
+                              confirmCancelApId !== pur.id && (
+                                <div className="flex flex-wrap items-center justify-end gap-1.5 pt-0.5">
+                                  {confirmDeletePurchaseId === pur.id ? (
+                                    <>
+                                      <button
+                                        type="button"
+                                        onClick={() => handleDeletePurchase(pur.id)}
+                                        disabled={submitting}
+                                        className="rounded bg-rose-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-rose-700 whitespace-nowrap"
+                                      >
+                                        Ya, Hapus
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => setConfirmDeletePurchaseId(null)}
+                                        className="rounded border border-slate-200 px-2 py-1 text-[11px] font-semibold text-slate-600 whitespace-nowrap"
+                                      >
+                                        Batal
+                                      </button>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <button
+                                        type="button"
+                                        onClick={() => handleStartEditPurchase(pur)}
+                                        className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+                                      >
+                                        <Pencil className="h-3 w-3" aria-hidden="true" />
+                                        <span>Edit Faktur</span>
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => setConfirmDeletePurchaseId(pur.id)}
+                                        className="inline-flex items-center gap-1 rounded border border-rose-200 bg-rose-50 px-2 py-1 text-[11px] font-semibold text-rose-700 hover:bg-rose-100 whitespace-nowrap"
+                                      >
+                                        <Trash2 className="h-3 w-3" aria-hidden="true" />
+                                        <span>Hapus</span>
+                                      </button>
+                                    </>
+                                  )}
+                                </div>
+                              )}
+                          </div>
                         </td>
                       </tr>
                     ))
@@ -2723,230 +3158,606 @@ export function PembelianPage({
 
       {tab === 'deposit' && (
         <div className="space-y-6">
-          <section className="grid gap-6 lg:grid-cols-12">
-            <form
-              onSubmit={handleTopupSubmit}
-              className="rounded-xl border border-slate-200 bg-white p-6 space-y-4 lg:col-span-7"
+          <div className="inline-flex flex-wrap items-center gap-1 rounded-lg border border-slate-200 bg-slate-100 p-1">
+            <button
+              type="button"
+              onClick={() => {
+                setDepositMode('topup');
+                setSearchParams({ tab: 'deposit', mode: 'topup' }, { replace: true });
+                setFeedback(null);
+              }}
+              className={`rounded-md px-3.5 py-2 text-xs font-semibold whitespace-nowrap ${
+                depositMode === 'topup'
+                  ? 'bg-white text-[#0B5B43] shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
             >
-              <div>
-                <h2 className="text-base font-bold text-slate-900">
-                  Formulir Pembelian / Top Up Saldo Digital
-                </h2>
-                <p className="mt-0.5 text-xs text-slate-500">
-                  Pembelian kategori Saldo Digital hanya menambah saldo Akun Deposit (tanpa stok barang), dan biaya admin bank otomatis dicatat ke pembukuan.
-                </p>
-              </div>
-              <div className="grid gap-4 sm:grid-cols-2 text-xs">
-                <div>
-                  <label htmlFor="dep-target" className="block font-semibold text-slate-700">
-                    Akun Deposit Tujuan ({depositAccounts.length})
-                  </label>
-                  <select
-                    id="dep-target"
-                    value={depositAccountId}
-                    onChange={(e) => setDepositAccountId(e.target.value)}
-                    className="mt-1.5 h-10 w-full rounded-lg border border-slate-200 bg-white px-3 text-xs font-medium"
-                  >
-                    {depositAccounts.length === 0 ? (
-                      <option value="">Belum ada akun deposit di Master Data</option>
-                    ) : (
-                      depositAccounts.map((dep) => (
-                        <option key={dep.id} value={dep.id}>
-                          {formatDepositDropdownLabel(dep, depositAccounts)} ({formatRupiah(dep.balance)})
-                        </option>
-                      ))
-                    )}
-                  </select>
-                </div>
+              Beli / Top Up dari KAS ({depositTopups.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setDepositMode('transfer');
+                setSearchParams({ tab: 'deposit', mode: 'transfer' }, { replace: true });
+                setFeedback(null);
+              }}
+              className={`rounded-md px-3.5 py-2 text-xs font-semibold whitespace-nowrap ${
+                depositMode === 'transfer'
+                  ? 'bg-white text-[#0B5B43] shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Transfer Antar Saldo Digital ({depositTransfers.length})
+            </button>
+          </div>
 
-                <div>
-                  <label htmlFor="dep-kas" className="block font-semibold text-slate-700">
-                    Rekening KAS Sumber ({cashAccounts.length})
-                  </label>
-                  <select
-                    id="dep-kas"
-                    value={topupCashId}
-                    onChange={(e) => setTopupCashId(e.target.value)}
-                    className="mt-1.5 h-10 w-full rounded-lg border border-slate-200 bg-white px-3 text-xs font-medium"
-                  >
-                    {cashAccounts.length === 0 ? (
-                      <option value="">Belum ada rekening KAS di Master Data</option>
-                    ) : (
-                      cashAccounts.map((kas) => (
-                        <option key={kas.id} value={kas.id}>
-                          {kas.name}
-                          {showCashBalances ? ` (${formatRupiah(kas.balance)})` : ''}
-                        </option>
-                      ))
-                    )}
-                  </select>
-                </div>
-
-                <div>
-                  <label htmlFor="dep-nominal" className="block font-semibold text-slate-700">
-                    Nominal Saldo Dibeli (Pokok, Rp)
-                  </label>
-                  <input
-                    id="dep-nominal"
-                    type="number"
-                    min={0}
-                    value={nominalDeposit}
-                    onChange={(e) => setNominalDeposit(e.target.value)}
-                    className="mt-1.5 h-10 w-full rounded-lg border border-slate-200 px-3 font-mono text-sm tabular-nums"
-                  />
-                </div>
-
-                <div>
-                  <label htmlFor="dep-admin" className="block font-semibold text-slate-700">
-                    Biaya Admin Bank / Provider (Terpisah, Rp)
-                  </label>
-                  <input
-                    id="dep-admin"
-                    type="number"
-                    min={0}
-                    value={biayaBank}
-                    onChange={(e) => setBiayaBank(e.target.value)}
-                    className="mt-1.5 h-10 w-full rounded-lg border border-slate-200 px-3 font-mono text-sm tabular-nums"
-                  />
-                </div>
-
-                <div className="sm:col-span-2">
-                  <label htmlFor="dep-notes" className="block font-semibold text-slate-700">
-                    Catatan Pembelian Saldo (Opsional)
-                  </label>
-                  <input
-                    id="dep-notes"
-                    type="text"
-                    value={topupNotes}
-                    onChange={(e) => setTopupNotes(e.target.value)}
-                    placeholder="Nomor tiket / keterangan transfer top up"
-                    className="mt-1.5 h-10 w-full rounded-lg border border-slate-200 px-3 text-xs"
-                  />
-                </div>
-              </div>
-
-              <div className="pt-2">
-                <button
-                  type="submit"
-                  disabled={
-                    submitting || depositAccounts.length === 0 || cashAccounts.length === 0
-                  }
-                  className="inline-flex h-10 items-center gap-2 rounded-lg bg-[#0B5B43] px-5 text-xs font-bold text-white hover:bg-[#084432] disabled:opacity-50"
+          {depositMode === 'topup' ? (
+            <>
+              <section className="grid gap-6 lg:grid-cols-12">
+                <form
+                  onSubmit={handleTopupSubmit}
+                  className="rounded-xl border border-slate-200 bg-white p-6 space-y-4 lg:col-span-7"
                 >
-                  <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
-                  <span>{submitting ? 'Memproses...' : 'Simpan Pembelian Saldo Digital'}</span>
-                </button>
-              </div>
-            </form>
-
-            <div className="rounded-xl border border-slate-200 bg-white p-6 space-y-3 lg:col-span-5">
-              <h3 className="text-sm font-bold text-slate-900">
-                Pratinjau Dampak Saldo &amp; Pembukuan (GL)
-              </h3>
-              <div className="space-y-2 text-xs">
-                <div className="flex justify-between">
-                  <span className="text-slate-600">Penambahan Saldo Deposit</span>
-                  <span className="font-mono font-bold text-[#0B5B43] tabular-nums">
-                    +{formatRupiah(nominalNum)}
-                  </span>
-                </div>
-                <div className="flex justify-between">
-                  <span className="text-slate-600">Beban Admin Bank (6105)</span>
-                  <span className="font-mono font-semibold text-amber-700 tabular-nums">
-                    {formatRupiah(adminNum)}
-                  </span>
-                </div>
-                <div className="flex justify-between border-t border-slate-200 pt-2">
-                  <span className="font-semibold text-slate-900">Total Penurunan Rekening KAS</span>
-                  <span className="font-mono font-bold text-rose-700 tabular-nums">
-                    -{formatRupiah(totalKasKeluar)}
-                  </span>
-                </div>
-              </div>
-
-              {topupJournalPreview.lines.length > 0 && (
-                <div className="space-y-1.5 border-t border-slate-100 pt-2 text-[11px]">
-                  <div className="font-semibold text-slate-700">Jurnal Pembukuan Otomatis:</div>
-                  {topupJournalPreview.lines.map((jl) => (
-                    <div
-                      key={jl.id}
-                      className="flex items-center justify-between rounded border border-slate-200 bg-slate-50 px-2.5 py-1"
-                    >
-                      <span className="text-slate-700">
-                        {jl.accountCode} · {jl.accountName}
-                      </span>
-                      <span
-                        className={`font-mono font-semibold tabular-nums ${
-                          jl.debit > 0 ? 'text-[#0B5B43]' : 'text-[#F99B17]'
-                        }`}
+                  <div>
+                    <h2 className="text-base font-bold text-slate-900">
+                      Formulir Pembelian / Top Up Saldo Digital
+                    </h2>
+                    <p className="mt-0.5 text-xs text-slate-500">
+                      Pembelian kategori Saldo Digital hanya menambah saldo Akun Deposit (tanpa stok barang), dan biaya admin bank otomatis dicatat ke pembukuan.
+                    </p>
+                  </div>
+                  <div className="grid gap-4 sm:grid-cols-2 text-xs">
+                    <div>
+                      <label htmlFor="dep-target" className="block font-semibold text-slate-700">
+                        Akun Deposit Tujuan ({depositAccounts.length})
+                      </label>
+                      <select
+                        id="dep-target"
+                        value={depositAccountId}
+                        onChange={(e) => setDepositAccountId(e.target.value)}
+                        className="mt-1.5 h-10 w-full rounded-lg border border-slate-200 bg-white px-3 text-xs font-medium"
                       >
-                        {jl.debit > 0
-                          ? `D ${formatRupiah(jl.debit)}`
-                          : `K ${formatRupiah(jl.credit)}`}
+                        {depositAccounts.length === 0 ? (
+                          <option value="">Belum ada akun deposit di Master Data</option>
+                        ) : (
+                          depositAccounts.map((dep) => (
+                            <option key={dep.id} value={dep.id}>
+                              {formatDepositDropdownLabel(dep, depositAccounts)} ({formatRupiah(dep.balance)})
+                            </option>
+                          ))
+                        )}
+                      </select>
+                    </div>
+
+                    <div>
+                      <label htmlFor="dep-kas" className="block font-semibold text-slate-700">
+                        Rekening KAS Sumber ({cashAccounts.length})
+                      </label>
+                      <select
+                        id="dep-kas"
+                        value={topupCashId}
+                        onChange={(e) => setTopupCashId(e.target.value)}
+                        className="mt-1.5 h-10 w-full rounded-lg border border-slate-200 bg-white px-3 text-xs font-medium"
+                      >
+                        {cashAccounts.length === 0 ? (
+                          <option value="">Belum ada rekening KAS di Master Data</option>
+                        ) : (
+                          cashAccounts.map((kas) => (
+                            <option key={kas.id} value={kas.id}>
+                              {kas.name}
+                              {showCashBalances ? ` (${formatRupiah(kas.balance)})` : ''}
+                            </option>
+                          ))
+                        )}
+                      </select>
+                    </div>
+
+                    <div>
+                      <label htmlFor="dep-nominal" className="block font-semibold text-slate-700">
+                        Nominal Saldo Dibeli (Pokok, Rp)
+                      </label>
+                      <input
+                        id="dep-nominal"
+                        type="number"
+                        min={0}
+                        value={nominalDeposit}
+                        onChange={(e) => setNominalDeposit(e.target.value)}
+                        className="mt-1.5 h-10 w-full rounded-lg border border-slate-200 px-3 font-mono text-sm tabular-nums"
+                      />
+                    </div>
+
+                    <div>
+                      <label htmlFor="dep-admin" className="block font-semibold text-slate-700">
+                        Biaya Admin Bank / Provider (Terpisah, Rp)
+                      </label>
+                      <input
+                        id="dep-admin"
+                        type="number"
+                        min={0}
+                        value={biayaBank}
+                        onChange={(e) => setBiayaBank(e.target.value)}
+                        className="mt-1.5 h-10 w-full rounded-lg border border-slate-200 px-3 font-mono text-sm tabular-nums"
+                      />
+                    </div>
+
+                    <div className="sm:col-span-2">
+                      <label htmlFor="dep-notes" className="block font-semibold text-slate-700">
+                        Catatan Pembelian Saldo (Opsional)
+                      </label>
+                      <input
+                        id="dep-notes"
+                        type="text"
+                        value={topupNotes}
+                        onChange={(e) => setTopupNotes(e.target.value)}
+                        placeholder="Nomor tiket / keterangan transfer top up"
+                        className="mt-1.5 h-10 w-full rounded-lg border border-slate-200 px-3 text-xs"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="pt-2">
+                    <button
+                      type="submit"
+                      disabled={
+                        submitting || depositAccounts.length === 0 || cashAccounts.length === 0
+                      }
+                      className="inline-flex h-10 items-center gap-2 rounded-lg bg-[#0B5B43] px-5 text-xs font-bold text-white hover:bg-[#084432] disabled:opacity-50 whitespace-nowrap shrink-0"
+                    >
+                      <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
+                      <span>{submitting ? 'Memproses...' : 'Simpan Pembelian Saldo Digital'}</span>
+                    </button>
+                  </div>
+                </form>
+
+                <div className="rounded-xl border border-slate-200 bg-white p-6 space-y-3 lg:col-span-5">
+                  <h3 className="text-sm font-bold text-slate-900">
+                    Pratinjau Dampak Saldo &amp; Pembukuan (GL)
+                  </h3>
+                  <div className="space-y-2 text-xs">
+                    <div className="flex justify-between">
+                      <span className="text-slate-600">Penambahan Saldo Deposit</span>
+                      <span className="font-mono font-bold text-[#0B5B43] tabular-nums">
+                        +{formatRupiah(nominalNum)}
                       </span>
                     </div>
-                  ))}
-                </div>
-              )}
+                    <div className="flex justify-between">
+                      <span className="text-slate-600">Beban Admin Bank (6105)</span>
+                      <span className="font-mono font-semibold text-amber-700 tabular-nums">
+                        {formatRupiah(adminNum)}
+                      </span>
+                    </div>
+                    <div className="flex justify-between border-t border-slate-200 pt-2">
+                      <span className="font-semibold text-slate-900">Total Penurunan Rekening KAS</span>
+                      <span className="font-mono font-bold text-rose-700 tabular-nums">
+                        -{formatRupiah(totalKasKeluar)}
+                      </span>
+                    </div>
+                  </div>
 
-              <p className="text-[11px] leading-relaxed text-slate-500">
-                Saldo deposit hanya bertambah sebesar nominal pokok dan biaya admin bank dicatat terpisah ke Beban Admin Bank &amp; Laba/Rugi.
-              </p>
-            </div>
-          </section>
-
-          <section className="rounded-xl border border-slate-200 bg-white">
-            <div className="border-b border-slate-200 p-5">
-              <h2 className="text-base font-bold text-slate-900">
-                Riwayat Top Up Saldo Deposit ({depositTopups.length})
-              </h2>
-            </div>
-            <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs">
-                <thead className="border-b border-slate-200 bg-slate-50 text-slate-600">
-                  <tr>
-                    <th className="px-4 py-3 font-semibold">No. Referensi</th>
-                    <th className="px-4 py-3 font-semibold">Akun Deposit</th>
-                    <th className="px-4 py-3 font-semibold">Rekening KAS</th>
-                    <th className="px-4 py-3 font-semibold text-right">Nominal Pokok</th>
-                    <th className="px-4 py-3 font-semibold text-right">Biaya Admin</th>
-                    <th className="px-4 py-3 font-semibold text-right">Total KAS Keluar</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100">
-                  {depositTopups.length === 0 ? (
-                    <tr>
-                      <td colSpan={6} className="px-4 py-8 text-center text-slate-500">
-                        Belum ada transaksi top up saldo deposit.
-                      </td>
-                    </tr>
-                  ) : (
-                    depositTopups.map((tp) => (
-                      <tr key={tp.id}>
-                        <td className="px-4 py-2.5 font-mono font-semibold text-slate-900">
-                          {tp.topupNumber}
-                          <div className="text-[11px] font-normal text-slate-400">
-                            {formatJakartaDateTime(tp.createdAt)}
-                          </div>
-                        </td>
-                        <td className="px-4 py-2.5 text-slate-800">{tp.depositAccountName}</td>
-                        <td className="px-4 py-2.5 text-slate-700">{tp.cashAccountName}</td>
-                        <td className="px-4 py-2.5 text-right font-mono font-bold text-[#0B5B43] tabular-nums">
-                          {formatRupiah(tp.nominal)}
-                        </td>
-                        <td className="px-4 py-2.5 text-right font-mono text-amber-700 tabular-nums">
-                          {formatRupiah(tp.adminFee)}
-                        </td>
-                        <td className="px-4 py-2.5 text-right font-mono font-bold text-slate-900 tabular-nums">
-                          {formatRupiah(tp.totalKasOut)}
-                        </td>
-                      </tr>
-                    ))
+                  {topupJournalPreview.lines.length > 0 && (
+                    <div className="space-y-1.5 border-t border-slate-100 pt-2 text-[11px]">
+                      <div className="font-semibold text-slate-700">Jurnal Pembukuan Otomatis:</div>
+                      {topupJournalPreview.lines.map((jl) => (
+                        <div
+                          key={jl.id}
+                          className="flex items-center justify-between rounded border border-slate-200 bg-slate-50 px-2.5 py-1"
+                        >
+                          <span className="text-slate-700">
+                            {jl.accountCode} · {jl.accountName}
+                          </span>
+                          <span
+                            className={`font-mono font-semibold tabular-nums ${
+                              jl.debit > 0 ? 'text-[#0B5B43]' : 'text-[#F99B17]'
+                            }`}
+                          >
+                            {jl.debit > 0
+                              ? `D ${formatRupiah(jl.debit)}`
+                              : `K ${formatRupiah(jl.credit)}`}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
                   )}
-                </tbody>
-              </table>
-            </div>
-          </section>
+
+                  <p className="text-[11px] leading-relaxed text-slate-500">
+                    Saldo deposit hanya bertambah sebesar nominal pokok dan biaya admin bank dicatat terpisah ke Beban Admin Bank &amp; Laba/Rugi.
+                  </p>
+                </div>
+              </section>
+
+              <section className="rounded-xl border border-slate-200 bg-white">
+                <div className="border-b border-slate-200 p-5">
+                  <h2 className="text-base font-bold text-slate-900">
+                    Riwayat Top Up Saldo Deposit ({depositTopups.length})
+                  </h2>
+                </div>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead className="border-b border-slate-200 bg-slate-50 text-slate-600">
+                      <tr>
+                        <th className="px-4 py-3 font-semibold">No. Referensi</th>
+                        <th className="px-4 py-3 font-semibold">Akun Deposit</th>
+                        <th className="px-4 py-3 font-semibold">Rekening KAS</th>
+                        <th className="px-4 py-3 font-semibold text-right">Nominal Pokok</th>
+                        <th className="px-4 py-3 font-semibold text-right">Biaya Admin</th>
+                        <th className="px-4 py-3 font-semibold text-right">Total KAS Keluar</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {depositTopups.length === 0 ? (
+                        <tr>
+                          <td colSpan={6} className="px-4 py-8 text-center text-slate-500">
+                            Belum ada transaksi top up saldo deposit.
+                          </td>
+                        </tr>
+                      ) : (
+                        depositTopups.map((tp) => (
+                          <tr key={tp.id}>
+                            <td className="px-4 py-2.5 font-mono font-semibold text-slate-900">
+                              {tp.topupNumber}
+                              <div className="text-[11px] font-normal text-slate-400">
+                                {formatJakartaDateTime(tp.createdAt)}
+                              </div>
+                            </td>
+                            <td className="px-4 py-2.5 text-slate-800">{tp.depositAccountName}</td>
+                            <td className="px-4 py-2.5 text-slate-700">{tp.cashAccountName}</td>
+                            <td className="px-4 py-2.5 text-right font-mono font-bold text-[#0B5B43] tabular-nums">
+                              {formatRupiah(tp.nominal)}
+                            </td>
+                            <td className="px-4 py-2.5 text-right font-mono text-amber-700 tabular-nums">
+                              {formatRupiah(tp.adminFee)}
+                            </td>
+                            <td className="px-4 py-2.5 text-right font-mono font-bold text-slate-900 tabular-nums">
+                              {formatRupiah(tp.totalKasOut)}
+                            </td>
+                          </tr>
+                        ))
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </section>
+            </>
+          ) : (
+            <>
+              <section className="grid gap-6 lg:grid-cols-12">
+                <form
+                  onSubmit={handleDepositTransferSubmit}
+                  className="rounded-xl border border-slate-200 bg-white p-6 space-y-4 lg:col-span-7"
+                >
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div>
+                      <h2 className="text-base font-bold text-slate-900">
+                        {editingDepTransferId
+                          ? 'Edit Transfer Antar Saldo Digital'
+                          : 'Transfer Antar Saldo Digital'}
+                      </h2>
+                      <p className="mt-0.5 text-xs text-slate-500">
+                        {editingDepTransferId
+                          ? 'Mengedit transfer akan menyesuaikan ulang saldo akun digital sumber, tujuan, dan Jurnal GL secara otomatis.'
+                          : 'Pindahkan saldo antar akun digital (misal isi saldo Shopeepay dari Seabank (25), DANA, OVO, atau server pulsa lain). Tidak memengaruhi saldo KAS tunai/bank kecuali biaya admin transfer masuk ke Laba/Rugi.'}
+                      </p>
+                    </div>
+                    {editingDepTransferId && (
+                      <button
+                        type="button"
+                        onClick={resetDepTransferForm}
+                        className="inline-flex h-8 items-center gap-1 rounded-lg border border-amber-300 bg-amber-50 px-2.5 text-xs font-semibold text-amber-900 hover:bg-amber-100 whitespace-nowrap shrink-0"
+                      >
+                        <X className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Batal Edit</span>
+                      </button>
+                    )}
+                  </div>
+                  <div className="grid gap-4 sm:grid-cols-2 text-xs">
+                    <div>
+                      <label htmlFor="dtrf-from" className="block font-semibold text-slate-700">
+                        Akun Saldo Sumber ({depositAccounts.length})
+                      </label>
+                      <select
+                        id="dtrf-from"
+                        value={fromDepId}
+                        onChange={(e) => setFromDepId(e.target.value)}
+                        className="mt-1.5 h-10 w-full rounded-lg border border-slate-200 bg-white px-3 text-xs font-medium"
+                      >
+                        {depositAccounts.length === 0 ? (
+                          <option value="">Belum ada akun deposit di Master Data</option>
+                        ) : (
+                          depositAccounts.map((dep) => (
+                            <option key={dep.id} value={dep.id}>
+                              {formatDepositDropdownLabel(dep, depositAccounts)} ({formatRupiah(dep.balance)})
+                            </option>
+                          ))
+                        )}
+                      </select>
+                    </div>
+
+                    <div>
+                      <label htmlFor="dtrf-to" className="block font-semibold text-slate-700">
+                        Akun Saldo Tujuan ({depositAccounts.length})
+                      </label>
+                      <select
+                        id="dtrf-to"
+                        value={toDepId}
+                        onChange={(e) => setToDepId(e.target.value)}
+                        className="mt-1.5 h-10 w-full rounded-lg border border-slate-200 bg-white px-3 text-xs font-medium"
+                      >
+                        {depositAccounts.length === 0 ? (
+                          <option value="">Belum ada akun deposit di Master Data</option>
+                        ) : (
+                          depositAccounts.map((dep) => (
+                            <option key={dep.id} value={dep.id}>
+                              {formatDepositDropdownLabel(dep, depositAccounts)} ({formatRupiah(dep.balance)})
+                            </option>
+                          ))
+                        )}
+                      </select>
+                    </div>
+
+                    <div>
+                      <label htmlFor="dtrf-amt" className="block font-semibold text-slate-700">
+                        Nominal Transfer Masuk Tujuan (Rp)
+                      </label>
+                      <input
+                        id="dtrf-amt"
+                        type="number"
+                        min={1}
+                        value={depTransferAmount}
+                        onChange={(e) => setDepTransferAmount(e.target.value)}
+                        className="mt-1.5 h-10 w-full rounded-lg border border-slate-200 px-3 font-mono text-sm tabular-nums"
+                      />
+                    </div>
+
+                    <div>
+                      <label htmlFor="dtrf-admin" className="block font-semibold text-slate-700">
+                        Biaya Admin Transfer (Opsional, Rp)
+                      </label>
+                      <input
+                        id="dtrf-admin"
+                        type="number"
+                        min={0}
+                        value={depTransferAdminFee}
+                        onChange={(e) => setDepTransferAdminFee(e.target.value)}
+                        className="mt-1.5 h-10 w-full rounded-lg border border-slate-200 px-3 font-mono text-sm tabular-nums"
+                      />
+                    </div>
+
+                    <div>
+                      <label htmlFor="dtrf-date" className="block font-semibold text-slate-700">
+                        Tanggal Transfer
+                      </label>
+                      <input
+                        id="dtrf-date"
+                        type="date"
+                        value={depTransferDate}
+                        onChange={(e) => setDepTransferDate(e.target.value)}
+                        className="mt-1.5 h-10 w-full rounded-lg border border-slate-200 px-3 font-mono text-xs"
+                      />
+                    </div>
+
+                    <div>
+                      <label htmlFor="dtrf-notes" className="block font-semibold text-slate-700">
+                        Catatan Transfer (Opsional)
+                      </label>
+                      <input
+                        id="dtrf-notes"
+                        type="text"
+                        value={depTransferNotes}
+                        onChange={(e) => setDepTransferNotes(e.target.value)}
+                        placeholder="Misal: Isi saldo Shopeepay dari Seabank 25"
+                        className="mt-1.5 h-10 w-full rounded-lg border border-slate-200 px-3 text-xs"
+                      />
+                    </div>
+                  </div>
+
+                  {depositAccounts.length >= 2 && fromDepId === toDepId && (
+                    <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+                      Pilih akun sumber dan tujuan yang berbeda agar saldo dapat dipindahkan.
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center gap-2 pt-2">
+                    <button
+                      type="submit"
+                      disabled={
+                        submitting ||
+                        depositAccounts.length < 2 ||
+                        fromDepId === toDepId ||
+                        depTransferAmtNum <= 0
+                      }
+                      className="inline-flex h-10 items-center gap-2 rounded-lg bg-[#0B5B43] px-5 text-xs font-bold text-white hover:bg-[#084432] disabled:opacity-50 whitespace-nowrap shrink-0"
+                    >
+                      <ArrowRightLeft className="h-4 w-4" aria-hidden="true" />
+                      <span>
+                        {submitting
+                          ? 'Memproses...'
+                          : editingDepTransferId
+                            ? 'Simpan Perubahan Transfer'
+                            : 'Simpan Transfer Antar Saldo Digital'}
+                      </span>
+                    </button>
+                    {editingDepTransferId && (
+                      <button
+                        type="button"
+                        onClick={resetDepTransferForm}
+                        className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-4 text-xs font-semibold text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0"
+                      >
+                        <X className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Batal Edit</span>
+                      </button>
+                    )}
+                  </div>
+                </form>
+
+                <div className="rounded-xl border border-slate-200 bg-white p-6 space-y-3 lg:col-span-5">
+                  <h3 className="text-sm font-bold text-slate-900">
+                    Pratinjau Dampak Saldo &amp; Pembukuan (GL)
+                  </h3>
+                  <div className="space-y-2 text-xs">
+                    <div className="flex justify-between gap-2">
+                      <span className="text-slate-600">
+                        Sumber ({selectedFromDep ? resolveDepositBalanceName(selectedFromDep) : '-'})
+                      </span>
+                      <span className="font-mono font-bold text-rose-700 tabular-nums">
+                        {selectedFromDep ? formatRupiah(selectedFromDep.balance) : 'Rp 0'} →{' '}
+                        {selectedFromDep
+                          ? formatRupiah(selectedFromDep.balance - depTransferTotalOut)
+                          : 'Rp 0'}
+                      </span>
+                    </div>
+                    <div className="flex justify-between gap-2">
+                      <span className="text-slate-600">
+                        Tujuan ({selectedToDep ? resolveDepositBalanceName(selectedToDep) : '-'})
+                      </span>
+                      <span className="font-mono font-bold text-[#0B5B43] tabular-nums">
+                        {selectedToDep ? formatRupiah(selectedToDep.balance) : 'Rp 0'} →{' '}
+                        {selectedToDep
+                          ? formatRupiah(selectedToDep.balance + depTransferAmtNum)
+                          : 'Rp 0'}
+                      </span>
+                    </div>
+                    {depTransferAdminNum > 0 && (
+                      <div className="flex justify-between gap-2">
+                        <span className="text-slate-600">Beban Admin Transfer (6105)</span>
+                        <span className="font-mono font-semibold text-amber-700 tabular-nums">
+                          {formatRupiah(depTransferAdminNum)}
+                        </span>
+                      </div>
+                    )}
+                    <div className="flex justify-between border-t border-slate-200 pt-2">
+                      <span className="font-semibold text-slate-900">Total Keluar Sumber</span>
+                      <span className="font-mono font-bold text-slate-900 tabular-nums">
+                        {formatRupiah(depTransferTotalOut)}
+                      </span>
+                    </div>
+                  </div>
+
+                  {depTransferAmtNum > 0 && depTransferJournalPreview.lines.length > 0 && (
+                    <div className="space-y-1.5 border-t border-slate-100 pt-2 text-[11px]">
+                      <div className="font-semibold text-slate-700">Jurnal Pembukuan Otomatis:</div>
+                      {depTransferJournalPreview.lines.map((jl) => (
+                        <div
+                          key={jl.id}
+                          className="flex items-center justify-between gap-2 rounded border border-slate-200 bg-slate-50 px-2.5 py-1"
+                        >
+                          <span className="text-slate-700">
+                            {jl.accountCode} · {jl.accountName}
+                          </span>
+                          <span
+                            className={`font-mono font-semibold tabular-nums whitespace-nowrap ${
+                              jl.debit > 0 ? 'text-[#0B5B43]' : 'text-[#F99B17]'
+                            }`}
+                          >
+                            {jl.debit > 0
+                              ? `D ${formatRupiah(jl.debit)}`
+                              : `K ${formatRupiah(jl.credit)}`}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </section>
+
+              <section className="rounded-xl border border-slate-200 bg-white">
+                <div className="border-b border-slate-200 p-5">
+                  <h2 className="text-base font-bold text-slate-900">
+                    Riwayat Transfer Antar Saldo Digital ({depositTransfers.length})
+                  </h2>
+                </div>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead className="border-b border-slate-200 bg-slate-50 text-slate-600">
+                      <tr>
+                        <th className="px-4 py-3 font-semibold">No. Referensi &amp; Tanggal</th>
+                        <th className="px-4 py-3 font-semibold">Akun Sumber</th>
+                        <th className="px-4 py-3 font-semibold">Akun Tujuan</th>
+                        <th className="px-4 py-3 font-semibold text-right">Masuk Tujuan</th>
+                        <th className="px-4 py-3 font-semibold text-right">Biaya Admin</th>
+                        <th className="px-4 py-3 font-semibold text-right">Total Keluar Sumber</th>
+                        <th className="px-4 py-3 font-semibold">Catatan</th>
+                        <th className="px-4 py-3 font-semibold text-right">Aksi</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {depositTransfers.length === 0 ? (
+                        <tr>
+                          <td colSpan={8} className="px-4 py-8 text-center text-slate-500">
+                            Belum ada transaksi transfer antar saldo digital.
+                          </td>
+                        </tr>
+                      ) : (
+                        depositTransfers.map((trf) => (
+                          <tr key={trf.id}>
+                            <td className="px-4 py-2.5 font-mono font-semibold text-slate-900 whitespace-nowrap">
+                              {trf.transferNumber}
+                              <div className="text-[11px] font-normal text-slate-400">
+                                {trf.transferDate} · {formatJakartaDateTime(trf.createdAt)}
+                              </div>
+                            </td>
+                            <td className="px-4 py-2.5 text-slate-800">{trf.fromDepositAccountName}</td>
+                            <td className="px-4 py-2.5 font-medium text-[#0B5B43]">
+                              {trf.toDepositAccountName}
+                            </td>
+                            <td className="px-4 py-2.5 text-right font-mono font-bold text-[#0B5B43] tabular-nums whitespace-nowrap">
+                              +{formatRupiah(trf.amount)}
+                            </td>
+                            <td className="px-4 py-2.5 text-right font-mono text-amber-700 tabular-nums whitespace-nowrap">
+                              {formatRupiah(trf.adminFee)}
+                            </td>
+                            <td className="px-4 py-2.5 text-right font-mono font-bold text-slate-900 tabular-nums whitespace-nowrap">
+                              -{formatRupiah(trf.totalFromOut)}
+                            </td>
+                            <td className="px-4 py-2.5 text-slate-600">{trf.notes || '-'}</td>
+                            <td className="px-4 py-2.5 text-right whitespace-nowrap">
+                              {confirmDeleteDepTransferId === trf.id ? (
+                                <div className="inline-flex items-center gap-1">
+                                  <button
+                                    type="button"
+                                    onClick={() => handleDeleteDepTransfer(trf.id)}
+                                    disabled={submitting}
+                                    className="rounded bg-rose-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-rose-700 whitespace-nowrap"
+                                  >
+                                    Ya, Hapus
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmDeleteDepTransferId(null)}
+                                    className="rounded border border-slate-200 px-2 py-1 text-[11px] font-semibold text-slate-600 whitespace-nowrap"
+                                  >
+                                    Batal
+                                  </button>
+                                </div>
+                              ) : (
+                                <div className="inline-flex items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => handleStartEditDepTransfer(trf)}
+                                    className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+                                  >
+                                    <Pencil className="h-3 w-3" aria-hidden="true" />
+                                    <span>Edit</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmDeleteDepTransferId(trf.id)}
+                                    className="inline-flex items-center gap-1 rounded border border-rose-200 bg-rose-50 px-2 py-1 text-[11px] font-semibold text-rose-700 hover:bg-rose-100 whitespace-nowrap"
+                                  >
+                                    <Trash2 className="h-3 w-3" aria-hidden="true" />
+                                    <span>Hapus</span>
+                                  </button>
+                                </div>
+                              )}
+                            </td>
+                          </tr>
+                        ))
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </section>
+            </>
+          )}
         </div>
       )}
     </div>

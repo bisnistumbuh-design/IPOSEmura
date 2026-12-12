@@ -161,6 +161,16 @@ export function parseAndValidateBackupJson(
       };
     }
 
+    if (
+      parsed.data.depositTransfers !== undefined &&
+      !Array.isArray(parsed.data.depositTransfers)
+    ) {
+      return {
+        ok: false,
+        message: 'Bagian "depositTransfers" pada file backup tidak valid.',
+      };
+    }
+
     const expectedChecksum = computeBackupChecksum(parsed.data as EmuraBackupPayload['data']);
     if (parsed.checksum && parsed.checksum !== expectedChecksum) {
       return {

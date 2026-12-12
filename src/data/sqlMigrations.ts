@@ -9,6 +9,8 @@ import migration0015Raw from '../../supabase/migrations/0015_daily_cashier_recap
 import migration0016Raw from '../../supabase/migrations/0016_pos_entry_date_payment_accounts_delete_and_clean_reset.sql?raw';
 import migration0017Raw from '../../supabase/migrations/0017_versioned_reset_guard_and_deposit_balance_correction.sql?raw';
 import migration0018Raw from '../../supabase/migrations/0018_penjualan_module_and_sales_delete_rbac.sql?raw';
+import migration0019Raw from '../../supabase/migrations/0019_fix_expense_modal_vcat_and_deposit_transfers.sql?raw';
+import migration0020Raw from '../../supabase/migrations/0020_edit_delete_internal_expense_ap.sql?raw';
 
 export const SQL_MIGRATION_0008_FILENAME = '0008_v2_gudang_toko_custom_expense_ar_backup_acl.sql';
 export const SQL_MIGRATION_0008_CONTENT = migration0008Raw;
@@ -45,6 +47,14 @@ export const SQL_MIGRATION_0017_CONTENT = migration0017Raw;
 export const SQL_MIGRATION_0018_FILENAME =
   '0018_penjualan_module_and_sales_delete_rbac.sql';
 export const SQL_MIGRATION_0018_CONTENT = migration0018Raw;
+
+export const SQL_MIGRATION_0019_FILENAME =
+  '0019_fix_expense_modal_vcat_and_deposit_transfers.sql';
+export const SQL_MIGRATION_0019_CONTENT = migration0019Raw;
+
+export const SQL_MIGRATION_0020_FILENAME =
+  '0020_edit_delete_internal_expense_ap.sql';
+export const SQL_MIGRATION_0020_CONTENT = migration0020Raw;
 
 function triggerSqlDownload(filename: string, content: string): void {
   const blob = new Blob([content], { type: 'application/sql;charset=utf-8' });
@@ -101,4 +111,12 @@ export function downloadMigration0017Sql(): void {
 
 export function downloadMigration0018Sql(): void {
   triggerSqlDownload(SQL_MIGRATION_0018_FILENAME, SQL_MIGRATION_0018_CONTENT);
+}
+
+export function downloadMigration0019Sql(): void {
+  triggerSqlDownload(SQL_MIGRATION_0019_FILENAME, SQL_MIGRATION_0019_CONTENT);
+}
+
+export function downloadMigration0020Sql(): void {
+  triggerSqlDownload(SQL_MIGRATION_0020_FILENAME, SQL_MIGRATION_0020_CONTENT);
 }

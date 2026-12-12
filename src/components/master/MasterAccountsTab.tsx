@@ -709,7 +709,7 @@ export function MasterCashTab() {
               Rekening KAS ({cashAccounts.length} rekening)
             </h2>
             <p className="mt-0.5 text-xs text-slate-500">
-              Terintegrasi dengan Kasir POS (tujuan transfer), Pembelian, dan Akuntansi &amp; Kas.
+              Terintegrasi dengan Kasir POS (tujuan transfer), Pembelian, dan Akuntansi &amp; Kas. Saldo di sini adalah saldo awal master; untuk penambahan modal resmi dari pemilik/penanam modal yang tercatat di Jurnal GL &amp; Buku Kas, gunakan menu <strong>Akuntansi → Biaya &amp; Modal → Setoran Modal / Saldo Awal (+)</strong>.
             </p>
           </div>
           {canManage && (

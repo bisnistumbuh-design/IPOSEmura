@@ -607,49 +607,197 @@ export function resolvePromoCodeDiscount(params: {
   };
 }
 
+export interface PosProductSearchPage {
+  items: ProductItem[];
+  totalMatched: number;
+  hasMore: boolean;
+}
+
+interface PosProductMatchScore {
+  tier: number;
+  wordStarts: number;
+  firstPos: number;
+  outOfStock: number;
+}
+
+function collapseSeparatorSpaces(text: string): string {
+  return text.toLowerCase().replace(/\s*([/-])\s*/g, '$1');
+}
+
+export function normalizePosSearchTokens(query: string): string[] {
+  return query
+    .trim()
+    .toLowerCase()
+    .split(/\s+/)
+    .filter(Boolean);
+}
+
+/**
+ * Memilih 1 token paling selektif sebagai jangkar filter query database bertahap,
+ * memprioritaskan token yang mengandung angka/simbol (mis. "7gb", "7gb/7hr", "sku-01")
+ * atau token terpanjang agar jumlah kandidat dari server tetap kecil.
+ */
+export function pickAnchorSearchToken(query: string): string {
+  const tokens = normalizePosSearchTokens(query);
+  if (tokens.length === 0) return '';
+  const scored = tokens.map((tok) => {
+    const hasDigitOrSep = /[\d/-]/.test(tok);
+    return {
+      tok,
+      priority: (hasDigitOrSep ? 100 : 0) + tok.length,
+    };
+  });
+  scored.sort((a, b) => b.priority - a.priority);
+  return scored[0].tok;
+}
+
+function doesTextContainToken(
+  haystackLower: string,
+  haystackCompactSep: string,
+  token: string
+): boolean {
+  if (haystackLower.includes(token) || haystackCompactSep.includes(token)) {
+    return true;
+  }
+  if (token.includes('/') || token.includes('-')) {
+    const subTokens = token.split(/[/-]+/).filter(Boolean);
+    if (subTokens.length > 1 && subTokens.every((sub) => haystackLower.includes(sub))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function scorePosProductMatch(product: ProductItem, query: string): PosProductMatchScore | null {
+  if (!product.isActive || product.productType !== 'FISIK') return null;
+
+  const q = query.trim().toLowerCase();
+  if (!q) return null;
+
+  const tokens = normalizePosSearchTokens(q);
+  if (tokens.length === 0) return null;
+
+  const name = (product.name ?? '').toLowerCase();
+  const sku = (product.sku ?? '').toLowerCase();
+  const barcode = (product.barcode ?? '').toLowerCase();
+  const brand = (product.brandName ?? '').toLowerCase();
+  const categoryName = (product.categoryName ?? '').toLowerCase();
+  const categoryCode = (product.categoryCode ?? '').toLowerCase();
+  const jenis = (product.jenisProduk ?? '').toLowerCase();
+
+  const nameCompact = collapseSeparatorSpaces(name);
+  const coreHaystack = `${name} ${sku} ${barcode} ${brand}`;
+  const coreCompact = collapseSeparatorSpaces(coreHaystack);
+  const fullHaystack = `${coreHaystack} ${categoryName} ${categoryCode} ${jenis}`;
+  const fullCompact = collapseSeparatorSpaces(fullHaystack);
+
+  if (!tokens.every((tok) => doesTextContainToken(fullHaystack, fullCompact, tok))) {
+    return null;
+  }
+
+  const trimmedSku = sku.trim();
+  const trimmedBarcode = barcode.trim();
+  const trimmedName = name.trim();
+  const compactQ = collapseSeparatorSpaces(q);
+
+  const nameWords = name.split(/[\s/\-_(),.]+/).filter(Boolean);
+  const allTokensInName = tokens.every((tok) => doesTextContainToken(name, nameCompact, tok));
+  const wordStarts = tokens.reduce(
+    (count, tok) => count + (nameWords.some((word) => word.startsWith(tok)) ? 1 : 0),
+    0
+  );
+
+  let tier = 7;
+  if ((trimmedBarcode !== '' && trimmedBarcode === q) || (trimmedSku !== '' && trimmedSku === q)) {
+    tier = 0;
+  } else if (
+    (trimmedSku !== '' && trimmedSku.startsWith(q)) ||
+    (trimmedBarcode !== '' && trimmedBarcode.startsWith(q))
+  ) {
+    tier = 1;
+  } else if (trimmedName === q || trimmedName.startsWith(q)) {
+    tier = 2;
+  } else if (name.includes(q) || nameCompact.includes(compactQ)) {
+    tier = 3;
+  } else if (allTokensInName && wordStarts === tokens.length) {
+    tier = 4;
+  } else if (allTokensInName) {
+    tier = 5;
+  } else if (tokens.every((tok) => doesTextContainToken(coreHaystack, coreCompact, tok))) {
+    tier = 6;
+  }
+
+  let firstPos = name.indexOf(q);
+  if (firstPos < 0) {
+    const positions = tokens
+      .map((tok) => name.indexOf(tok))
+      .filter((pos) => pos >= 0);
+    firstPos = positions.length > 0 ? Math.min(...positions) : 9999;
+  }
+
+  const stockToko = Math.max(0, Number(product.stockToko ?? product.stockQty ?? 0));
+  const outOfStock = stockToko > 0 ? 0 : 1;
+
+  return {
+    tier,
+    wordStarts,
+    firstPos,
+    outOfStock,
+  };
+}
+
+/**
+ * Pencarian barang fisik POS terpaginasi dengan dukungan multi-kata tidak berurutan,
+ * huruf besar/kecil bebas, serta urutan prioritas kecocokan terbaik di teratas.
+ */
+export function searchPosProductsPaged(
+  products: ProductItem[],
+  query: string,
+  options?: { offset?: number; limit?: number }
+): PosProductSearchPage {
+  const q = query.trim();
+  if (!q) {
+    return { items: [], totalMatched: 0, hasMore: false };
+  }
+
+  const scored: Array<{ product: ProductItem; score: PosProductMatchScore }> = [];
+  for (const product of products) {
+    const score = scorePosProductMatch(product, q);
+    if (score) {
+      scored.push({ product, score });
+    }
+  }
+
+  scored.sort((a, b) => {
+    if (a.score.tier !== b.score.tier) return a.score.tier - b.score.tier;
+    if (a.score.wordStarts !== b.score.wordStarts) return b.score.wordStarts - a.score.wordStarts;
+    if (a.score.firstPos !== b.score.firstPos) return a.score.firstPos - b.score.firstPos;
+    if (a.score.outOfStock !== b.score.outOfStock) return a.score.outOfStock - b.score.outOfStock;
+    return a.product.name.localeCompare(b.product.name, 'id', { sensitivity: 'base' });
+  });
+
+  const offset = Math.max(0, Math.floor(options?.offset ?? 0));
+  const limit = Math.max(1, Math.floor(options?.limit ?? 15));
+  const items = scored.slice(offset, offset + limit).map((entry) => entry.product);
+
+  return {
+    items,
+    totalMatched: scored.length,
+    hasMore: offset + items.length < scored.length,
+  };
+}
+
 /**
  * Pencarian produk on-demand untuk baris Fisik di tabel POS.
  * Mengembalikan [] jika query kosong agar daftar nama produk tidak tampil otomatis.
- * Mencocokkan SKU, Barcode, Nama Barang, Jenis Produk, maupun Kategori.
+ * Mencocokkan SKU, Barcode, Nama Barang, Jenis Produk, Brand, maupun Kategori (multi-kata).
  */
 export function findPosProductsByQuery(
   products: ProductItem[],
   query: string,
-  limit = 8
+  limit = 20
 ): ProductItem[] {
-  const q = query.trim().toLowerCase();
-  if (!q) return [];
-
-  const matched = products.filter((p) => {
-    if (!p.isActive || p.productType !== 'FISIK') return false;
-    return (
-      p.sku.toLowerCase().includes(q) ||
-      p.barcode.toLowerCase().includes(q) ||
-      p.name.toLowerCase().includes(q) ||
-      p.categoryName.toLowerCase().includes(q) ||
-      p.categoryCode.toLowerCase().includes(q) ||
-      (p.jenisProduk ?? '').toLowerCase().includes(q) ||
-      p.brandName.toLowerCase().includes(q)
-    );
-  });
-
-  matched.sort((a, b) => {
-    const aExact =
-      (a.barcode.trim().toLowerCase() === q ? 0 : 1) +
-      (a.sku.trim().toLowerCase() === q ? 0 : 1);
-    const bExact =
-      (b.barcode.trim().toLowerCase() === q ? 0 : 1) +
-      (b.sku.trim().toLowerCase() === q ? 0 : 1);
-    if (aExact !== bExact) return aExact - bExact;
-    const aStarts =
-      a.sku.toLowerCase().startsWith(q) || a.name.toLowerCase().startsWith(q) ? 0 : 1;
-    const bStarts =
-      b.sku.toLowerCase().startsWith(q) || b.name.toLowerCase().startsWith(q) ? 0 : 1;
-    if (aStarts !== bStarts) return aStarts - bStarts;
-    return a.name.localeCompare(b.name);
-  });
-
-  return matched.slice(0, Math.max(1, limit));
+  return searchPosProductsPaged(products, query, { offset: 0, limit }).items;
 }
 
 /**

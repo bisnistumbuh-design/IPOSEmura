@@ -1,22 +1,40 @@
 import type {
   CashAccount,
+  CustomExpenseCategory,
   CustomerPaymentRecord,
   CustomerRecord,
   DepositAccount,
   DepositTopupRecord,
+  DepositTransferRecord,
+  ExpenseCategoryType,
   ExpenseRecord,
   JournalEntryRecord,
   ProductItem,
+  PurchaseLineRecord,
+  PurchasePaymentMethod,
   PurchaseRecord,
   RewardRedemptionRecord,
   SaleLineItemRecord,
   SalesSummaryRecord,
   SalesTransactionRecord,
   StockAdjustmentRecord,
+  StockLocation,
   StockTransferRecord,
+  SupplierRecord,
 } from '../types/emura';
 import { getJakartaDateParts, roundCurrency } from './posCalculator';
-import { resolveProductStocks } from './purchaseAndAccounting';
+import {
+  buildApPaymentJournalLines,
+  buildDepositTransferJournalLines,
+  buildExpenseOrCapitalJournalLines,
+  buildInternalTransferJournalLines,
+  buildPurchaseJournalLines,
+  calculatePurchaseSummary,
+  computeWarrantyUntil,
+  resolveDepositBalanceName,
+  resolveProductLifecycleType,
+  resolveProductStocks,
+} from './purchaseAndAccounting';
 
 export function resolveSaleTransactionYmd(
   sale: Pick<SalesTransactionRecord, 'createdAt' | 'saleDate'>
@@ -374,6 +392,7 @@ export function rollbackAllTransactionsForReset(params: {
   stockAdjustments: StockAdjustmentRecord[];
   expenses: ExpenseRecord[];
   depositTopups: DepositTopupRecord[];
+  depositTransfers?: DepositTransferRecord[];
   customerPayments: CustomerPaymentRecord[];
   rewardRedemptions: RewardRedemptionRecord[];
   journalEntries: JournalEntryRecord[];
@@ -519,6 +538,15 @@ export function rollbackAllTransactionsForReset(params: {
     addCashDelta(tp.cashAccountId, totalOut);
   }
 
+  // 5b. Reverse Deposit Transfers (fromDeposit balance back in including adminFee, toDeposit nominal out)
+  for (const trf of params.depositTransfers ?? []) {
+    const amt = roundCurrency(Math.max(0, Number(trf.amount) || 0));
+    const adminFee = roundCurrency(Math.max(0, Number(trf.adminFee) || 0));
+    const totalFromOut = roundCurrency(Math.max(0, Number(trf.totalFromOut) || amt + adminFee));
+    addDepositDelta(trf.fromDepositAccountId, totalFromOut);
+    addDepositDelta(trf.toDepositAccountId, -amt);
+  }
+
   // 6. Reverse Expenses & Capital (skip synthetic ADM-DEP admin fees already counted in depositTopups)
   for (const exp of params.expenses) {
     if (topupAdminExpenseCodes.has(exp.expenseCode) || exp.expenseCode.startsWith('ADM-DEP-')) {
@@ -623,3 +651,1125 @@ export function rollbackAllTransactionsForReset(params: {
     customers: nextCustomers,
   };
 }
+
+export interface ReversalOutcome<T> {
+  ok: boolean;
+  message: string;
+  data?: T;
+}
+
+function findCashAccountByJournalName(
+  cashAccounts: CashAccount[],
+  accountName?: string
+): CashAccount | undefined {
+  if (!accountName) return undefined;
+  const exact = cashAccounts.find((a) => a.name === accountName);
+  if (exact) return exact;
+  const norm = accountName.trim().toLowerCase();
+  return cashAccounts.find((a) => a.name.trim().toLowerCase() === norm);
+}
+
+// --- 1. EDIT & HAPUS MUTASI INTERNAL ANTAR REKENING KAS ---
+
+export function deleteInternalCashTransfer(params: {
+  journalId: string;
+  cashAccounts: CashAccount[];
+  journalEntries: JournalEntryRecord[];
+}): ReversalOutcome<{
+  deletedJournal: JournalEntryRecord;
+  cashAccounts: CashAccount[];
+  journalEntries: JournalEntryRecord[];
+}> {
+  const target = params.journalEntries.find(
+    (j) => j.id === params.journalId && j.referenceType === 'INTERNAL_TRANSFER'
+  );
+  if (!target) {
+    return { ok: false, message: 'Catatan mutasi internal KAS tidak ditemukan.' };
+  }
+
+  const toLine = target.lines.find((l) => l.debit > 0);
+  const fromLine = target.lines.find((l) => l.credit > 0);
+  const amount = roundCurrency(Math.max(0, Number(toLine?.debit ?? fromLine?.credit ?? 0)));
+  const fromAcc = findCashAccountByJournalName(params.cashAccounts, fromLine?.accountName);
+  const toAcc = findCashAccountByJournalName(params.cashAccounts, toLine?.accountName);
+
+  if (toAcc && amount > 0 && roundCurrency(toAcc.balance) < amount) {
+    return {
+      ok: false,
+      message: `Saldo ${toAcc.name} (Rp${toAcc.balance.toLocaleString(
+        'id-ID'
+      )}) tidak mencukupi untuk membatalkan mutasi masuk Rp${amount.toLocaleString('id-ID')}.`,
+    };
+  }
+
+  const nextCashAccounts = params.cashAccounts.map((acc) => {
+    if (fromAcc && acc.id === fromAcc.id) {
+      return { ...acc, balance: roundCurrency(acc.balance + amount) };
+    }
+    if (toAcc && acc.id === toAcc.id) {
+      return { ...acc, balance: roundCurrency(Math.max(0, acc.balance - amount)) };
+    }
+    return acc;
+  });
+
+  return {
+    ok: true,
+    message: `Mutasi internal ${target.referenceNumber} dihapus & saldo KAS dipulihkan.`,
+    data: {
+      deletedJournal: target,
+      cashAccounts: nextCashAccounts,
+      journalEntries: params.journalEntries.filter((j) => j.id !== target.id),
+    },
+  };
+}
+
+export function updateInternalCashTransfer(params: {
+  journalId: string;
+  fromCashAccountId: string;
+  toCashAccountId: string;
+  amount: number;
+  entryDate?: string;
+  notes?: string;
+  cashAccounts: CashAccount[];
+  journalEntries: JournalEntryRecord[];
+}): ReversalOutcome<{
+  updatedJournal: JournalEntryRecord;
+  cashAccounts: CashAccount[];
+  journalEntries: JournalEntryRecord[];
+}> {
+  const target = params.journalEntries.find(
+    (j) => j.id === params.journalId && j.referenceType === 'INTERNAL_TRANSFER'
+  );
+  if (!target) {
+    return { ok: false, message: 'Catatan mutasi internal KAS tidak ditemukan.' };
+  }
+  if (params.fromCashAccountId === params.toCashAccountId) {
+    return { ok: false, message: 'Rekening sumber dan rekening tujuan tidak boleh sama.' };
+  }
+  const newFrom = params.cashAccounts.find((c) => c.id === params.fromCashAccountId);
+  const newTo = params.cashAccounts.find((c) => c.id === params.toCashAccountId);
+  const newAmount = roundCurrency(Math.max(0, Number(params.amount) || 0));
+  if (!newFrom || !newTo) {
+    return { ok: false, message: 'Pilih rekening sumber dan rekening tujuan yang valid.' };
+  }
+  if (newAmount <= 0) {
+    return { ok: false, message: 'Nominal mutasi harus lebih dari Rp0.' };
+  }
+
+  const oldToLine = target.lines.find((l) => l.debit > 0);
+  const oldFromLine = target.lines.find((l) => l.credit > 0);
+  const oldAmount = roundCurrency(Math.max(0, Number(oldToLine?.debit ?? oldFromLine?.credit ?? 0)));
+  const oldFrom = findCashAccountByJournalName(params.cashAccounts, oldFromLine?.accountName);
+  const oldTo = findCashAccountByJournalName(params.cashAccounts, oldToLine?.accountName);
+
+  const deltaByCashId = new Map<string, number>();
+  const addDelta = (id: string | undefined, delta: number) => {
+    if (!id || Math.abs(delta) < 0.005) return;
+    deltaByCashId.set(id, roundCurrency((deltaByCashId.get(id) ?? 0) + delta));
+  };
+  addDelta(oldFrom?.id, oldAmount);
+  addDelta(oldTo?.id, -oldAmount);
+  addDelta(newFrom.id, -newAmount);
+  addDelta(newTo.id, newAmount);
+
+  for (const acc of params.cashAccounts) {
+    const delta = deltaByCashId.get(acc.id) ?? 0;
+    if (roundCurrency(acc.balance + delta) < 0) {
+      return {
+        ok: false,
+        message: `Saldo ${acc.name} (Rp${acc.balance.toLocaleString(
+          'id-ID'
+        )}) tidak mencukupi setelah penyesuaian mutasi.`,
+      };
+    }
+  }
+
+  const nextCashAccounts = params.cashAccounts.map((acc) => {
+    const delta = deltaByCashId.get(acc.id) ?? 0;
+    return Math.abs(delta) >= 0.005
+      ? { ...acc, balance: roundCurrency(acc.balance + delta) }
+      : acc;
+  });
+
+  const cleanNotes = params.notes?.trim() ?? '';
+  const entryDate =
+    params.entryDate && /^\d{4}-\d{2}-\d{2}$/.test(params.entryDate)
+      ? params.entryDate
+      : target.entryDate;
+  const gl = buildInternalTransferJournalLines({
+    idPrefix: target.referenceId || target.id,
+    amount: newAmount,
+    fromCashAccount: newFrom,
+    toCashAccount: newTo,
+  });
+
+  const updatedJournal: JournalEntryRecord = {
+    ...target,
+    entryDate,
+    description: `Mutasi Internal: ${newFrom.name} → ${newTo.name}${
+      cleanNotes ? ` (${cleanNotes})` : ''
+    }`,
+    totalDebit: gl.totalDebit,
+    totalCredit: gl.totalCredit,
+    lines: gl.lines,
+  };
+
+  return {
+    ok: true,
+    message: `Mutasi internal ${target.referenceNumber} berhasil diperbarui.`,
+    data: {
+      updatedJournal,
+      cashAccounts: nextCashAccounts,
+      journalEntries: params.journalEntries.map((j) =>
+        j.id === target.id ? updatedJournal : j
+      ),
+    },
+  };
+}
+
+// --- 2. EDIT & HAPUS TRANSFER ANTAR SALDO DIGITAL ---
+
+export function deleteDepositTransferRecord(params: {
+  transferId: string;
+  depositAccounts: DepositAccount[];
+  depositTransfers: DepositTransferRecord[];
+  journalEntries: JournalEntryRecord[];
+}): ReversalOutcome<{
+  deletedTransfer: DepositTransferRecord;
+  depositAccounts: DepositAccount[];
+  depositTransfers: DepositTransferRecord[];
+  journalEntries: JournalEntryRecord[];
+}> {
+  const target = params.depositTransfers.find((t) => t.id === params.transferId);
+  if (!target) {
+    return { ok: false, message: 'Data transfer antar saldo digital tidak ditemukan.' };
+  }
+
+  const amt = roundCurrency(Math.max(0, Number(target.amount) || 0));
+  const totalOut = roundCurrency(
+    Math.max(0, Number(target.totalFromOut) || amt + (Number(target.adminFee) || 0))
+  );
+  const toDep = params.depositAccounts.find((d) => d.id === target.toDepositAccountId);
+  if (toDep && roundCurrency(toDep.balance) < amt) {
+    return {
+      ok: false,
+      message: `Saldo ${resolveDepositBalanceName(toDep)} (Rp${toDep.balance.toLocaleString(
+        'id-ID'
+      )}) tidak mencukupi untuk membatalkan transfer masuk Rp${amt.toLocaleString('id-ID')}.`,
+    };
+  }
+
+  const nextDepositAccounts = params.depositAccounts.map((dep) => {
+    if (dep.id === target.fromDepositAccountId) {
+      return { ...dep, balance: roundCurrency(dep.balance + totalOut) };
+    }
+    if (dep.id === target.toDepositAccountId) {
+      return { ...dep, balance: roundCurrency(Math.max(0, dep.balance - amt)) };
+    }
+    return dep;
+  });
+
+  return {
+    ok: true,
+    message: `Transfer saldo digital ${target.transferNumber} dihapus & saldo dipulihkan.`,
+    data: {
+      deletedTransfer: target,
+      depositAccounts: nextDepositAccounts,
+      depositTransfers: params.depositTransfers.filter((t) => t.id !== target.id),
+      journalEntries: params.journalEntries.filter(
+        (j) => !(j.referenceType === 'DEPOSIT_TRANSFER' && j.referenceId === target.id)
+      ),
+    },
+  };
+}
+
+export function updateDepositTransferRecord(params: {
+  transferId: string;
+  fromDepositAccountId: string;
+  toDepositAccountId: string;
+  amount: number;
+  adminFee: number;
+  transferDate?: string;
+  notes?: string;
+  depositAccounts: DepositAccount[];
+  depositTransfers: DepositTransferRecord[];
+  journalEntries: JournalEntryRecord[];
+}): ReversalOutcome<{
+  updatedTransfer: DepositTransferRecord;
+  depositAccounts: DepositAccount[];
+  depositTransfers: DepositTransferRecord[];
+  journalEntries: JournalEntryRecord[];
+}> {
+  const target = params.depositTransfers.find((t) => t.id === params.transferId);
+  if (!target) {
+    return { ok: false, message: 'Data transfer antar saldo digital tidak ditemukan.' };
+  }
+  if (params.fromDepositAccountId === params.toDepositAccountId) {
+    return { ok: false, message: 'Akun saldo digital sumber dan tujuan tidak boleh sama.' };
+  }
+  const newFrom = params.depositAccounts.find((d) => d.id === params.fromDepositAccountId);
+  const newTo = params.depositAccounts.find((d) => d.id === params.toDepositAccountId);
+  const newAmount = roundCurrency(Math.max(0, Number(params.amount) || 0));
+  const newAdminFee = roundCurrency(Math.max(0, Number(params.adminFee) || 0));
+  const newTotalOut = roundCurrency(newAmount + newAdminFee);
+
+  if (!newFrom || !newTo) {
+    return { ok: false, message: 'Pilih akun saldo digital sumber dan tujuan yang valid.' };
+  }
+  if (newAmount <= 0) {
+    return { ok: false, message: 'Nominal transfer saldo digital harus lebih dari Rp0.' };
+  }
+
+  const oldAmt = roundCurrency(Math.max(0, Number(target.amount) || 0));
+  const oldTotalOut = roundCurrency(
+    Math.max(0, Number(target.totalFromOut) || oldAmt + (Number(target.adminFee) || 0))
+  );
+
+  const deltaByDepId = new Map<string, number>();
+  const addDelta = (id: string, delta: number) => {
+    if (Math.abs(delta) < 0.005) return;
+    deltaByDepId.set(id, roundCurrency((deltaByDepId.get(id) ?? 0) + delta));
+  };
+  addDelta(target.fromDepositAccountId, oldTotalOut);
+  addDelta(target.toDepositAccountId, -oldAmt);
+  addDelta(newFrom.id, -newTotalOut);
+  addDelta(newTo.id, newAmount);
+
+  for (const dep of params.depositAccounts) {
+    const delta = deltaByDepId.get(dep.id) ?? 0;
+    if (roundCurrency(dep.balance + delta) < 0) {
+      return {
+        ok: false,
+        message: `Saldo ${resolveDepositBalanceName(dep)} (Rp${dep.balance.toLocaleString(
+          'id-ID'
+        )}) tidak mencukupi untuk pembaruan transfer.`,
+      };
+    }
+  }
+
+  const nextDepositAccounts = params.depositAccounts.map((dep) => {
+    const delta = deltaByDepId.get(dep.id) ?? 0;
+    return Math.abs(delta) >= 0.005
+      ? { ...dep, balance: roundCurrency(dep.balance + delta) }
+      : dep;
+  });
+
+  const fromLabel = resolveDepositBalanceName(newFrom);
+  const toLabel = resolveDepositBalanceName(newTo);
+  const transferDate =
+    params.transferDate && /^\d{4}-\d{2}-\d{2}$/.test(params.transferDate)
+      ? params.transferDate
+      : target.transferDate;
+  const cleanNotes = params.notes?.trim() ?? '';
+
+  const updatedTransfer: DepositTransferRecord = {
+    ...target,
+    transferDate,
+    fromDepositAccountId: newFrom.id,
+    fromDepositAccountName: fromLabel,
+    toDepositAccountId: newTo.id,
+    toDepositAccountName: toLabel,
+    amount: newAmount,
+    adminFee: newAdminFee,
+    totalFromOut: newTotalOut,
+    notes: cleanNotes,
+  };
+
+  const gl = buildDepositTransferJournalLines({
+    idPrefix: target.id,
+    fromDepositLabel: fromLabel,
+    toDepositLabel: toLabel,
+    amount: newAmount,
+    adminFee: newAdminFee,
+  });
+
+  const nextDescription = `Transfer Saldo Digital ${fromLabel} → ${toLabel} Rp${newAmount.toLocaleString(
+    'id-ID'
+  )}${newAdminFee > 0 ? ` + Admin Rp${newAdminFee.toLocaleString('id-ID')}` : ''}${
+    cleanNotes ? ` (${cleanNotes})` : ''
+  }`;
+
+  const hasLinkedJournal = params.journalEntries.some(
+    (j) => j.referenceType === 'DEPOSIT_TRANSFER' && j.referenceId === target.id
+  );
+  const nextJournals = hasLinkedJournal
+    ? params.journalEntries.map((j) =>
+        j.referenceType === 'DEPOSIT_TRANSFER' && j.referenceId === target.id
+          ? {
+              ...j,
+              entryDate: transferDate,
+              description: nextDescription,
+              totalDebit: gl.totalDebit,
+              totalCredit: gl.totalCredit,
+              lines: gl.lines,
+            }
+          : j
+      )
+    : params.journalEntries;
+
+  return {
+    ok: true,
+    message: `Transfer saldo digital ${target.transferNumber} berhasil diperbarui.`,
+    data: {
+      updatedTransfer,
+      depositAccounts: nextDepositAccounts,
+      depositTransfers: params.depositTransfers.map((t) =>
+        t.id === target.id ? updatedTransfer : t
+      ),
+      journalEntries: nextJournals,
+    },
+  };
+}
+
+// --- 3. EDIT & HAPUS BIAYA & MODAL ---
+
+export function isSyntheticTopupExpense(
+  expense: Pick<ExpenseRecord, 'expenseCode'>,
+  depositTopups: Pick<DepositTopupRecord, 'topupNumber'>[] = []
+): boolean {
+  if (expense.expenseCode.startsWith('ADM-DEP-')) return true;
+  return depositTopups.some((tp) => `ADM-${tp.topupNumber}` === expense.expenseCode);
+}
+
+export function deleteExpenseRecord(params: {
+  expenseId: string;
+  expenses: ExpenseRecord[];
+  cashAccounts: CashAccount[];
+  journalEntries: JournalEntryRecord[];
+  depositTopups?: DepositTopupRecord[];
+}): ReversalOutcome<{
+  deletedExpense: ExpenseRecord;
+  cashAccounts: CashAccount[];
+  expenses: ExpenseRecord[];
+  journalEntries: JournalEntryRecord[];
+}> {
+  const target = params.expenses.find((e) => e.id === params.expenseId);
+  if (!target) {
+    return { ok: false, message: 'Catatan biaya / modal tidak ditemukan.' };
+  }
+  if (isSyntheticTopupExpense(target, params.depositTopups)) {
+    return {
+      ok: false,
+      message: `Biaya admin top up deposit (${target.expenseCode}) terhubung otomatis ke transaksi Top Up Deposit dan tidak dapat dihapus terpisah.`,
+    };
+  }
+
+  const amt = roundCurrency(Math.max(0, Number(target.amount) || 0));
+  const cashAcc = params.cashAccounts.find((c) => c.id === target.cashAccountId);
+  if (target.entryType === 'MODAL' && cashAcc && roundCurrency(cashAcc.balance) < amt) {
+    return {
+      ok: false,
+      message: `Saldo ${cashAcc.name} (Rp${cashAcc.balance.toLocaleString(
+        'id-ID'
+      )}) lebih kecil dari setoran modal Rp${amt.toLocaleString('id-ID')} yang akan dihapus.`,
+    };
+  }
+
+  const nextCashAccounts = params.cashAccounts.map((acc) => {
+    if (acc.id !== target.cashAccountId) return acc;
+    const delta = target.entryType === 'MODAL' ? -amt : amt;
+    return { ...acc, balance: roundCurrency(Math.max(0, acc.balance + delta)) };
+  });
+
+  return {
+    ok: true,
+    message: `Catatan ${target.expenseCode} dihapus & seluruh integrasi KAS/GL/Neraca diperbarui.`,
+    data: {
+      deletedExpense: target,
+      cashAccounts: nextCashAccounts,
+      expenses: params.expenses.filter((e) => e.id !== target.id),
+      journalEntries: params.journalEntries.filter(
+        (j) =>
+          !(
+            j.referenceId === target.id &&
+            (j.referenceType === 'EXPENSE' || j.referenceType === 'CAPITAL')
+          )
+      ),
+    },
+  };
+}
+
+export function updateExpenseRecord(params: {
+  expenseId: string;
+  entryType: ExpenseCategoryType;
+  customCategoryId?: string | null;
+  description: string;
+  cashAccountId: string;
+  amount: number;
+  entryDate: string;
+  expenses: ExpenseRecord[];
+  cashAccounts: CashAccount[];
+  customExpenseCategories: CustomExpenseCategory[];
+  journalEntries: JournalEntryRecord[];
+  depositTopups?: DepositTopupRecord[];
+}): ReversalOutcome<{
+  updatedExpense: ExpenseRecord;
+  cashAccounts: CashAccount[];
+  expenses: ExpenseRecord[];
+  journalEntries: JournalEntryRecord[];
+}> {
+  const target = params.expenses.find((e) => e.id === params.expenseId);
+  if (!target) {
+    return { ok: false, message: 'Catatan biaya / modal tidak ditemukan.' };
+  }
+  if (isSyntheticTopupExpense(target, params.depositTopups)) {
+    return {
+      ok: false,
+      message: `Biaya admin top up deposit (${target.expenseCode}) terhubung otomatis ke transaksi Top Up Deposit.`,
+    };
+  }
+
+  const newCash = params.cashAccounts.find((c) => c.id === params.cashAccountId);
+  const newAmount = roundCurrency(Math.max(0, Number(params.amount) || 0));
+  const cleanDesc = params.description.trim();
+  const customCat =
+    params.entryType === 'CUSTOM' && params.customCategoryId
+      ? params.customExpenseCategories.find((c) => c.id === params.customCategoryId)
+      : undefined;
+
+  if (!newCash) return { ok: false, message: 'Pilih rekening KAS terkait.' };
+  if (!cleanDesc) return { ok: false, message: 'Keterangan transaksi wajib diisi.' };
+  if (params.entryType === 'CUSTOM' && !customCat) {
+    return { ok: false, message: 'Pilih kategori biaya custom terlebih dahulu.' };
+  }
+  if (newAmount <= 0) return { ok: false, message: 'Nominal transaksi harus lebih dari Rp0.' };
+  if (!params.entryDate || !/^\d{4}-\d{2}-\d{2}$/.test(params.entryDate)) {
+    return { ok: false, message: 'Tanggal transaksi wajib diisi (YYYY-MM-DD).' };
+  }
+
+  const oldAmt = roundCurrency(Math.max(0, Number(target.amount) || 0));
+  const deltaByCashId = new Map<string, number>();
+  const addDelta = (id: string | undefined, delta: number) => {
+    if (!id || Math.abs(delta) < 0.005) return;
+    deltaByCashId.set(id, roundCurrency((deltaByCashId.get(id) ?? 0) + delta));
+  };
+  addDelta(target.cashAccountId, target.entryType === 'MODAL' ? -oldAmt : oldAmt);
+  addDelta(newCash.id, params.entryType === 'MODAL' ? newAmount : -newAmount);
+
+  for (const acc of params.cashAccounts) {
+    const delta = deltaByCashId.get(acc.id) ?? 0;
+    if (roundCurrency(acc.balance + delta) < 0) {
+      return {
+        ok: false,
+        message: `Saldo ${acc.name} (Rp${acc.balance.toLocaleString(
+          'id-ID'
+        )}) tidak mencukupi untuk pembaruan transaksi ini.`,
+      };
+    }
+  }
+
+  const nextCashAccounts = params.cashAccounts.map((acc) => {
+    const delta = deltaByCashId.get(acc.id) ?? 0;
+    return Math.abs(delta) >= 0.005
+      ? { ...acc, balance: roundCurrency(acc.balance + delta) }
+      : acc;
+  });
+
+  const updatedExpense: ExpenseRecord = {
+    ...target,
+    entryType: params.entryType,
+    customCategoryId: customCat?.id ?? null,
+    customCategoryName: customCat?.name,
+    accountCode: customCat?.accountCode,
+    description: cleanDesc,
+    cashAccountId: newCash.id,
+    cashAccountName: newCash.name,
+    amount: newAmount,
+    entryDate: params.entryDate,
+  };
+
+  const gl = buildExpenseOrCapitalJournalLines({
+    idPrefix: target.id,
+    entryType: params.entryType,
+    description: cleanDesc,
+    amount: newAmount,
+    cashAccount: newCash,
+    customAccountCode: customCat?.accountCode,
+    customCategoryName: customCat?.name,
+  });
+
+  const nextRefType: 'CAPITAL' | 'EXPENSE' =
+    params.entryType === 'MODAL' || params.entryType === 'PRIVE' ? 'CAPITAL' : 'EXPENSE';
+  const nextDesc = `${customCat ? customCat.name : params.entryType}: ${cleanDesc} (${
+    newCash.name
+  })`;
+  const hasLinkedJournal = params.journalEntries.some(
+    (j) =>
+      j.referenceId === target.id &&
+      (j.referenceType === 'EXPENSE' || j.referenceType === 'CAPITAL')
+  );
+
+  const nextJournals = hasLinkedJournal
+    ? params.journalEntries.map((j) =>
+        j.referenceId === target.id &&
+        (j.referenceType === 'EXPENSE' || j.referenceType === 'CAPITAL')
+          ? {
+              ...j,
+              entryDate: params.entryDate,
+              referenceType: nextRefType,
+              description: nextDesc,
+              totalDebit: gl.totalDebit,
+              totalCredit: gl.totalCredit,
+              lines: gl.lines,
+            }
+          : j
+      )
+    : params.journalEntries;
+
+  return {
+    ok: true,
+    message: `Catatan ${target.expenseCode} berhasil diperbarui.`,
+    data: {
+      updatedExpense,
+      cashAccounts: nextCashAccounts,
+      expenses: params.expenses.map((e) => (e.id === target.id ? updatedExpense : e)),
+      journalEntries: nextJournals,
+    },
+  };
+}
+
+// --- 4. EDIT & BATAL PELUNASAN UTANG SUPPLIER (AP_PAYMENT) ---
+
+export function cancelPurchaseApPaymentRecord(params: {
+  purchaseId: string;
+  purchases: PurchaseRecord[];
+  cashAccounts: CashAccount[];
+  journalEntries: JournalEntryRecord[];
+}): ReversalOutcome<{
+  updatedPurchase: PurchaseRecord;
+  cashAccounts: CashAccount[];
+  purchases: PurchaseRecord[];
+  journalEntries: JournalEntryRecord[];
+}> {
+  const target = params.purchases.find((p) => p.id === params.purchaseId);
+  if (!target) {
+    return { ok: false, message: 'Faktur pembelian supplier tidak ditemukan.' };
+  }
+  if (target.paymentMethod !== 'KREDIT' || target.paymentStatus !== 'LUNAS') {
+    return {
+      ok: false,
+      message: 'Hanya pelunasan faktur Kredit yang berstatus LUNAS yang dapat dibatalkan.',
+    };
+  }
+
+  const paidBack = roundCurrency(Math.max(0, Number(target.paidAmount) || Number(target.grandTotal) || 0));
+  const nextCashAccounts =
+    target.cashAccountId && paidBack > 0
+      ? params.cashAccounts.map((c) =>
+          c.id === target.cashAccountId
+            ? { ...c, balance: roundCurrency(c.balance + paidBack) }
+            : c
+        )
+      : params.cashAccounts;
+
+  const updatedPurchase: PurchaseRecord = {
+    ...target,
+    paymentStatus: 'BELUM_LUNAS',
+    cashAccountId: null,
+    cashAccountName: 'Kredit (Utang Supplier / AP)',
+    paidAmount: 0,
+    remainingDebt: roundCurrency(target.grandTotal),
+  };
+
+  return {
+    ok: true,
+    message: `Pelunasan ${target.invoiceNumber} dibatalkan; sisa utang Rp${target.grandTotal.toLocaleString(
+      'id-ID'
+    )} kembali aktif & saldo KAS dikembalikan.`,
+    data: {
+      updatedPurchase,
+      cashAccounts: nextCashAccounts,
+      purchases: params.purchases.map((p) => (p.id === target.id ? updatedPurchase : p)),
+      journalEntries: params.journalEntries.filter(
+        (j) => !(j.referenceType === 'AP_PAYMENT' && j.referenceId === target.id)
+      ),
+    },
+  };
+}
+
+export function updatePurchaseApPaymentRecord(params: {
+  purchaseId: string;
+  cashAccountId: string;
+  paymentDate?: string;
+  purchases: PurchaseRecord[];
+  cashAccounts: CashAccount[];
+  journalEntries: JournalEntryRecord[];
+}): ReversalOutcome<{
+  updatedPurchase: PurchaseRecord;
+  cashAccounts: CashAccount[];
+  purchases: PurchaseRecord[];
+  journalEntries: JournalEntryRecord[];
+}> {
+  const target = params.purchases.find((p) => p.id === params.purchaseId);
+  if (!target) {
+    return { ok: false, message: 'Faktur pembelian supplier tidak ditemukan.' };
+  }
+  if (target.paymentMethod !== 'KREDIT' || target.paymentStatus !== 'LUNAS') {
+    return {
+      ok: false,
+      message: 'Edit pelunasan hanya berlaku untuk faktur Kredit yang sudah dilunasi.',
+    };
+  }
+  const newCash = params.cashAccounts.find((c) => c.id === params.cashAccountId);
+  if (!newCash) {
+    return { ok: false, message: 'Pilih rekening KAS pembayaran yang valid.' };
+  }
+
+  const paidAmt = roundCurrency(Math.max(0, Number(target.paidAmount) || Number(target.grandTotal) || 0));
+  const deltaByCashId = new Map<string, number>();
+  const addDelta = (id: string | null | undefined, delta: number) => {
+    if (!id || Math.abs(delta) < 0.005) return;
+    deltaByCashId.set(id, roundCurrency((deltaByCashId.get(id) ?? 0) + delta));
+  };
+  addDelta(target.cashAccountId, paidAmt);
+  addDelta(newCash.id, -paidAmt);
+
+  for (const acc of params.cashAccounts) {
+    const delta = deltaByCashId.get(acc.id) ?? 0;
+    if (roundCurrency(acc.balance + delta) < 0) {
+      return {
+        ok: false,
+        message: `Saldo ${acc.name} (Rp${acc.balance.toLocaleString(
+          'id-ID'
+        )}) tidak mencukupi untuk memindahkan pelunasan Rp${paidAmt.toLocaleString('id-ID')}.`,
+      };
+    }
+  }
+
+  const nextCashAccounts = params.cashAccounts.map((acc) => {
+    const delta = deltaByCashId.get(acc.id) ?? 0;
+    return Math.abs(delta) >= 0.005
+      ? { ...acc, balance: roundCurrency(acc.balance + delta) }
+      : acc;
+  });
+
+  const updatedPurchase: PurchaseRecord = {
+    ...target,
+    cashAccountId: newCash.id,
+    cashAccountName: newCash.name,
+  };
+
+  const gl = buildApPaymentJournalLines({
+    idPrefix: `ap-${target.id}`,
+    amount: paidAmt,
+    supplierName: target.supplierName,
+    cashAccount: newCash,
+  });
+
+  const existingApJournal = params.journalEntries.find(
+    (j) => j.referenceType === 'AP_PAYMENT' && j.referenceId === target.id
+  );
+  const nextPayDate =
+    params.paymentDate && /^\d{4}-\d{2}-\d{2}$/.test(params.paymentDate)
+      ? params.paymentDate
+      : existingApJournal?.entryDate ?? new Date().toISOString().slice(0, 10);
+
+  const nextJournals = existingApJournal
+    ? params.journalEntries.map((j) =>
+        j.referenceType === 'AP_PAYMENT' && j.referenceId === target.id
+          ? {
+              ...j,
+              entryDate: nextPayDate,
+              description: `Pelunasan Utang ${target.invoiceNumber} (${target.supplierName}) via ${newCash.name}`,
+              totalDebit: gl.totalDebit,
+              totalCredit: gl.totalCredit,
+              lines: gl.lines,
+            }
+          : j
+      )
+    : params.journalEntries;
+
+  return {
+    ok: true,
+    message: `Pelunasan utang ${target.invoiceNumber} diperbarui ke ${newCash.name}.`,
+    data: {
+      updatedPurchase,
+      cashAccounts: nextCashAccounts,
+      purchases: params.purchases.map((p) => (p.id === target.id ? updatedPurchase : p)),
+      journalEntries: nextJournals,
+    },
+  };
+}
+
+// --- 5. EDIT & HAPUS FAKTUR PEMBELIAN / UTANG SUPPLIER ---
+
+export function deletePurchaseRecord(params: {
+  purchaseId: string;
+  purchases: PurchaseRecord[];
+  products: ProductItem[];
+  cashAccounts: CashAccount[];
+  journalEntries: JournalEntryRecord[];
+}): ReversalOutcome<{
+  deletedPurchase: PurchaseRecord;
+  purchases: PurchaseRecord[];
+  products: ProductItem[];
+  cashAccounts: CashAccount[];
+  journalEntries: JournalEntryRecord[];
+}> {
+  const target = params.purchases.find((p) => p.id === params.purchaseId);
+  if (!target) {
+    return { ok: false, message: 'Faktur pembelian supplier tidak ditemukan.' };
+  }
+
+  const targetLoc: StockLocation = target.targetLocation === 'TOKO' ? 'TOKO' : 'GUDANG';
+  const qtyByProduct = new Map<string, number>();
+  for (const item of target.items) {
+    qtyByProduct.set(
+      item.productId,
+      Math.round(((qtyByProduct.get(item.productId) ?? 0) + (Number(item.qty) || 0)) * 1000) / 1000
+    );
+  }
+
+  for (const [productId, revertQty] of qtyByProduct.entries()) {
+    const prod = params.products.find((p) => p.id === productId);
+    if (!prod || prod.productType !== 'FISIK') continue;
+    const stocks = resolveProductStocks(prod);
+    const available = targetLoc === 'GUDANG' ? stocks.stockGudang : stocks.stockToko;
+    if (available + 0.0005 < revertQty) {
+      return {
+        ok: false,
+        message: `Stok ${prod.name} di ${targetLoc} hanya tersisa ${available}, tidak mencukupi untuk membatalkan pembelian ${revertQty} unit (sebagian stok sudah dimutasi/terjual).`,
+      };
+    }
+  }
+
+  const nextProducts = params.products.map((prod) => {
+    const revertQty = qtyByProduct.get(prod.id) ?? 0;
+    if (revertQty <= 0 || prod.productType !== 'FISIK') return prod;
+    const stocks = resolveProductStocks(prod);
+    const nextGudang =
+      targetLoc === 'GUDANG'
+        ? Math.max(0, Math.round((stocks.stockGudang - revertQty) * 1000) / 1000)
+        : stocks.stockGudang;
+    const nextToko =
+      targetLoc === 'TOKO'
+        ? Math.max(0, Math.round((stocks.stockToko - revertQty) * 1000) / 1000)
+        : stocks.stockToko;
+    return {
+      ...prod,
+      stockGudang: nextGudang,
+      stockToko: nextToko,
+      stockQty: Math.round((nextGudang + nextToko) * 1000) / 1000,
+    };
+  });
+
+  const paidBack = roundCurrency(Math.max(0, Number(target.paidAmount) || 0));
+  const nextCashAccounts =
+    target.cashAccountId && paidBack > 0
+      ? params.cashAccounts.map((acc) =>
+          acc.id === target.cashAccountId
+            ? { ...acc, balance: roundCurrency(acc.balance + paidBack) }
+            : acc
+        )
+      : params.cashAccounts;
+
+  return {
+    ok: true,
+    message: `Faktur ${target.invoiceNumber} dihapus; stok ${targetLoc}, utang/KAS, dan jurnal GL disesuaikan.`,
+    data: {
+      deletedPurchase: target,
+      purchases: params.purchases.filter((p) => p.id !== target.id),
+      products: nextProducts,
+      cashAccounts: nextCashAccounts,
+      journalEntries: params.journalEntries.filter(
+        (j) =>
+          !(
+            j.referenceId === target.id &&
+            (j.referenceType === 'PURCHASE' || j.referenceType === 'AP_PAYMENT')
+          )
+      ),
+    },
+  };
+}
+
+export function updatePurchaseRecord(params: {
+  purchaseId: string;
+  supplierId: string;
+  supplierInvoiceNo?: string;
+  purchaseDate: string;
+  targetLocation?: StockLocation;
+  paymentMethod: PurchasePaymentMethod;
+  cashAccountId: string | null;
+  otherCost?: number;
+  notes?: string;
+  items: Array<{
+    productId: string;
+    qty: number;
+    unitCost: number;
+    expiryDate?: string;
+    warrantyMonths?: number;
+  }>;
+  purchases: PurchaseRecord[];
+  suppliers: SupplierRecord[];
+  products: ProductItem[];
+  cashAccounts: CashAccount[];
+  journalEntries: JournalEntryRecord[];
+}): ReversalOutcome<{
+  updatedPurchase: PurchaseRecord;
+  purchases: PurchaseRecord[];
+  products: ProductItem[];
+  cashAccounts: CashAccount[];
+  journalEntries: JournalEntryRecord[];
+}> {
+  const target = params.purchases.find((p) => p.id === params.purchaseId);
+  if (!target) {
+    return { ok: false, message: 'Faktur pembelian supplier tidak ditemukan.' };
+  }
+
+  const supplier = params.suppliers.find((s) => s.id === params.supplierId);
+  if (!supplier) {
+    return { ok: false, message: 'Supplier yang dipilih tidak ditemukan.' };
+  }
+  if (!params.purchaseDate || !/^\d{4}-\d{2}-\d{2}$/.test(params.purchaseDate)) {
+    return { ok: false, message: 'Tanggal faktur pembelian wajib diisi.' };
+  }
+  if (!params.items || params.items.length === 0) {
+    return { ok: false, message: 'Tambahkan minimal 1 item barang pada faktur pembelian.' };
+  }
+
+  const oldLocation: StockLocation = target.targetLocation === 'TOKO' ? 'TOKO' : 'GUDANG';
+  const newLocation: StockLocation = params.targetLocation === 'TOKO' ? 'TOKO' : 'GUDANG';
+
+  const resolvedLines: Array<{
+    product: ProductItem;
+    qty: number;
+    unitCost: number;
+    expiryDate?: string;
+    warrantyMonths?: number;
+    warrantyUntil?: string;
+  }> = [];
+
+  for (const raw of params.items) {
+    const prod = params.products.find((p) => p.id === raw.productId);
+    if (!prod || prod.productType !== 'FISIK') {
+      return { ok: false, message: 'Semua item faktur pembelian harus berupa produk fisik yang valid.' };
+    }
+    const qty = Number(raw.qty) || 0;
+    const unitCost = Number(raw.unitCost);
+    if (qty <= 0 || !Number.isFinite(qty)) {
+      return { ok: false, message: `Qty pembelian ${prod.name} harus lebih dari 0.` };
+    }
+    if (!Number.isFinite(unitCost) || unitCost < 0) {
+      return { ok: false, message: `Harga beli ${prod.name} tidak valid.` };
+    }
+
+    const lifecycleKind = resolveProductLifecycleType(
+      prod.categoryCode,
+      prod.categoryName,
+      prod.productType
+    );
+    let expiryDate: string | undefined;
+    let warrantyMonths: number | undefined;
+    let warrantyUntil: string | undefined;
+
+    if (lifecycleKind === 'EXPIRY') {
+      expiryDate = (raw.expiryDate ?? prod.expiryDate ?? '').trim();
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(expiryDate)) {
+        return {
+          ok: false,
+          message: `Masa aktif (tanggal kedaluwarsa) wajib diisi untuk ${prod.name}.`,
+        };
+      }
+    } else if (lifecycleKind === 'WARRANTY') {
+      const months = Math.floor(Number(raw.warrantyMonths ?? prod.warrantyMonths ?? 0));
+      if (months < 0 || !Number.isFinite(months)) {
+        return { ok: false, message: `Masa garansi untuk ${prod.name} tidak valid.` };
+      }
+      warrantyMonths = months;
+      warrantyUntil = months > 0 ? computeWarrantyUntil(params.purchaseDate, months) : undefined;
+    }
+
+    resolvedLines.push({
+      product: prod,
+      qty,
+      unitCost: roundCurrency(unitCost),
+      expiryDate,
+      warrantyMonths,
+      warrantyUntil,
+    });
+  }
+
+  const summary = calculatePurchaseSummary(resolvedLines, params.otherCost ?? 0);
+  if (summary.grandTotal <= 0) {
+    return { ok: false, message: 'Grand total faktur pembelian harus lebih dari Rp0.' };
+  }
+
+  const newCash =
+    params.paymentMethod === 'TUNAI_KAS' && params.cashAccountId
+      ? params.cashAccounts.find((c) => c.id === params.cashAccountId)
+      : undefined;
+  if (params.paymentMethod === 'TUNAI_KAS' && !newCash) {
+    return { ok: false, message: 'Pilih rekening KAS sumber pembayaran pembelian.' };
+  }
+
+  // Hitung delta neto stok Gudang & Toko
+  const gudangDelta = new Map<string, number>();
+  const tokoDelta = new Map<string, number>();
+  const addStockDelta = (map: Map<string, number>, productId: string, delta: number) => {
+    map.set(productId, Math.round(((map.get(productId) ?? 0) + delta) * 1000) / 1000);
+  };
+
+  for (const oldItem of target.items) {
+    addStockDelta(
+      oldLocation === 'GUDANG' ? gudangDelta : tokoDelta,
+      oldItem.productId,
+      -(Number(oldItem.qty) || 0)
+    );
+  }
+  for (const newItem of resolvedLines) {
+    addStockDelta(
+      newLocation === 'GUDANG' ? gudangDelta : tokoDelta,
+      newItem.product.id,
+      newItem.qty
+    );
+  }
+
+  for (const prod of params.products) {
+    if (prod.productType !== 'FISIK') continue;
+    const gDelta = gudangDelta.get(prod.id) ?? 0;
+    const tDelta = tokoDelta.get(prod.id) ?? 0;
+    if (Math.abs(gDelta) < 0.0005 && Math.abs(tDelta) < 0.0005) continue;
+    const stocks = resolveProductStocks(prod);
+    if (stocks.stockGudang + gDelta < -0.0005) {
+      return {
+        ok: false,
+        message: `Stok Gudang ${prod.name} tidak mencukupi untuk penyesuaian faktur ini (tersisa ${stocks.stockGudang}).`,
+      };
+    }
+    if (stocks.stockToko + tDelta < -0.0005) {
+      return {
+        ok: false,
+        message: `Stok Toko ${prod.name} tidak mencukupi untuk penyesuaian faktur ini (tersisa ${stocks.stockToko}).`,
+      };
+    }
+  }
+
+  // Hitung delta neto Rekening KAS (kembalikan paidAmount lama + potong baru jika TUNAI_KAS)
+  const cashDelta = new Map<string, number>();
+  const addCashDelta = (id: string | null | undefined, delta: number) => {
+    if (!id || Math.abs(delta) < 0.005) return;
+    cashDelta.set(id, roundCurrency((cashDelta.get(id) ?? 0) + delta));
+  };
+  const oldPaid = roundCurrency(Math.max(0, Number(target.paidAmount) || 0));
+  if (oldPaid > 0 && target.cashAccountId) {
+    addCashDelta(target.cashAccountId, oldPaid);
+  }
+  if (params.paymentMethod === 'TUNAI_KAS' && newCash) {
+    addCashDelta(newCash.id, -summary.grandTotal);
+  }
+
+  for (const acc of params.cashAccounts) {
+    const delta = cashDelta.get(acc.id) ?? 0;
+    if (roundCurrency(acc.balance + delta) < 0) {
+      return {
+        ok: false,
+        message: `Saldo ${acc.name} (Rp${acc.balance.toLocaleString(
+          'id-ID'
+        )}) tidak mencukupi untuk pembayaran Rp${summary.grandTotal.toLocaleString('id-ID')}.`,
+      };
+    }
+  }
+
+  const newItems: PurchaseLineRecord[] = resolvedLines.map((l, idx) => ({
+    id: `${target.id}-item-edit-${idx + 1}`,
+    productId: l.product.id,
+    sku: l.product.sku,
+    itemName: l.product.name,
+    categoryCode: l.product.categoryCode,
+    qty: l.qty,
+    unitCost: l.unitCost,
+    lineTotal: roundCurrency(l.qty * l.unitCost),
+    expiryDate: l.expiryDate,
+    warrantyMonths: l.warrantyMonths,
+    warrantyUntil: l.warrantyUntil,
+  }));
+
+  const nextProducts = params.products.map((prod) => {
+    const gDelta = gudangDelta.get(prod.id) ?? 0;
+    const tDelta = tokoDelta.get(prod.id) ?? 0;
+    const matched = newItems.filter((ni) => ni.productId === prod.id);
+    if (Math.abs(gDelta) < 0.0005 && Math.abs(tDelta) < 0.0005 && matched.length === 0) {
+      return prod;
+    }
+    const stocks = resolveProductStocks(prod);
+    const nextGudang = Math.max(0, Math.round((stocks.stockGudang + gDelta) * 1000) / 1000);
+    const nextToko = Math.max(0, Math.round((stocks.stockToko + tDelta) * 1000) / 1000);
+    const latest = matched[matched.length - 1];
+    return {
+      ...prod,
+      stockGudang: nextGudang,
+      stockToko: nextToko,
+      stockQty: Math.round((nextGudang + nextToko) * 1000) / 1000,
+      purchasePrice: latest ? latest.unitCost : prod.purchasePrice,
+      expiryDate: latest?.expiryDate ?? prod.expiryDate,
+      warrantyMonths:
+        latest?.warrantyMonths !== undefined ? latest.warrantyMonths : prod.warrantyMonths,
+    };
+  });
+
+  const nextCashAccounts = params.cashAccounts.map((acc) => {
+    const delta = cashDelta.get(acc.id) ?? 0;
+    return Math.abs(delta) >= 0.005
+      ? { ...acc, balance: roundCurrency(acc.balance + delta) }
+      : acc;
+  });
+
+  const isPaidNow = params.paymentMethod === 'TUNAI_KAS';
+  const updatedPurchase: PurchaseRecord = {
+    ...target,
+    supplierInvoiceNo: params.supplierInvoiceNo?.trim() || '-',
+    purchaseDate: params.purchaseDate,
+    supplierId: supplier.id,
+    supplierName: supplier.name,
+    targetLocation: newLocation,
+    paymentMethod: params.paymentMethod,
+    cashAccountId: isPaidNow && newCash ? newCash.id : null,
+    cashAccountName: isPaidNow && newCash ? newCash.name : 'Kredit (Utang Supplier / AP)',
+    paymentStatus: isPaidNow ? 'LUNAS' : 'BELUM_LUNAS',
+    subtotal: summary.subtotal,
+    otherCost: summary.otherCost,
+    grandTotal: summary.grandTotal,
+    paidAmount: isPaidNow ? summary.grandTotal : 0,
+    remainingDebt: isPaidNow ? 0 : summary.grandTotal,
+    notes: params.notes?.trim() || '',
+    items: newItems,
+  };
+
+  const gl = buildPurchaseJournalLines({
+    idPrefix: target.id,
+    subtotal: summary.subtotal,
+    otherCost: summary.otherCost,
+    grandTotal: summary.grandTotal,
+    supplierName: supplier.name,
+    paymentMethod: params.paymentMethod,
+    cashAccount: newCash ?? null,
+  });
+
+  const nextJournals = params.journalEntries
+    .filter((j) => !(j.referenceType === 'AP_PAYMENT' && j.referenceId === target.id))
+    .map((j) =>
+      j.referenceType === 'PURCHASE' && j.referenceId === target.id
+        ? {
+            ...j,
+            entryDate: params.purchaseDate,
+            description: `Pembelian [${newLocation}] ${target.invoiceNumber} dari ${supplier.name} (${updatedPurchase.paymentStatus})`,
+            totalDebit: gl.totalDebit,
+            totalCredit: gl.totalCredit,
+            lines: gl.lines,
+          }
+        : j
+    );
+
+  return {
+    ok: true,
+    message: `Faktur ${target.invoiceNumber} berhasil diperbarui & stok/utang/GL disinkronkan.`,
+    data: {
+      updatedPurchase,
+      purchases: params.purchases.map((p) => (p.id === target.id ? updatedPurchase : p)),
+      products: nextProducts,
+      cashAccounts: nextCashAccounts,
+      journalEntries: nextJournals,
+    },
+  };
+}
+

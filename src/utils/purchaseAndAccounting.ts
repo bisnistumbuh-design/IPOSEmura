@@ -6,6 +6,7 @@ import type {
   CustomerRecord,
   DepositAccount,
   DepositTopupRecord,
+  DepositTransferRecord,
   ExpenseCategoryType,
   ExpenseRecord,
   ExpiryWarningStatus,
@@ -612,6 +613,43 @@ export function buildDepositTopupJournalLines(params: {
   return finalizeJournalLines(params.idPrefix, raw);
 }
 
+export function buildDepositTransferJournalLines(params: {
+  idPrefix: string;
+  fromDepositLabel: string;
+  toDepositLabel: string;
+  amount: number;
+  adminFee: number;
+}) {
+  const amount = roundCurrency(Math.max(0, params.amount));
+  const adminFee = roundCurrency(Math.max(0, params.adminFee));
+  const totalFromOut = roundCurrency(amount + adminFee);
+
+  const raw: Array<Omit<JournalLineRecord, 'id'>> = [
+    {
+      accountCode: '1302',
+      accountName: `Saldo Deposit (${params.toDepositLabel})`,
+      debit: amount,
+      credit: 0,
+    },
+  ];
+  if (adminFee > 0) {
+    raw.push({
+      accountCode: '6105',
+      accountName: 'Beban Admin Transfer Saldo Digital',
+      debit: adminFee,
+      credit: 0,
+    });
+  }
+  raw.push({
+    accountCode: '1302',
+    accountName: `Saldo Deposit (${params.fromDepositLabel})`,
+    debit: 0,
+    credit: totalFromOut,
+  });
+
+  return finalizeJournalLines(params.idPrefix, raw);
+}
+
 export function buildInternalTransferJournalLines(params: {
   idPrefix: string;
   amount: number;
@@ -716,6 +754,7 @@ export function buildProfitLossReport(params: {
   sales: SalesTransactionRecord[];
   expenses: ExpenseRecord[];
   depositTopups: DepositTopupRecord[];
+  depositTransfers?: DepositTransferRecord[];
   purchases: PurchaseRecord[];
   rewardRedemptions: RewardRedemptionRecord[];
   stockAdjustments?: StockAdjustmentRecord[];
@@ -759,6 +798,10 @@ export function buildProfitLossReport(params: {
 
   for (const topup of params.depositTopups) {
     adminBankExpenses += topup.adminFee || 0;
+  }
+
+  for (const transfer of params.depositTransfers ?? []) {
+    adminBankExpenses += transfer.adminFee || 0;
   }
 
   const purchaseOtherCosts = params.purchases.reduce(
@@ -853,9 +896,15 @@ export function buildBalanceSheetReport(params: {
       .filter((e) => e.entryType === 'PRIVE')
       .reduce((sum, e) => sum + (Number(e.amount) || 0), 0)
   );
+  const recordedCapitalAdditions = roundCurrency(
+    params.expenses
+      .filter((e) => e.entryType === 'MODAL')
+      .reduce((sum, e) => sum + (Number(e.amount) || 0), 0)
+  );
   const retainedNetProfit = roundCurrency(params.profitLoss.netProfit);
   const totalEquity = roundCurrency(totalAssets - totalLiabilities);
   const capitalPaidIn = roundCurrency(totalEquity + priveDrawings - retainedNetProfit);
+  const openingCapital = roundCurrency(capitalPaidIn - recordedCapitalAdditions);
   const totalLiabilitiesAndEquity = roundCurrency(totalLiabilities + totalEquity);
 
   return {
@@ -870,6 +919,8 @@ export function buildBalanceSheetReport(params: {
     payableTotal,
     totalLiabilities,
     capitalPaidIn,
+    openingCapital,
+    recordedCapitalAdditions,
     priveDrawings,
     retainedNetProfit,
     totalEquity,
