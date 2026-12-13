@@ -11,6 +11,9 @@ export type ModuleId =
   | 'pos'
   | 'penjualan'
   | 'pembelian'
+  | 'mutasi'
+  | 'stok_opname'
+  | 'saldo_digital'
   | 'master'
   | 'akuntansi'
   | 'laporan'
@@ -322,6 +325,8 @@ export interface PurchaseRecord {
   items: PurchaseLineRecord[];
 }
 
+export type StockTransferStatus = 'DRAFT' | 'DIPROSES' | 'DIBATALKAN';
+
 export interface StockTransferItemRecord {
   id: string;
   productId: string;
@@ -340,14 +345,37 @@ export interface StockTransferRecord {
   transferDate: string;
   fromLocation: StockLocation;
   toLocation: StockLocation;
+  status?: StockTransferStatus;
+  idempotencyKey?: string;
   notes: string;
   createdBy: string;
   createdByUsername?: string;
   createdByRole?: EmuraRole;
   totalQty?: number;
   createdAt: string;
+  processedAt?: string;
+  processedBy?: string;
+  updatedAt?: string;
+  updatedBy?: string;
+  cancelledAt?: string;
+  cancelledBy?: string;
+  cancelReason?: string;
   items: StockTransferItemRecord[];
 }
+
+export type StockAdjustmentStatus =
+  | 'DRAFT'
+  | 'MENUNGGU_PERSETUJUAN'
+  | 'DISETUJUI'
+  | 'DITOLAK'
+  | 'DIPROSES'
+  | 'DIBATALKAN';
+
+export type OpnameItemCheckStatus =
+  | 'BELUM_DIPERIKSA'
+  | 'SESUAI'
+  | 'KELEBIHAN'
+  | 'KEKURANGAN';
 
 export interface StockAdjustmentItemRecord {
   id: string;
@@ -356,11 +384,13 @@ export interface StockAdjustmentItemRecord {
   itemName: string;
   location: StockLocation;
   systemQty: number;
-  actualQty: number;
+  actualQty: number | null;
   diffQty: number;
   unitCost: number;
   valueDelta: number;
   reason: string;
+  statusCheck?: OpnameItemCheckStatus;
+  snapshotUpdatedAt?: string;
 }
 
 export interface StockAdjustmentRecord {
@@ -368,6 +398,9 @@ export interface StockAdjustmentRecord {
   adjustmentNumber: string;
   adjustmentDate: string;
   location: StockLocation;
+  status?: StockAdjustmentStatus;
+  idempotencyKey?: string;
+  stockSnapshotAt?: string;
   notes: string;
   totalPlusQty: number;
   totalMinusQty: number;
@@ -376,6 +409,20 @@ export interface StockAdjustmentRecord {
   createdByUsername?: string;
   createdByRole?: EmuraRole;
   createdAt: string;
+  submittedAt?: string;
+  submittedBy?: string;
+  approvedAt?: string;
+  approvedBy?: string;
+  rejectedAt?: string;
+  rejectedBy?: string;
+  rejectedReason?: string;
+  processedAt?: string;
+  processedBy?: string;
+  updatedAt?: string;
+  updatedBy?: string;
+  cancelledAt?: string;
+  cancelledBy?: string;
+  cancelReason?: string;
   items: StockAdjustmentItemRecord[];
 }
 
@@ -582,14 +629,96 @@ export interface DailyRecapExpenseLine {
   amount: number;
 }
 
+export type DailyShiftCode = 'ALL' | 'PAGI' | 'SIANG' | 'MALAM';
+
+export type OperationalCheckStatus =
+  | 'BELUM_DIPERIKSA'
+  | 'SESUAI'
+  | 'KELEBIHAN'
+  | 'KEKURANGAN';
+
+export interface DailyDepositCheckRecord {
+  id: string;
+  recapDate: string;
+  shiftCode: DailyShiftCode;
+  cashierScope: string;
+  depositAccountId: string;
+  accountName: string;
+  systemOpeningBalance: number;
+  systemInAmount: number;
+  systemSoldAmount: number;
+  systemAdjustmentAmount: number;
+  systemClosingBalance: number;
+  actualBalance: number | null;
+  varianceAmount: number;
+  status: OperationalCheckStatus;
+  notes?: string;
+  checkedBy?: string;
+  checkedByName?: string;
+  updatedAt: string;
+}
+
+export interface DailyStockCheckRecord {
+  id: string;
+  recapDate: string;
+  shiftCode: DailyShiftCode;
+  cashierScope: string;
+  productId: string;
+  sku: string;
+  itemName: string;
+  unitName: string;
+  systemOpeningQty: number;
+  systemPurchasedQty: number;
+  systemSoldQty: number;
+  systemAdjustmentQty: number;
+  systemClosingQty: number;
+  actualQty: number | null;
+  varianceQty: number;
+  status: OperationalCheckStatus;
+  notes?: string;
+  approvedBy?: string;
+  approvedAt?: string;
+  checkedBy?: string;
+  checkedByName?: string;
+  updatedAt: string;
+}
+
+export interface DailyCashExpenseRecord {
+  id: string;
+  recapDate: string;
+  shiftCode: DailyShiftCode;
+  cashierId: string;
+  cashierName: string;
+  cashAccountId?: string | null;
+  description: string;
+  amount: number;
+  paymentMethod: 'TUNAI' | 'NON_TUNAI';
+  linkedExpenseId?: string | null;
+  idempotencyKey: string;
+  isDeleted: boolean;
+  deletedAt?: string;
+  deletedBy?: string;
+  deletedByName?: string;
+  deleteReason?: string;
+  createdBy: string;
+  createdByName: string;
+  createdAt: string;
+}
+
 export interface DailyCashierRecapRecord {
   id: string;
   recapNumber: string;
   recapDate: string;
+  shiftCode?: DailyShiftCode;
+  shiftStatus?: 'OPEN' | 'CLOSED';
   cashierId: string;
   cashierName: string;
   cashierUsername?: string;
   cashierRole?: EmuraRole;
+  openingDrawerCash?: number;
+  cashSalesTotal?: number;
+  otherCashMutation?: number;
+  actualDrawerChecked?: boolean;
   point1Total: number;
   point2Total: number;
   point3Total: number;
@@ -638,6 +767,9 @@ export interface EmuraBackupPayload {
     stockTransfers: StockTransferRecord[];
     stockAdjustments?: StockAdjustmentRecord[];
     dailyCashierRecaps?: DailyCashierRecapRecord[];
+    dailyDepositChecks?: DailyDepositCheckRecord[];
+    dailyStockChecks?: DailyStockCheckRecord[];
+    dailyCashExpenses?: DailyCashExpenseRecord[];
     expenses: ExpenseRecord[];
     depositTopups: DepositTopupRecord[];
     depositTransfers?: DepositTransferRecord[];

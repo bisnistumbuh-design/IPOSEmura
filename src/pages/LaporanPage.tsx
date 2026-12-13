@@ -22,12 +22,19 @@ import {
   buildCashLedgerReport,
   buildProfitLossReport,
   getExpiryStatus,
+  isProcessedStockAdjustment,
+  isProcessedStockTransfer,
   resolveProductLifecycleType,
   resolveProductStocks,
   summarizeStockTransfersByProduct,
 } from '../utils/purchaseAndAccounting';
 import { canDeletePosTransactions } from '../utils/rbac';
 import { downloadCsvFile, downloadXlsxFile, type SpreadsheetCell } from '../utils/reportExporter';
+import {
+  resolveOpnameItemStatusCheck,
+  resolveStockAdjustmentStatus,
+  resolveStockTransferStatus,
+} from '../utils/stockWorkflow';
 import { resolveSaleTransactionYmd } from '../utils/transactionReversal';
 
 type LaporanTab = 'kasir' | 'neraca' | 'labarugi' | 'bukukas' | 'utangpiutang' | 'stok';
@@ -339,14 +346,24 @@ export function LaporanPage() {
     [receivableCustomers]
   );
 
-  const transferSummaryByProduct = useMemo(
-    () => summarizeStockTransfersByProduct(stockTransfers),
+  const processedStockTransfers = useMemo(
+    () => stockTransfers.filter(isProcessedStockTransfer),
     [stockTransfers]
+  );
+
+  const processedStockAdjustments = useMemo(
+    () => stockAdjustments.filter(isProcessedStockAdjustment),
+    [stockAdjustments]
+  );
+
+  const transferSummaryByProduct = useMemo(
+    () => summarizeStockTransfersByProduct(processedStockTransfers),
+    [processedStockTransfers]
   );
 
   const totalMutatedUnits = useMemo(
     () =>
-      stockTransfers.reduce(
+      processedStockTransfers.reduce(
         (sum, tr) =>
           sum +
           (typeof tr.totalQty === 'number' && tr.totalQty > 0
@@ -354,7 +371,7 @@ export function LaporanPage() {
             : tr.items.reduce((s, it) => s + it.qty, 0)),
         0
       ),
-    [stockTransfers]
+    [processedStockTransfers]
   );
 
   const stockRows = useMemo(
@@ -652,6 +669,7 @@ export function LaporanPage() {
         'Waktu Mutasi (WIB)',
         'Tanggal Mutasi',
         'No. Mutasi',
+        'Status',
         'Total Unit',
         'Rincian Barang & Qty',
         'Akun Pelaksana',
@@ -659,6 +677,7 @@ export function LaporanPage() {
         'Catatan',
       ];
       const transferRows: SpreadsheetCell[][] = stockTransfers.map((tr) => {
+        const st = resolveStockTransferStatus(tr);
         const totalQty =
           typeof tr.totalQty === 'number' && tr.totalQty > 0
             ? tr.totalQty
@@ -670,6 +689,7 @@ export function LaporanPage() {
           formatJakartaDateTime(tr.createdAt),
           tr.transferDate,
           tr.transferNumber,
+          st,
           totalQty,
           detail,
           tr.createdBy,
@@ -683,6 +703,7 @@ export function LaporanPage() {
         'Tanggal Opname',
         'No. Opname',
         'Lokasi',
+        'Status',
         'Stok Lebih (+)',
         'Stok Minus (-)',
         'Dampak Nilai HPP (Rp)',
@@ -691,26 +712,38 @@ export function LaporanPage() {
         'Peran',
         'Catatan',
       ];
-      const opnameRows: SpreadsheetCell[][] = stockAdjustments.map((adj) => [
-        formatJakartaDateTime(adj.createdAt),
-        adj.adjustmentDate,
-        adj.adjustmentNumber,
-        adj.location,
-        adj.totalPlusQty,
-        adj.totalMinusQty,
-        adj.netValueDelta,
-        adj.items
-          .map(
-            (it) =>
-              `${it.sku} ${it.itemName} (${it.systemQty}->${it.actualQty} | ${
-                it.diffQty > 0 ? `+${it.diffQty}` : it.diffQty
-              })`
-          )
-          .join('; '),
-        adj.createdBy,
-        adj.createdByRole ?? '-',
-        adj.notes || '-',
-      ]);
+      const opnameRows: SpreadsheetCell[][] = stockAdjustments.map((adj) => {
+        const st = resolveStockAdjustmentStatus(adj);
+        return [
+          formatJakartaDateTime(adj.createdAt),
+          adj.adjustmentDate,
+          adj.adjustmentNumber,
+          adj.location,
+          st,
+          adj.totalPlusQty,
+          adj.totalMinusQty,
+          adj.netValueDelta,
+          adj.items
+            .map((it) => {
+              const checkStatus = it.statusCheck ?? resolveOpnameItemStatusCheck(it.systemQty, it.actualQty);
+              const actualLabel =
+                checkStatus === 'BELUM_DIPERIKSA' || it.actualQty === null
+                  ? 'Belum Diperiksa'
+                  : String(it.actualQty);
+              const diffLabel =
+                checkStatus === 'BELUM_DIPERIKSA' || it.actualQty === null
+                  ? 'N/A'
+                  : it.diffQty > 0
+                  ? `+${it.diffQty}`
+                  : String(it.diffQty);
+              return `${it.sku} ${it.itemName} (${it.systemQty}->${actualLabel} | ${diffLabel})`;
+            })
+            .join('; '),
+          adj.createdBy,
+          adj.createdByRole ?? '-',
+          adj.notes || '-',
+        ];
+      });
 
       const base = buildExportFilename('emura_laporan_stok_gudang_toko');
       if (format === 'csv') {
@@ -1953,7 +1986,7 @@ export function LaporanPage() {
                 {formatNumberId(totalMutatedUnits)} unit
               </div>
               <span className="mt-0.5 block text-[11px] text-slate-500">
-                {formatNumberId(stockTransfers.length)} dokumen mutasi
+                {formatNumberId(processedStockTransfers.length)} dokumen diproses ({formatNumberId(processedStockAdjustments.length)} opname)
               </span>
             </div>
             <div className="rounded-xl border border-slate-200 bg-white p-4">
@@ -2082,6 +2115,7 @@ export function LaporanPage() {
                     </tr>
                   ) : (
                     stockTransfers.map((tr) => {
+                      const trStatus = resolveStockTransferStatus(tr);
                       const docQty =
                         typeof tr.totalQty === 'number' && tr.totalQty > 0
                           ? tr.totalQty
@@ -2089,8 +2123,21 @@ export function LaporanPage() {
                       return (
                         <tr key={tr.id} className="align-top hover:bg-slate-50/60">
                           <td className="px-4 py-3 whitespace-nowrap">
-                            <div className="font-mono font-bold text-slate-900">
-                              {tr.transferNumber}
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="font-mono font-bold text-slate-900">
+                                {tr.transferNumber}
+                              </span>
+                              <span
+                                className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-bold ${
+                                  trStatus === 'DIPROSES'
+                                    ? 'bg-emerald-100 text-[#0B5B43]'
+                                    : trStatus === 'DIBATALKAN'
+                                    ? 'bg-rose-100 text-rose-700'
+                                    : 'bg-amber-100 text-amber-900'
+                                }`}
+                              >
+                                {trStatus}
+                              </span>
                             </div>
                             <div className="text-[11px] font-medium text-slate-600">
                               Tgl: {tr.transferDate}
@@ -2100,7 +2147,13 @@ export function LaporanPage() {
                             </div>
                           </td>
                           <td className="px-4 py-3 text-right whitespace-nowrap">
-                            <span className="inline-block rounded bg-emerald-100 px-2 py-0.5 font-mono font-bold text-[#0B5B43] tabular-nums">
+                            <span
+                              className={`inline-block rounded px-2 py-0.5 font-mono font-bold tabular-nums ${
+                                trStatus === 'DIPROSES'
+                                  ? 'bg-emerald-100 text-[#0B5B43]'
+                                  : 'bg-slate-100 text-slate-600'
+                              }`}
+                            >
                               {formatNumberId(docQty)} unit
                             </span>
                           </td>
@@ -2181,87 +2234,124 @@ export function LaporanPage() {
                       </td>
                     </tr>
                   ) : (
-                    stockAdjustments.map((adj) => (
-                      <tr key={adj.id} className="align-top hover:bg-slate-50/60">
-                        <td className="px-4 py-3 whitespace-nowrap">
-                          <div className="font-mono font-bold text-slate-900">
-                            {adj.adjustmentNumber}
-                          </div>
-                          <div className="text-[11px] font-medium text-slate-600">
-                            Tgl: {adj.adjustmentDate}
-                          </div>
-                          <div className="font-mono text-[10px] text-slate-500 tabular-nums">
-                            {formatJakartaDateTime(adj.createdAt)}
-                          </div>
-                        </td>
-                        <td className="px-4 py-3 whitespace-nowrap space-y-1">
-                          <div className="font-mono font-bold text-[#0B5B43]">
-                            {adj.location}
-                          </div>
-                          <div className="flex flex-wrap gap-1 font-mono text-[10px]">
-                            {adj.totalPlusQty > 0 && (
-                              <span className="rounded bg-emerald-100 px-1.5 py-0.5 font-bold text-[#0B5B43]">
-                                +{formatNumberId(adj.totalPlusQty)} Lebih
+                    stockAdjustments.map((adj) => {
+                      const adjStatus = resolveStockAdjustmentStatus(adj);
+                      return (
+                        <tr key={adj.id} className="align-top hover:bg-slate-50/60">
+                          <td className="px-4 py-3 whitespace-nowrap">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="font-mono font-bold text-slate-900">
+                                {adj.adjustmentNumber}
                               </span>
-                            )}
-                            {adj.totalMinusQty > 0 && (
-                              <span className="rounded bg-rose-100 px-1.5 py-0.5 font-bold text-rose-700">
-                                -{formatNumberId(adj.totalMinusQty)} Minus
+                              <span
+                                className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-bold ${
+                                  adjStatus === 'DIPROSES'
+                                    ? 'bg-emerald-100 text-[#0B5B43]'
+                                    : adjStatus === 'DIBATALKAN' || adjStatus === 'DITOLAK'
+                                    ? 'bg-rose-100 text-rose-700'
+                                    : adjStatus === 'DISETUJUI'
+                                    ? 'bg-teal-100 text-teal-800'
+                                    : 'bg-amber-100 text-amber-900'
+                                }`}
+                              >
+                                {adjStatus.replace(/_/g, ' ')}
                               </span>
-                            )}
-                          </div>
-                          {allowSensitiveFinance && (
-                            <div
-                              className={`font-mono text-[11px] font-bold tabular-nums ${
-                                adj.netValueDelta >= 0 ? 'text-[#0B5B43]' : 'text-rose-700'
-                              }`}
-                            >
-                              {adj.netValueDelta >= 0 ? '+' : ''}
-                              {formatRupiah(adj.netValueDelta)}
                             </div>
-                          )}
-                        </td>
-                        <td className="px-4 py-3 space-y-1">
-                          {adj.items.map((it) => (
-                            <div key={it.id}>
-                              <div className="font-medium text-slate-800">
-                                {it.sku} — {it.itemName}{' '}
-                                <span
-                                  className={`font-mono font-bold ${
-                                    it.diffQty > 0 ? 'text-[#0B5B43]' : 'text-rose-700'
-                                  }`}
-                                >
-                                  ({it.diffQty > 0 ? `+${formatNumberId(it.diffQty)}` : formatNumberId(it.diffQty)})
+                            <div className="text-[11px] font-medium text-slate-600">
+                              Tgl: {adj.adjustmentDate}
+                            </div>
+                            <div className="font-mono text-[10px] text-slate-500 tabular-nums">
+                              {formatJakartaDateTime(adj.createdAt)}
+                            </div>
+                          </td>
+                          <td className="px-4 py-3 whitespace-nowrap space-y-1">
+                            <div className="font-mono font-bold text-[#0B5B43]">
+                              {adj.location}
+                            </div>
+                            <div className="flex flex-wrap gap-1 font-mono text-[10px]">
+                              {adj.totalPlusQty > 0 && (
+                                <span className="rounded bg-emerald-100 px-1.5 py-0.5 font-bold text-[#0B5B43]">
+                                  +{formatNumberId(adj.totalPlusQty)} Lebih
                                 </span>
-                              </div>
-                              <div className="font-mono text-[10px] text-slate-500 tabular-nums">
-                                Sistem: {formatNumberId(it.systemQty)} → Fisik:{' '}
-                                {formatNumberId(it.actualQty)}
-                                {it.reason ? ` · ${it.reason}` : ''}
-                              </div>
+                              )}
+                              {adj.totalMinusQty > 0 && (
+                                <span className="rounded bg-rose-100 px-1.5 py-0.5 font-bold text-rose-700">
+                                  -{formatNumberId(adj.totalMinusQty)} Minus
+                                </span>
+                              )}
                             </div>
-                          ))}
-                        </td>
-                        <td className="px-4 py-3 text-slate-700">
-                          <div className="font-semibold text-slate-900">
-                            {adj.createdBy}
-                            {adj.createdByRole ? (
-                              <span className="ml-1.5 rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-slate-700">
-                                {adj.createdByRole}
-                              </span>
-                            ) : null}
-                          </div>
-                          {adj.createdByUsername && (
-                            <div className="font-mono text-[10px] text-slate-500">
-                              @{adj.createdByUsername}
+                            {allowSensitiveFinance && (
+                              <div
+                                className={`font-mono text-[11px] font-bold tabular-nums ${
+                                  adj.netValueDelta >= 0 ? 'text-[#0B5B43]' : 'text-rose-700'
+                                }`}
+                              >
+                                {adj.netValueDelta >= 0 ? '+' : ''}
+                                {formatRupiah(adj.netValueDelta)}
+                              </div>
+                            )}
+                          </td>
+                          <td className="px-4 py-3 space-y-1">
+                            {adj.items.map((it) => {
+                              const checkStatus = it.statusCheck ?? resolveOpnameItemStatusCheck(it.systemQty, it.actualQty);
+                              const unchecked =
+                                checkStatus === 'BELUM_DIPERIKSA' || it.actualQty === null;
+                              return (
+                                <div key={it.id}>
+                                  <div className="font-medium text-slate-800">
+                                    {it.sku} — {it.itemName}{' '}
+                                    {unchecked ? (
+                                      <span className="font-mono text-[11px] text-slate-500">
+                                        (Belum Diperiksa)
+                                      </span>
+                                    ) : (
+                                      <span
+                                        className={`font-mono font-bold ${
+                                          it.diffQty > 0
+                                            ? 'text-[#0B5B43]'
+                                            : it.diffQty < 0
+                                            ? 'text-rose-700'
+                                            : 'text-slate-600'
+                                        }`}
+                                      >
+                                        (
+                                        {it.diffQty > 0
+                                          ? `+${formatNumberId(it.diffQty)}`
+                                          : formatNumberId(it.diffQty)}
+                                        )
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div className="font-mono text-[10px] text-slate-500 tabular-nums">
+                                    Sistem: {formatNumberId(it.systemQty)} → Fisik:{' '}
+                                    {unchecked ? 'Belum Diperiksa' : formatNumberId(it.actualQty!)}
+                                    {it.reason ? ` · ${it.reason}` : ''}
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </td>
+                          <td className="px-4 py-3 text-slate-700">
+                            <div className="font-semibold text-slate-900">
+                              {adj.createdBy}
+                              {adj.createdByRole ? (
+                                <span className="ml-1.5 rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-slate-700">
+                                  {adj.createdByRole}
+                                </span>
+                              ) : null}
                             </div>
-                          )}
-                          <div className="mt-0.5 text-[11px] text-slate-500">
-                            {adj.notes || '-'}
-                          </div>
-                        </td>
-                      </tr>
-                    ))
+                            {adj.createdByUsername && (
+                              <div className="font-mono text-[10px] text-slate-500">
+                                @{adj.createdByUsername}
+                              </div>
+                            )}
+                            <div className="mt-0.5 text-[11px] text-slate-500">
+                              {adj.notes || '-'}
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })
                   )}
                 </tbody>
               </table>

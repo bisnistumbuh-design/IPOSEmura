@@ -171,6 +171,36 @@ export function parseAndValidateBackupJson(
       };
     }
 
+    if (
+      parsed.data.dailyDepositChecks !== undefined &&
+      !Array.isArray(parsed.data.dailyDepositChecks)
+    ) {
+      return {
+        ok: false,
+        message: 'Bagian "dailyDepositChecks" pada file backup tidak valid.',
+      };
+    }
+
+    if (
+      parsed.data.dailyStockChecks !== undefined &&
+      !Array.isArray(parsed.data.dailyStockChecks)
+    ) {
+      return {
+        ok: false,
+        message: 'Bagian "dailyStockChecks" pada file backup tidak valid.',
+      };
+    }
+
+    if (
+      parsed.data.dailyCashExpenses !== undefined &&
+      !Array.isArray(parsed.data.dailyCashExpenses)
+    ) {
+      return {
+        ok: false,
+        message: 'Bagian "dailyCashExpenses" pada file backup tidak valid.',
+      };
+    }
+
     const expectedChecksum = computeBackupChecksum(parsed.data as EmuraBackupPayload['data']);
     if (parsed.checksum && parsed.checksum !== expectedChecksum) {
       return {

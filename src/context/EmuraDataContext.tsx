@@ -14,10 +14,14 @@ import type {
   CustomerLevel,
   CustomerPaymentRecord,
   CustomerRecord,
+  DailyCashExpenseRecord,
   DailyCashierRecapRecord,
+  DailyDepositCheckRecord,
   DailyRecapDepositLine,
   DailyRecapExpenseLine,
   DailyRecapPhysicalKindLine,
+  DailyShiftCode,
+  DailyStockCheckRecord,
   DepositAccount,
   DepositTopupRecord,
   DepositTransferRecord,
@@ -30,6 +34,8 @@ import type {
   JournalEntryRecord,
   JournalLineRecord,
   ModuleId,
+  OperationalCheckStatus,
+  OpnameItemCheckStatus,
   ProductCategoryRecord,
   ProductItem,
   ProductKindRecord,
@@ -50,14 +56,22 @@ import type {
   SalesTransactionRecord,
   StockAdjustmentItemRecord,
   StockAdjustmentRecord,
+  StockAdjustmentStatus,
   StockLocation,
   StockTransferItemRecord,
   StockTransferRecord,
+  StockTransferStatus,
   SupplierRecord,
   UserPermissionOverride,
 } from '../types/emura';
 import { buildBackupPayload } from '../utils/backupSerializer';
-import { evaluateDailyCashierVariance, toJakartaYmd } from '../utils/dailyRecapCalculator';
+import {
+  type DailyOperationalServerMovements,
+  type DepositBalanceAuditDelta,
+  evaluateDailyCashierVariance,
+  roundQty,
+  toJakartaYmd,
+} from '../utils/dailyRecapCalculator';
 import { formatRupiah } from '../utils/formatters';
 import {
   calculateCartSummary,
@@ -73,8 +87,6 @@ import {
   searchPosProductsPaged,
 } from '../utils/posCalculator';
 import {
-  aggregateAndValidateStockAdjustments,
-  aggregateStockTransferItems,
   buildApPaymentJournalLines,
   buildCustomerPaymentJournalLines,
   buildDepositTopupJournalLines,
@@ -84,7 +96,6 @@ import {
   buildPosSaleJournalLines,
   buildPurchaseJournalLines,
   buildRewardRedemptionJournalLines,
-  buildStockAdjustmentJournalLines,
   calculatePurchaseSummary,
   computeWarrantyUntil,
   findCanonicalCategory,
@@ -96,18 +107,31 @@ import {
   validatePhysicalStoreStockAvailability,
 } from '../utils/purchaseAndAccounting';
 import {
+  canApproveStockOpname,
   canBackdatePosSale,
+  canCancelProcessedStockOpname,
   canDeletePosTransactions,
   canDeleteSalesFromList,
   canManageAppUsers,
   canManageCatalogAndSuppliers,
   canManageCustomersAndDiscounts,
   canManageFinanceAccounts,
-  canManageStockTransfer,
+  canProcessStockOpname,
   canResetMasterData,
   resolveEffectiveModuleAccess,
   resolveEffectiveSensitiveFinance,
 } from '../utils/rbac';
+import {
+  cancelStockAdjustmentLocal,
+  cancelStockTransferLocal,
+  processStockAdjustmentLocal,
+  processStockTransferLocal,
+  resolveOpnameItemStatusCheck,
+  resolveStockAdjustmentStatus,
+  saveOrUpdateMutasiDraftLocal,
+  saveOrUpdateOpnameDraftLocal,
+  updateStockTransferLocal,
+} from '../utils/stockWorkflow';
 import {
   cancelPurchaseApPaymentRecord,
   deleteDepositTransferRecord,
@@ -303,9 +327,11 @@ export interface PurchaseResult extends MutationResult {
 }
 
 export interface StockTransferInput {
+  transferId?: string | null;
   transferDate: string;
   notes?: string;
   items: Array<{ productId: string; qty: number }>;
+  idempotencyKey?: string;
 }
 
 export interface CustomExpenseCategoryInput {
@@ -367,13 +393,16 @@ export interface ExpenseInput {
 }
 
 export interface StockAdjustmentInput {
+  adjustmentId?: string | null;
   adjustmentDate: string;
   location: StockLocation;
   notes?: string;
+  idempotencyKey?: string;
   items: Array<{
     productId: string;
-    actualQty: number;
+    actualQty: number | null;
     reason?: string;
+    expectedSystemQty?: number;
   }>;
 }
 
@@ -394,6 +423,63 @@ export interface DailyCashierRecapResult extends MutationResult {
   recap?: DailyCashierRecapRecord;
 }
 
+export interface SaveDailyDepositCheckInput {
+  recapDate: string;
+  shiftCode: DailyShiftCode;
+  cashierScope: string;
+  depositAccountId: string;
+  systemOpeningBalance: number;
+  systemInAmount: number;
+  systemSoldAmount: number;
+  systemAdjustmentAmount: number;
+  systemClosingBalance: number;
+  actualBalance: number | null;
+  notes?: string;
+}
+
+export interface SaveDailyStockCheckInput {
+  recapDate: string;
+  shiftCode: DailyShiftCode;
+  cashierScope: string;
+  productId: string;
+  systemOpeningQty: number;
+  systemPurchasedQty: number;
+  systemSoldQty: number;
+  systemAdjustmentQty: number;
+  systemClosingQty: number;
+  actualQty: number | null;
+  notes?: string;
+}
+
+export interface AddDailyCashExpenseInput {
+  recapDate: string;
+  shiftCode: DailyShiftCode;
+  cashierId?: string;
+  description: string;
+  amount: number;
+  idempotencyKey?: string;
+  paymentMethod?: 'TUNAI' | 'NON_TUNAI';
+}
+
+export interface SubmitDailyOperationalRecapInput {
+  recapDate: string;
+  shiftCode: DailyShiftCode;
+  cashierId?: string;
+  openingDrawerCash: number;
+  cashSalesTotal: number;
+  expensesTotal: number;
+  otherCashMutation: number;
+  drawerCashAmount: number | null;
+  closeShift?: boolean;
+  notes?: string;
+  point1Total: number;
+  point1Details: DailyRecapDepositLine[];
+  point2Details: DailyRecapPhysicalKindLine[];
+  point3Details: DailyRecapExpenseLine[];
+  depositChecksSnapshot?: DailyDepositCheckRecord[];
+  stockChecksSnapshot?: DailyStockCheckRecord[];
+}
+
 interface EmuraDataContextValue {
   productKinds: ProductKindRecord[];
   productCategories: ProductCategoryRecord[];
@@ -412,6 +498,10 @@ interface EmuraDataContextValue {
   stockTransfers: StockTransferRecord[];
   stockAdjustments: StockAdjustmentRecord[];
   dailyCashierRecaps: DailyCashierRecapRecord[];
+  dailyDepositChecks: DailyDepositCheckRecord[];
+  dailyStockChecks: DailyStockCheckRecord[];
+  dailyCashExpenses: DailyCashExpenseRecord[];
+  depositBalanceAuditDeltas: DepositBalanceAuditDelta[];
   customExpenseCategories: CustomExpenseCategory[];
   customerPayments: CustomerPaymentRecord[];
   rewardRedemptions: RewardRedemptionRecord[];
@@ -494,8 +584,50 @@ interface EmuraDataContextValue {
   updatePurchase: (purchaseId: string, input: PurchaseInput) => Promise<PurchaseResult>;
   deletePurchase: (purchaseId: string) => Promise<MutationResult>;
   submitStockTransfer: (input: StockTransferInput) => Promise<MutationResult>;
+  saveStockTransferDraft: (input: StockTransferInput) => Promise<MutationResult>;
+  processStockTransfer: (input: {
+    transferId?: string | null;
+    transferDate?: string;
+    notes?: string;
+    items?: Array<{ productId: string; qty: number }>;
+    idempotencyKey?: string;
+  }) => Promise<MutationResult>;
+  updateStockTransfer: (transferId: string, input: StockTransferInput) => Promise<MutationResult>;
+  cancelStockTransfer: (transferId: string, reason?: string) => Promise<MutationResult>;
   submitStockAdjustment: (input: StockAdjustmentInput) => Promise<MutationResult>;
+  saveStockAdjustmentDraft: (input: StockAdjustmentInput) => Promise<MutationResult>;
+  submitStockAdjustmentApproval: (adjustmentId: string) => Promise<MutationResult>;
+  reviewStockAdjustment: (
+    adjustmentId: string,
+    decision: 'DISETUJUI' | 'DITOLAK',
+    reason?: string
+  ) => Promise<MutationResult>;
+  resyncStockAdjustmentSnapshot: (adjustmentId: string) => Promise<MutationResult>;
+  processStockAdjustment: (input: {
+    adjustmentId?: string | null;
+    adjustmentDate?: string;
+    location?: StockLocation;
+    notes?: string;
+    items?: Array<{
+      productId: string;
+      actualQty: number | null;
+      reason?: string;
+      expectedSystemQty?: number;
+    }>;
+    idempotencyKey?: string;
+  }) => Promise<MutationResult>;
+  cancelStockAdjustment: (adjustmentId: string, reason?: string) => Promise<MutationResult>;
   submitDailyCashierRecap: (input: DailyCashierRecapInput) => Promise<DailyCashierRecapResult>;
+  fetchDailyOperationalMovements: (
+    recapDate: string
+  ) => Promise<DailyOperationalServerMovements | null>;
+  saveDailyDepositCheck: (input: SaveDailyDepositCheckInput) => Promise<MutationResult>;
+  saveDailyStockCheck: (input: SaveDailyStockCheckInput) => Promise<MutationResult>;
+  addDailyCashExpense: (input: AddDailyCashExpenseInput) => Promise<MutationResult>;
+  cancelDailyCashExpense: (expenseId: string, reason?: string) => Promise<MutationResult>;
+  submitDailyOperationalRecap: (
+    input: SubmitDailyOperationalRecapInput
+  ) => Promise<DailyCashierRecapResult>;
   payPurchaseDebt: (purchaseId: string, cashAccountId: string) => Promise<MutationResult>;
   cancelPurchaseApPayment: (purchaseId: string) => Promise<MutationResult>;
   updatePurchaseApPayment: (
@@ -585,6 +717,12 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
   const [stockTransfers, setStockTransfers] = useState<StockTransferRecord[]>([]);
   const [stockAdjustments, setStockAdjustments] = useState<StockAdjustmentRecord[]>([]);
   const [dailyCashierRecaps, setDailyCashierRecaps] = useState<DailyCashierRecapRecord[]>([]);
+  const [dailyDepositChecks, setDailyDepositChecks] = useState<DailyDepositCheckRecord[]>([]);
+  const [dailyStockChecks, setDailyStockChecks] = useState<DailyStockCheckRecord[]>([]);
+  const [dailyCashExpenses, setDailyCashExpenses] = useState<DailyCashExpenseRecord[]>([]);
+  const [depositBalanceAuditDeltas, setDepositBalanceAuditDeltas] = useState<
+    DepositBalanceAuditDelta[]
+  >([]);
   const [customExpenseCategories, setCustomExpenseCategories] = useState<CustomExpenseCategory[]>(() =>
     isSupabaseConfigured ? [] : DEMO_CUSTOM_EXPENSE_CATEGORIES
   );
@@ -598,7 +736,7 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
   const [isLoading, setIsLoading] = useState(false);
   const [syncNotice, setSyncNotice] = useState<string | null>(null);
   const [schemaVersion, setSchemaVersion] = useState<string | null>(() =>
-    isDemoMode ? '0020' : null
+    isDemoMode ? '0022' : null
   );
   const [isResetV2Ready, setIsResetV2Ready] = useState<boolean>(() => isDemoMode);
   const productMetaRef = React.useRef<{
@@ -853,7 +991,7 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
     if (!user) return;
     if (isDemoMode || !isSupabaseConfigured || !supabaseClient) {
       setSyncNotice(null);
-      setSchemaVersion('0020');
+      setSchemaVersion('0022');
       setIsResetV2Ready(true);
       return;
     }
@@ -862,6 +1000,27 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
     setSyncNotice(null);
 
     try {
+      const fetchAllProductsPaged = async () => {
+        const pageSize = 500;
+        const rows: Array<Record<string, any>> = [];
+        let offset = 0;
+        while (offset < 25000) {
+          const { data, error } = await supabaseClient!
+            .from('products')
+            .select('*')
+            .order('created_at', { ascending: false })
+            .range(offset, offset + pageSize - 1);
+          if (error) {
+            return { data: rows.length > 0 ? rows : null, error };
+          }
+          if (!data || data.length === 0) break;
+          rows.push(...data);
+          if (data.length < pageSize) break;
+          offset += pageSize;
+        }
+        return { data: rows, error: null };
+      };
+
       const [
         prodRes,
         catRes,
@@ -875,6 +1034,7 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
         salesRes,
         saleItemsRes,
         auditRes,
+        depAdjustAuditRes,
         purchRes,
         purchItemsRes,
         journalRes,
@@ -892,10 +1052,13 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
         adjRes,
         adjItemsRes,
         recapRes,
+        depChecksRes,
+        stockChecksRes,
+        cashExpRes,
         depTransferRes,
         schemaProbeRes,
       ] = await Promise.all([
-        supabaseClient.from('products').select('*').order('created_at', { ascending: false }),
+        fetchAllProductsPaged(),
         supabaseClient.from('categories').select('*').order('code'),
         supabaseClient.from('brands').select('id, code, name'),
         supabaseClient.from('units').select('id, code, name'),
@@ -907,6 +1070,12 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
         supabaseClient.from('sales').select('*').order('created_at', { ascending: false }),
         supabaseClient.from('sale_items').select('*').order('created_at', { ascending: true }),
         supabaseClient.from('audit_events').select('*').order('created_at', { ascending: false }).limit(25),
+        supabaseClient
+          .from('audit_events')
+          .select('entity_id, created_at, after_data')
+          .eq('action', 'ADJUST_DEPOSIT_BALANCE')
+          .eq('entity_name', 'deposit_accounts')
+          .order('created_at', { ascending: false }),
         supabaseClient.from('purchases').select('*').order('created_at', { ascending: false }),
         supabaseClient.from('purchase_items').select('*').order('created_at', { ascending: true }),
         supabaseClient.from('journal_entries').select('*').order('created_at', { ascending: false }),
@@ -928,6 +1097,18 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
           .select('*')
           .order('recap_date', { ascending: false })
           .order('created_at', { ascending: false }),
+        supabaseClient
+          .from('daily_deposit_checks')
+          .select('*')
+          .order('updated_at', { ascending: false }),
+        supabaseClient
+          .from('daily_stock_checks')
+          .select('*')
+          .order('updated_at', { ascending: false }),
+        supabaseClient
+          .from('daily_cash_expenses')
+          .select('*')
+          .order('created_at', { ascending: false }),
         supabaseClient.from('deposit_transfers').select('*').order('created_at', { ascending: false }),
         supabaseClient.rpc('emura_get_schema_version'),
       ]);
@@ -939,10 +1120,19 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
           ? (schemaProbeRes.data as Record<string, unknown>)
           : null;
       const detectedSchemaVersion = schemaData?.version ? String(schemaData.version) : null;
+      const detectedVersionNum = Number(detectedSchemaVersion ?? '0') || 0;
       const detectedResetV2Ready = Boolean(schemaData?.reset_v2_ready);
       const detected0019Ready =
-        Boolean(schemaData?.expense_vcat_fixed) && Boolean(schemaData?.deposit_transfer_ready);
-      const detected0020Ready = Boolean(schemaData?.edit_delete_accounting_ready);
+        detectedVersionNum >= 19 ||
+        (Boolean(schemaData?.expense_vcat_fixed) && Boolean(schemaData?.deposit_transfer_ready));
+      const detected0020Ready =
+        detectedVersionNum >= 20 ||
+        Boolean(schemaData?.edit_delete_accounting_ready) ||
+        Boolean(schemaData?.edit_delete_integrated_ready);
+      const detected0021Ready =
+        detectedVersionNum >= 21 || Boolean(schemaData?.daily_operational_report_ready);
+      const detected0022Ready =
+        detectedVersionNum >= 22 || Boolean(schemaData?.mutasi_opname_separated_ready);
       setSchemaVersion(detectedSchemaVersion);
       setIsResetV2Ready(detectedResetV2Ready);
 
@@ -1280,25 +1470,34 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
         promoRes.error ||
         adjRes.error ||
         recapRes.error ||
+        depChecksRes.error ||
+        stockChecksRes.error ||
+        cashExpRes.error ||
         depTransferRes.error ||
         !detectedResetV2Ready ||
         !detected0019Ready ||
-        !detected0020Ready
+        !detected0020Ready ||
+        !detected0021Ready ||
+        !detected0022Ready
       ) {
         setSyncNotice(
           recapRes.error
-            ? 'Fitur Rekap Pendapatan Harian & Laporan Kekurangan Kasir belum dimigrasi di Supabase. Jalankan SQL Migrasi 0015_daily_cashier_recaps.sql di Pengaturan.'
+            ? 'Fitur Rekap Pendapatan Harian & Laporan Kekurangan Kasir belum dimigrasi di Supabase. Jalankan SQL Migrasi 0022 di Pengaturan.'
             : adjRes.error
-              ? 'Fitur Penyesuaian Stok (Stok Opname) belum dimigrasi di Supabase. Jalankan SQL Migrasi 0014_stock_opname_and_bulk_import_fixes.sql di Pengaturan.'
+              ? 'Fitur Penyesuaian Stok (Stok Opname) belum dimigrasi di Supabase. Jalankan SQL Migrasi 0022 di Pengaturan.'
               : kindRes.error || promoRes.error
                 ? 'Sebagian fitur terbaru (Jenis Produk Custom & Kode Diskon Promo) belum dimigrasi. Jalankan SQL Migrasi 0010_custom_jenis_deposit_pos_and_promo_codes.sql di Pengaturan.'
                 : !detectedResetV2Ready
-                  ? 'Pengaman HAPUS TRANSAKSI v2 & Koreksi Saldo Deposit belum dimigrasi di Supabase. Jalankan SQL Migrasi 0020 di Pengaturan → SQL Migrasi.'
+                  ? 'Pengaman HAPUS TRANSAKSI v2 & Koreksi Saldo Deposit belum dimigrasi di Supabase. Jalankan SQL Migrasi 0022 di Pengaturan → SQL Migrasi.'
                   : depTransferRes.error || !detected0019Ready
-                    ? 'Perbaikan Setoran Modal & Transfer Antar Saldo Digital belum dimigrasi di Supabase. Jalankan SQL Migrasi 0020 di Pengaturan → SQL Migrasi.'
+                    ? 'Perbaikan Setoran Modal & Transfer Antar Saldo Digital belum dimigrasi di Supabase. Jalankan SQL Migrasi 0022 di Pengaturan → SQL Migrasi.'
                     : !detected0020Ready
-                      ? 'Fitur Edit & Hapus Mutasi Internal, Biaya & Modal, serta Utang Supplier belum dimigrasi di Supabase. Jalankan SQL Migrasi 0020 di Pengaturan → SQL Migrasi.'
-                      : 'Sebagian tabel/RPC terbaru belum dimigrasi di Supabase. Jalankan migrasi SQL terbaru melalui tab SQL Migrasi di Pengaturan.'
+                      ? 'Fitur Edit & Hapus Mutasi Internal, Biaya & Modal, serta Utang Supplier belum dimigrasi di Supabase. Jalankan SQL Migrasi 0022 di Pengaturan → SQL Migrasi.'
+                      : depChecksRes.error || stockChecksRes.error || cashExpRes.error || !detected0021Ready
+                        ? 'Fitur Laporan Pendapatan Harian (Cek Saldo Digital, Stok Aktual & Biaya Laci Shift) belum dimigrasi di Supabase. Jalankan SQL Migrasi 0022 di Pengaturan → SQL Migrasi.'
+                        : !detected0022Ready
+                          ? 'Pemisahan Menu Mutasi Stok & Stok Opname (Workflow Draft, Approval & Batal Aman) belum dimigrasi di Supabase. Jalankan SQL Migrasi 0022_separate_mutasi_stok_and_opname_workflow.sql di Pengaturan → SQL Migrasi.'
+                          : 'Sebagian tabel/RPC terbaru belum dimigrasi di Supabase. Jalankan migrasi SQL terbaru melalui tab SQL Migrasi di Pengaturan.'
         );
       }
 
@@ -1497,6 +1696,8 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
               transferDate: tr.transfer_date ?? String(tr.created_at).slice(0, 10),
               fromLocation: (tr.from_location ?? 'GUDANG') as StockLocation,
               toLocation: (tr.to_location ?? 'TOKO') as StockLocation,
+              status: (tr.status ? String(tr.status) : 'DIPROSES') as StockTransferStatus,
+              idempotencyKey: tr.idempotency_key ? String(tr.idempotency_key) : undefined,
               notes: tr.notes ?? '',
               createdBy: tr.created_by_name ? String(tr.created_by_name) : fallbackActorName,
               createdByUsername: tr.created_by_username
@@ -1509,6 +1710,13 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
                 | undefined,
               totalQty: Math.round(totalQtyComputed * 1000) / 1000,
               createdAt: tr.created_at,
+              processedAt: tr.processed_at ? String(tr.processed_at) : undefined,
+              processedBy: tr.processed_by_name ? String(tr.processed_by_name) : undefined,
+              updatedAt: tr.updated_at ? String(tr.updated_at) : undefined,
+              updatedBy: tr.updated_by_name ? String(tr.updated_by_name) : undefined,
+              cancelledAt: tr.cancelled_at ? String(tr.cancelled_at) : undefined,
+              cancelledBy: tr.cancelled_by_name ? String(tr.cancelled_by_name) : undefined,
+              cancelReason: tr.cancel_reason ? String(tr.cancel_reason) : undefined,
               items,
             };
           })
@@ -1518,18 +1726,25 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
       if (!adjRes.error && adjRes.data) {
         const itemsByAdjId = new Map<string, StockAdjustmentItemRecord[]>();
         for (const ai of adjItemsRes.data ?? []) {
+          const parsedActual =
+            ai.actual_qty === null || ai.actual_qty === undefined ? null : Number(ai.actual_qty);
+          const sysQty = Number(ai.system_qty ?? 0);
           const item: StockAdjustmentItemRecord = {
             id: String(ai.id),
             productId: String(ai.product_id),
             sku: String(ai.sku),
             itemName: String(ai.item_name),
             location: (ai.location ?? 'TOKO') as StockLocation,
-            systemQty: Number(ai.system_qty ?? 0),
-            actualQty: Number(ai.actual_qty ?? 0),
+            systemQty: sysQty,
+            actualQty: parsedActual,
             diffQty: Number(ai.diff_qty ?? 0),
             unitCost: Number(ai.unit_cost ?? 0),
             valueDelta: Number(ai.value_delta ?? 0),
             reason: ai.reason ? String(ai.reason) : '',
+            statusCheck: (ai.status_check
+              ? String(ai.status_check)
+              : resolveOpnameItemStatusCheck(sysQty, parsedActual)) as OpnameItemCheckStatus,
+            snapshotUpdatedAt: ai.snapshot_updated_at ? String(ai.snapshot_updated_at) : undefined,
           };
           const arr = itemsByAdjId.get(ai.adjustment_id) ?? [];
           arr.push(item);
@@ -1546,6 +1761,9 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
               adjustmentNumber: String(adj.adjustment_number),
               adjustmentDate: adj.adjustment_date ?? String(adj.created_at).slice(0, 10),
               location: (adj.location ?? 'TOKO') as StockLocation,
+              status: (adj.status ? String(adj.status) : 'DIPROSES') as StockAdjustmentStatus,
+              idempotencyKey: adj.idempotency_key ? String(adj.idempotency_key) : undefined,
+              stockSnapshotAt: adj.stock_snapshot_at ? String(adj.stock_snapshot_at) : undefined,
               notes: adj.notes ? String(adj.notes) : '',
               totalPlusQty: Number(adj.total_plus_qty ?? 0),
               totalMinusQty: Number(adj.total_minus_qty ?? 0),
@@ -1560,6 +1778,20 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
                 | EmuraRole
                 | undefined,
               createdAt: String(adj.created_at),
+              submittedAt: adj.submitted_at ? String(adj.submitted_at) : undefined,
+              submittedBy: adj.submitted_by_name ? String(adj.submitted_by_name) : undefined,
+              approvedAt: adj.approved_at ? String(adj.approved_at) : undefined,
+              approvedBy: adj.approved_by_name ? String(adj.approved_by_name) : undefined,
+              rejectedAt: adj.rejected_at ? String(adj.rejected_at) : undefined,
+              rejectedBy: adj.rejected_by_name ? String(adj.rejected_by_name) : undefined,
+              rejectedReason: adj.rejected_reason ? String(adj.rejected_reason) : undefined,
+              processedAt: adj.processed_at ? String(adj.processed_at) : undefined,
+              processedBy: adj.processed_by_name ? String(adj.processed_by_name) : undefined,
+              updatedAt: adj.updated_at ? String(adj.updated_at) : undefined,
+              updatedBy: adj.updated_by_name ? String(adj.updated_by_name) : undefined,
+              cancelledAt: adj.cancelled_at ? String(adj.cancelled_at) : undefined,
+              cancelledBy: adj.cancelled_by_name ? String(adj.cancelled_by_name) : undefined,
+              cancelReason: adj.cancel_reason ? String(adj.cancel_reason) : undefined,
               items,
             };
           })
@@ -1756,10 +1988,26 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
             id: String(rc.id),
             recapNumber: String(rc.recap_number),
             recapDate: rc.recap_date ? String(rc.recap_date) : String(rc.created_at).slice(0, 10),
+            shiftCode: rc.shift_code ? (String(rc.shift_code) as DailyShiftCode) : 'ALL',
+            shiftStatus: rc.shift_status === 'CLOSED' ? 'CLOSED' : 'OPEN',
             cashierId: String(rc.cashier_id),
             cashierName: String(rc.cashier_name ?? 'Kasir'),
             cashierUsername: rc.cashier_username ? String(rc.cashier_username) : undefined,
             cashierRole: rc.cashier_role ? (String(rc.cashier_role) as EmuraRole) : undefined,
+            openingDrawerCash:
+              rc.opening_drawer_cash !== null && rc.opening_drawer_cash !== undefined
+                ? Number(rc.opening_drawer_cash)
+                : 0,
+            cashSalesTotal:
+              rc.cash_sales_total !== null && rc.cash_sales_total !== undefined
+                ? Number(rc.cash_sales_total)
+                : 0,
+            otherCashMutation:
+              rc.other_cash_mutation !== null && rc.other_cash_mutation !== undefined
+                ? Number(rc.other_cash_mutation)
+                : 0,
+            actualDrawerChecked:
+              typeof rc.actual_drawer_checked === 'boolean' ? rc.actual_drawer_checked : true,
             point1Total: Number(rc.point1_total ?? 0),
             point2Total: Number(rc.point2_total ?? 0),
             point3Total: Number(rc.point3_total ?? 0),
@@ -1774,6 +2022,109 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
             createdBy: userMap.get(rc.created_by)?.fullName ?? String(rc.cashier_name ?? 'Kasir'),
             createdAt: String(rc.created_at),
           }))
+        );
+      }
+
+      if (!depChecksRes.error && depChecksRes.data) {
+        setDailyDepositChecks(
+          depChecksRes.data.map((dc) => ({
+            id: String(dc.id),
+            recapDate: dc.recap_date ? String(dc.recap_date) : String(dc.created_at).slice(0, 10),
+            shiftCode: (dc.shift_code ? String(dc.shift_code) : 'ALL') as DailyShiftCode,
+            cashierScope: String(dc.cashier_scope ?? 'ALL'),
+            depositAccountId: String(dc.deposit_account_id),
+            accountName: String(dc.account_name ?? ''),
+            systemOpeningBalance: Number(dc.system_opening_balance ?? 0),
+            systemInAmount: Number(dc.system_in_amount ?? 0),
+            systemSoldAmount: Number(dc.system_sold_amount ?? 0),
+            systemAdjustmentAmount: Number(dc.system_adjustment_amount ?? 0),
+            systemClosingBalance: Number(dc.system_closing_balance ?? 0),
+            actualBalance:
+              dc.actual_balance !== null && dc.actual_balance !== undefined
+                ? Number(dc.actual_balance)
+                : null,
+            varianceAmount: Number(dc.variance_amount ?? 0),
+            status: String(dc.status ?? 'BELUM_DIPERIKSA') as OperationalCheckStatus,
+            notes: dc.notes ? String(dc.notes) : undefined,
+            checkedBy: dc.checked_by ? String(dc.checked_by) : undefined,
+            checkedByName: dc.checked_by_name ? String(dc.checked_by_name) : undefined,
+            updatedAt: String(dc.updated_at ?? dc.created_at),
+          }))
+        );
+      }
+
+      if (!stockChecksRes.error && stockChecksRes.data) {
+        setDailyStockChecks(
+          stockChecksRes.data.map((sc) => ({
+            id: String(sc.id),
+            recapDate: sc.recap_date ? String(sc.recap_date) : String(sc.created_at).slice(0, 10),
+            shiftCode: (sc.shift_code ? String(sc.shift_code) : 'ALL') as DailyShiftCode,
+            cashierScope: String(sc.cashier_scope ?? 'ALL'),
+            productId: String(sc.product_id),
+            sku: String(sc.sku ?? ''),
+            itemName: String(sc.item_name ?? ''),
+            unitName: String(sc.unit_name ?? 'PCS'),
+            systemOpeningQty: Number(sc.system_opening_qty ?? 0),
+            systemPurchasedQty: Number(sc.system_purchased_qty ?? 0),
+            systemSoldQty: Number(sc.system_sold_qty ?? 0),
+            systemAdjustmentQty: Number(sc.system_adjustment_qty ?? 0),
+            systemClosingQty: Number(sc.system_closing_qty ?? 0),
+            actualQty:
+              sc.actual_qty !== null && sc.actual_qty !== undefined ? Number(sc.actual_qty) : null,
+            varianceQty: Number(sc.variance_qty ?? 0),
+            status: String(sc.status ?? 'BELUM_DIPERIKSA') as OperationalCheckStatus,
+            notes: sc.notes ? String(sc.notes) : undefined,
+            approvedBy: sc.approved_by ? String(sc.approved_by) : undefined,
+            approvedAt: sc.approved_at ? String(sc.approved_at) : undefined,
+            checkedBy: sc.checked_by ? String(sc.checked_by) : undefined,
+            checkedByName: sc.checked_by_name ? String(sc.checked_by_name) : undefined,
+            updatedAt: String(sc.updated_at ?? sc.created_at),
+          }))
+        );
+      }
+
+      if (!cashExpRes.error && cashExpRes.data) {
+        setDailyCashExpenses(
+          cashExpRes.data.map((ce) => ({
+            id: String(ce.id),
+            recapDate: ce.recap_date ? String(ce.recap_date) : String(ce.created_at).slice(0, 10),
+            shiftCode: (ce.shift_code ? String(ce.shift_code) : 'ALL') as DailyShiftCode,
+            cashierId: String(ce.cashier_id),
+            cashierName: String(ce.cashier_name ?? 'Kasir'),
+            cashAccountId: ce.cash_account_id ? String(ce.cash_account_id) : null,
+            description: String(ce.description ?? ''),
+            amount: Number(ce.amount ?? 0),
+            paymentMethod: ce.payment_method === 'NON_TUNAI' ? 'NON_TUNAI' : 'TUNAI',
+            linkedExpenseId: ce.linked_expense_id ? String(ce.linked_expense_id) : null,
+            idempotencyKey: String(ce.idempotency_key ?? ce.id),
+            isDeleted: Boolean(ce.is_deleted),
+            deletedAt: ce.deleted_at ? String(ce.deleted_at) : undefined,
+            deletedBy: ce.deleted_by ? String(ce.deleted_by) : undefined,
+            deletedByName: ce.deleted_by_name ? String(ce.deleted_by_name) : undefined,
+            deleteReason: ce.delete_reason ? String(ce.delete_reason) : undefined,
+            createdBy: String(ce.created_by),
+            createdByName: String(ce.created_by_name ?? ce.cashier_name ?? 'Kasir'),
+            createdAt: String(ce.created_at),
+          }))
+        );
+      }
+
+      if (!depAdjustAuditRes.error && depAdjustAuditRes.data) {
+        setDepositBalanceAuditDeltas(
+          depAdjustAuditRes.data
+            .map((ev) => {
+              const afterObj =
+                ev.after_data && typeof ev.after_data === 'object'
+                  ? (ev.after_data as Record<string, unknown>)
+                  : {};
+              const deltaVal = Number(afterObj.delta ?? 0);
+              return {
+                depositAccountId: String(ev.entity_id ?? ''),
+                entryDate: toJakartaYmd(String(ev.created_at ?? '')),
+                delta: Number.isFinite(deltaVal) ? roundCurrency(deltaVal) : 0,
+              };
+            })
+            .filter((d) => Boolean(d.depositAccountId) && Math.abs(d.delta) >= 0.005)
         );
       }
 
@@ -1806,7 +2157,7 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
     if (isDemoMode) {
       setAppUsers((prev) => (prev.length > 0 ? prev : DEMO_APP_USERS));
       setSyncNotice(null);
-      setSchemaVersion('0019');
+      setSchemaVersion('0022');
       setIsResetV2Ready(true);
       return;
     }
@@ -2559,6 +2910,16 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
       setDepositAccounts((prev) =>
         prev.map((d) => (d.id === depositAccountId ? { ...d, balance: afterBalance } : d))
       );
+      if (Math.abs(delta) >= 0.005) {
+        setDepositBalanceAuditDeltas((prev) => [
+          {
+            depositAccountId,
+            entryDate: toJakartaYmd(new Date().toISOString()),
+            delta,
+          },
+          ...prev,
+        ]);
+      }
       appendLocalAudit(
         'Master Data',
         'ADJUST_DEPOSIT_BALANCE',
@@ -3510,6 +3871,10 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
       setStockTransfers([]);
       setStockAdjustments([]);
       setDailyCashierRecaps([]);
+      setDailyDepositChecks([]);
+      setDailyStockChecks([]);
+      setDailyCashExpenses([]);
+      setDepositBalanceAuditDeltas([]);
       setCustomerPayments([]);
       setRewardRedemptions([]);
       setDepositTopups([]);
@@ -3590,6 +3955,10 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
       setStockTransfers([]);
       setStockAdjustments([]);
       setDailyCashierRecaps([]);
+      setDailyDepositChecks([]);
+      setDailyStockChecks([]);
+      setDailyCashExpenses([]);
+      setDepositBalanceAuditDeltas([]);
       setCustomerPayments([]);
       setRewardRedemptions([]);
       setJournalEntries([]);
@@ -3631,6 +4000,10 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
     setStockTransfers([]);
     setStockAdjustments([]);
     setDailyCashierRecaps([]);
+    setDailyDepositChecks([]);
+    setDailyStockChecks([]);
+    setDailyCashExpenses([]);
+    setDepositBalanceAuditDeltas([]);
     setCustomerPayments([]);
     setRewardRedemptions([]);
     setJournalEntries([]);
@@ -5124,226 +5497,262 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
     };
   };
 
-  // --- MUTASI BARANG GUDANG -> TOKO ---
-  const submitStockTransfer = async (input: StockTransferInput): Promise<MutationResult> => {
-    if (!user || !canAccessModule('pembelian') || !canManageStockTransfer(user.role)) {
+  // --- MUTASI STOK GUDANG -> TOKO (TERPISAH + DRAFT / PROSES / EDIT / BATAL) ---
+  const saveStockTransferDraft = async (input: StockTransferInput): Promise<MutationResult> => {
+    if (!user || !canAccessModule('mutasi') || user.role === 'KASIR' || user.role === 'KEUANGAN') {
       return {
         ok: false,
-        message:
-          'Akses ditolak: fitur Mutasi Barang dari Gudang ke Toko tersedia untuk semua level akun kecuali Kasir dan Keuangan.',
+        message: 'Akses ditolak: Anda tidak memiliki izin membuat atau mengedit draft Mutasi Stok.',
       };
     }
-    if (!input.items || input.items.length === 0) {
-      return { ok: false, message: 'Pilih minimal 1 barang fisik untuk mutasi Gudang → Toko.' };
-    }
-
-    const agg = aggregateStockTransferItems(input.items, products);
-    if (!agg.ok) {
-      return { ok: false, message: agg.message };
-    }
-    const resolved = agg.items;
+    const idempotencyKey =
+      input.idempotencyKey ||
+      `mts-draft-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
 
     if (isDemoMode || !supabaseClient) {
-      const nowIso = new Date().toISOString();
-      const dateStr = input.transferDate || nowIso.slice(0, 10);
-      const transferId = makeId('mtg');
-      const transferNumber = `MTG-${dateStr.replace(/-/g, '')}-${String(stockTransfers.length + 1).padStart(3, '0')}`;
-
-      const transferItems: StockTransferItemRecord[] = resolved.map((r, idx) => ({
-        id: `${transferId}-item-${idx + 1}`,
-        productId: r.product.id,
-        sku: r.product.sku,
-        itemName: r.product.name,
-        qty: r.qty,
-        beforeGudang: r.beforeGudang,
-        afterGudang: r.afterGudang,
-        beforeToko: r.beforeToko,
-        afterToko: r.afterToko,
-      }));
-
-      const movedById = new Map(resolved.map((r) => [r.product.id, r]));
-      setProducts((prev) =>
-        prev.map((p) => {
-          const moved = movedById.get(p.id);
-          if (!moved) return p;
-          return {
-            ...p,
-            stockGudang: moved.afterGudang,
-            stockToko: moved.afterToko,
-            stockQty: roundCurrency(moved.afterGudang + moved.afterToko),
-          };
-        })
-      );
-
-      setStockTransfers((prev) => [
-        {
-          id: transferId,
-          transferNumber,
-          transferDate: dateStr,
-          fromLocation: 'GUDANG',
-          toLocation: 'TOKO',
-          notes: input.notes?.trim() || '',
-          createdBy: user.fullName,
-          createdByUsername: user.username,
-          createdByRole: user.role,
-          totalQty: agg.totalQty,
-          createdAt: nowIso,
-          items: transferItems,
-        },
-        ...prev,
-      ]);
-
-      appendLocalAudit(
-        'Pembelian',
-        'STOCK_TRANSFER',
-        `Mutasi ${transferNumber}: ${agg.totalQty} unit (${transferItems.length} SKU) Gudang -> Toko oleh ${user.fullName} (${user.role})`
-      );
-      return {
-        ok: true,
-        message: `Mutasi ${transferNumber} berhasil memindahkan ${agg.totalQty} unit (${transferItems.length} SKU) dari Gudang ke Toko oleh ${user.fullName}.`,
-      };
+      const outcome = saveOrUpdateMutasiDraftLocal({
+        transferId: input.transferId,
+        transferDate: input.transferDate,
+        notes: input.notes,
+        items: input.items,
+        products,
+        transfers: stockTransfers,
+        actorName: user.fullName,
+        actorUsername: user.username,
+        actorRole: user.role,
+        idempotencyKey,
+      });
+      if (!outcome.ok) return outcome;
+      setStockTransfers(outcome.transfers);
+      appendLocalAudit('Mutasi Stok', 'SAVE_STOCK_TRANSFER_DRAFT', outcome.message);
+      return { ok: true, message: outcome.message };
     }
 
-    const { data, error } = await supabaseClient.rpc('emura_post_stock_transfer', {
-      p_transfer_date: input.transferDate || new Date().toISOString().slice(0, 10),
+    const { data, error } = await supabaseClient.rpc('emura_save_stock_transfer_draft', {
+      p_transfer_id: input.transferId || null,
+      p_transfer_date: input.transferDate || toJakartaYmd(new Date().toISOString()),
       p_notes: input.notes?.trim() || null,
-      p_items: resolved.map((r) => ({ product_id: r.product.id, qty: r.qty })),
+      p_items: input.items.map((it) => ({ product_id: it.productId, qty: it.qty })),
+      p_idempotency_key: input.transferId ? null : idempotencyKey,
     });
     if (error) {
-      return { ok: false, message: `Gagal mutasi stok Gudang → Toko: ${error.message}` };
+      return { ok: false, message: `Gagal menyimpan draft mutasi stok: ${error.message}` };
     }
     const trfNo =
       typeof data === 'object' && data !== null && 'transfer_number' in data
         ? String((data as Record<string, unknown>).transfer_number)
-        : 'MTG';
+        : 'MTS';
     await refreshAll();
     return {
       ok: true,
-      message: `Mutasi ${trfNo} (${agg.totalQty} unit Gudang → Toko) berhasil disimpan oleh ${user.fullName}.`,
+      message: `Draft mutasi ${trfNo} berhasil disimpan (stok Gudang & Toko belum berubah).`,
     };
   };
 
-  // --- PENYESUAIAN STOK / STOK OPNAME (GUDANG & TOKO + JURNAL OTOMATIS) ---
-  const submitStockAdjustment = async (input: StockAdjustmentInput): Promise<MutationResult> => {
-    if (!user || !canAccessModule('pembelian') || !canManageStockTransfer(user.role)) {
+  const processStockTransfer = async (input: {
+    transferId?: string | null;
+    transferDate?: string;
+    notes?: string;
+    items?: Array<{ productId: string; qty: number }>;
+    idempotencyKey?: string;
+  }): Promise<MutationResult> => {
+    if (!user || !canAccessModule('mutasi') || user.role === 'KASIR' || user.role === 'KEUANGAN') {
       return {
         ok: false,
-        message:
-          'Akses ditolak: fitur Penyesuaian Stok (Stok Opname) tersedia untuk semua level akun kecuali Kasir dan Keuangan.',
+        message: 'Akses ditolak: akun Anda tidak memiliki izin memproses Mutasi Stok Gudang → Toko.',
       };
     }
-
-    const agg = aggregateAndValidateStockAdjustments(input.location, input.items, products);
-    if (!agg.ok) {
-      return { ok: false, message: agg.message };
-    }
-    const resolved = agg.items;
-
-    const journal = buildStockAdjustmentJournalLines({
-      idPrefix: 'jr-opname',
-      location: input.location,
-      totalGainValue: agg.totalGainValue,
-      totalLossValue: agg.totalLossValue,
-    });
+    const idempotencyKey =
+      input.idempotencyKey ||
+      (!input.transferId ? `mts-proc-${Date.now()}-${Math.random().toString(36).slice(2, 7)}` : undefined);
 
     if (isDemoMode || !supabaseClient) {
-      const nowIso = new Date().toISOString();
-      const dateStr = input.adjustmentDate || nowIso.slice(0, 10);
-      const adjId = makeId('opn');
-      const adjustmentNumber = `OPN-${dateStr.replace(/-/g, '')}-${String(stockAdjustments.length + 1).padStart(3, '0')}`;
+      const outcome = processStockTransferLocal({
+        transferId: input.transferId,
+        transferDate: input.transferDate,
+        notes: input.notes,
+        items: input.items,
+        products,
+        transfers: stockTransfers,
+        actorName: user.fullName,
+        actorUsername: user.username,
+        actorRole: user.role,
+        idempotencyKey,
+      });
+      if (!outcome.ok) return outcome;
+      setProducts(outcome.products);
+      setStockTransfers(outcome.transfers);
+      appendLocalAudit('Mutasi Stok', 'STOCK_TRANSFER', outcome.message);
+      return { ok: true, message: outcome.message };
+    }
 
-      const adjItems: StockAdjustmentItemRecord[] = resolved.map((r, idx) => ({
-        id: `${adjId}-item-${idx + 1}`,
-        productId: r.product.id,
-        sku: r.product.sku,
-        itemName: r.product.name,
-        location: input.location,
-        systemQty: r.systemQty,
-        actualQty: r.actualQty,
-        diffQty: r.diffQty,
-        unitCost: r.unitCost,
-        valueDelta: r.valueDelta,
-        reason: r.reason,
-      }));
+    const { data, error } = await supabaseClient.rpc('emura_process_stock_transfer', {
+      p_transfer_id: input.transferId || null,
+      p_transfer_date: input.transferDate || null,
+      p_notes: input.notes?.trim() || null,
+      p_items:
+        input.items && input.items.length > 0
+          ? input.items.map((it) => ({ product_id: it.productId, qty: it.qty }))
+          : null,
+      p_idempotency_key: idempotencyKey ?? null,
+    });
+    if (error) {
+      return { ok: false, message: `Gagal memproses mutasi stok Gudang → Toko: ${error.message}` };
+    }
+    const trfNo =
+      typeof data === 'object' && data !== null && 'transfer_number' in data
+        ? String((data as Record<string, unknown>).transfer_number)
+        : 'MTS';
+    await refreshAll();
+    return {
+      ok: true,
+      message: `Mutasi ${trfNo} (Gudang → Toko) berhasil diproses oleh ${user.fullName}.`,
+    };
+  };
 
-      const adjustedById = new Map(resolved.map((r) => [r.product.id, r]));
-      setProducts((prev) =>
-        prev.map((p) => {
-          const adj = adjustedById.get(p.id);
-          if (!adj) return p;
-          return {
-            ...p,
-            stockGudang: adj.afterGudang,
-            stockToko: adj.afterToko,
-            stockQty: roundCurrency(adj.afterGudang + adj.afterToko),
-          };
-        })
-      );
+  const submitStockTransfer = async (input: StockTransferInput): Promise<MutationResult> =>
+    processStockTransfer(input);
 
-      setStockAdjustments((prev) => [
-        {
-          id: adjId,
-          adjustmentNumber,
-          adjustmentDate: dateStr,
-          location: input.location,
-          notes: input.notes?.trim() || '',
-          totalPlusQty: agg.totalPlusQty,
-          totalMinusQty: agg.totalMinusQty,
-          netValueDelta: agg.netValueDelta,
-          createdBy: user.fullName,
-          createdByUsername: user.username,
-          createdByRole: user.role,
-          createdAt: nowIso,
-          items: adjItems,
-        },
-        ...prev,
-      ]);
-
-      if (journal.lines.length > 0) {
-        setJournalEntries((prev) => [
-          {
-            id: makeId('je-opn'),
-            entryDate: dateStr,
-            referenceType: 'STOCK_OPNAME',
-            referenceId: adjId,
-            referenceNumber: adjustmentNumber,
-            description: `Penyesuaian Stok Opname ${input.location} (${adjItems.length} SKU: +${agg.totalPlusQty} / -${agg.totalMinusQty} unit)`,
-            totalDebit: journal.totalDebit,
-            totalCredit: journal.totalCredit,
-            lines: journal.lines,
-            createdBy: user.fullName,
-            createdAt: nowIso,
-          },
-          ...prev,
-        ]);
-      }
-
-      appendLocalAudit(
-        'Pembelian',
-        'STOCK_OPNAME',
-        `Stok Opname ${adjustmentNumber} [${input.location}]: ${adjItems.length} SKU (+${agg.totalPlusQty} / -${agg.totalMinusQty} unit, selisih nilai Rp${agg.netValueDelta.toLocaleString('id-ID')}) oleh ${user.fullName} (${user.role})`
-      );
+  const updateStockTransfer = async (
+    transferId: string,
+    input: StockTransferInput
+  ): Promise<MutationResult> => {
+    if (!user || !canAccessModule('mutasi') || user.role === 'KASIR' || user.role === 'KEUANGAN') {
       return {
-        ok: true,
-        message: `Penyesuaian Stok ${adjustmentNumber} (${input.location}, ${adjItems.length} SKU: +${agg.totalPlusQty} / -${agg.totalMinusQty} unit) berhasil diposting ke Stok & Akuntansi.`,
+        ok: false,
+        message: 'Akses ditolak: akun Anda tidak memiliki izin mengedit dokumen Mutasi Stok.',
       };
     }
 
-    const { data, error } = await supabaseClient.rpc('emura_post_stock_adjustment', {
-      p_adjustment_date: input.adjustmentDate || new Date().toISOString().slice(0, 10),
-      p_location: input.location,
+    if (isDemoMode || !supabaseClient) {
+      const outcome = updateStockTransferLocal({
+        transferId,
+        transferDate: input.transferDate,
+        notes: input.notes,
+        items: input.items,
+        products,
+        transfers: stockTransfers,
+        actorName: user.fullName,
+      });
+      if (!outcome.ok) return outcome;
+      setProducts(outcome.products);
+      setStockTransfers(outcome.transfers);
+      appendLocalAudit('Mutasi Stok', 'UPDATE_STOCK_TRANSFER', outcome.message);
+      return { ok: true, message: outcome.message };
+    }
+
+    const { data, error } = await supabaseClient.rpc('emura_update_stock_transfer', {
+      p_transfer_id: transferId,
+      p_transfer_date: input.transferDate || toJakartaYmd(new Date().toISOString()),
       p_notes: input.notes?.trim() || null,
-      p_items: resolved.map((r) => ({
-        product_id: r.product.id,
-        actual_qty: r.actualQty,
-        reason: r.reason,
-      })),
+      p_items: input.items.map((it) => ({ product_id: it.productId, qty: it.qty })),
     });
     if (error) {
+      return { ok: false, message: `Gagal memperbarui mutasi stok: ${error.message}` };
+    }
+    const trfNo =
+      typeof data === 'object' && data !== null && 'transfer_number' in data
+        ? String((data as Record<string, unknown>).transfer_number)
+        : 'MTS';
+    await refreshAll();
+    return {
+      ok: true,
+      message: `Dokumen Mutasi ${trfNo} berhasil diperbarui.`,
+    };
+  };
+
+  const cancelStockTransfer = async (
+    transferId: string,
+    reason?: string
+  ): Promise<MutationResult> => {
+    if (!user || !canAccessModule('mutasi') || user.role === 'KASIR' || user.role === 'KEUANGAN') {
       return {
         ok: false,
-        message: `Gagal memposting Stok Opname: ${error.message}. Pastikan SQL Migrasi 0014 sudah dijalankan di Supabase.`,
+        message: 'Akses ditolak: Anda tidak memiliki izin membatalkan Mutasi Stok.',
       };
+    }
+
+    if (isDemoMode || !supabaseClient) {
+      const outcome = cancelStockTransferLocal({
+        transferId,
+        reason,
+        products,
+        transfers: stockTransfers,
+        actorName: user.fullName,
+      });
+      if (!outcome.ok) return outcome;
+      setProducts(outcome.products);
+      setStockTransfers(outcome.transfers);
+      appendLocalAudit('Mutasi Stok', 'CANCEL_STOCK_TRANSFER', outcome.message);
+      return { ok: true, message: outcome.message };
+    }
+
+    const { data, error } = await supabaseClient.rpc('emura_cancel_stock_transfer', {
+      p_transfer_id: transferId,
+      p_reason: reason?.trim() || null,
+    });
+    if (error) {
+      return { ok: false, message: `Gagal membatalkan mutasi stok: ${error.message}` };
+    }
+    const trfNo =
+      typeof data === 'object' && data !== null && 'transfer_number' in data
+        ? String((data as Record<string, unknown>).transfer_number)
+        : 'MTS';
+    await refreshAll();
+    return {
+      ok: true,
+      message: `Dokumen Mutasi ${trfNo} berhasil dibatalkan.`,
+    };
+  };
+
+  // --- STOK OPNAME TERPISAH (GUDANG / TOKO + DRAFT / APPROVAL / STALE-CHECK / BATAL + GL) ---
+  const saveStockAdjustmentDraft = async (
+    input: StockAdjustmentInput
+  ): Promise<MutationResult> => {
+    if (!user || !canAccessModule('stok_opname') || user.role === 'KEUANGAN') {
+      return {
+        ok: false,
+        message: 'Akses ditolak: akun Anda tidak memiliki izin menyimpan draft Stok Opname.',
+      };
+    }
+    const idempotencyKey =
+      input.idempotencyKey ||
+      `opn-draft-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+
+    if (isDemoMode || !supabaseClient) {
+      const outcome = saveOrUpdateOpnameDraftLocal({
+        adjustmentId: input.adjustmentId,
+        adjustmentDate: input.adjustmentDate,
+        location: input.location,
+        notes: input.notes,
+        items: input.items,
+        products,
+        adjustments: stockAdjustments,
+        actorName: user.fullName,
+        actorUsername: user.username,
+        actorRole: user.role,
+        idempotencyKey,
+      });
+      if (!outcome.ok) return outcome;
+      setStockAdjustments(outcome.adjustments);
+      appendLocalAudit('Stok Opname', 'SAVE_OPNAME_DRAFT', outcome.message);
+      return { ok: true, message: outcome.message };
+    }
+
+    const { data, error } = await supabaseClient.rpc('emura_save_stock_adjustment_draft', {
+      p_adjustment_id: input.adjustmentId || null,
+      p_adjustment_date: input.adjustmentDate || toJakartaYmd(new Date().toISOString()),
+      p_location: input.location,
+      p_notes: input.notes?.trim() || null,
+      p_items: input.items.map((it) => ({
+        product_id: it.productId,
+        actual_qty: it.actualQty,
+        reason: it.reason ?? '',
+      })),
+      p_idempotency_key: input.adjustmentId ? null : idempotencyKey,
+    });
+    if (error) {
+      return { ok: false, message: `Gagal menyimpan draft Stok Opname: ${error.message}` };
     }
     const adjNo =
       typeof data === 'object' && data !== null && 'adjustment_number' in data
@@ -5352,7 +5761,386 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
     await refreshAll();
     return {
       ok: true,
-      message: `Penyesuaian Stok ${adjNo} (${input.location}, ${resolved.length} SKU) berhasil disimpan dan tercatat di Jurnal Akuntansi.`,
+      message: `Draft Stok Opname ${adjNo} (${input.location}) berhasil disimpan.`,
+    };
+  };
+
+  const submitStockAdjustmentApproval = async (
+    adjustmentId: string
+  ): Promise<MutationResult> => {
+    if (!user || !canAccessModule('stok_opname') || user.role === 'KEUANGAN') {
+      return {
+        ok: false,
+        message: 'Akses ditolak untuk mengajukan persetujuan Stok Opname.',
+      };
+    }
+
+    if (isDemoMode || !supabaseClient) {
+      const target = stockAdjustments.find((a) => a.id === adjustmentId);
+      if (!target) return { ok: false, message: 'Dokumen Stok Opname tidak ditemukan.' };
+      const st = resolveStockAdjustmentStatus(target);
+      if (st !== 'DRAFT' && st !== 'DITOLAK') {
+        return {
+          ok: false,
+          message: `Dokumen Opname ${target.adjustmentNumber} berstatus ${st} dan tidak dapat diajukan.`,
+        };
+      }
+      const checkedCount = target.items.filter(
+        (it) => it.actualQty !== null && it.actualQty !== undefined
+      ).length;
+      if (checkedCount === 0) {
+        return {
+          ok: false,
+          message:
+            'Minimal 1 barang harus sudah diisi jumlah stok fisiknya (tidak boleh semua Belum Diperiksa).',
+        };
+      }
+      const nowIso = new Date().toISOString();
+      setStockAdjustments((prev) =>
+        prev.map((a) =>
+          a.id === adjustmentId
+            ? {
+                ...a,
+                status: 'MENUNGGU_PERSETUJUAN',
+                submittedAt: nowIso,
+                submittedBy: user.fullName,
+              }
+            : a
+        )
+      );
+      appendLocalAudit(
+        'Stok Opname',
+        'SUBMIT_OPNAME_APPROVAL',
+        `Ajukan persetujuan Opname ${target.adjustmentNumber} oleh ${user.fullName}`
+      );
+      return {
+        ok: true,
+        message: `Dokumen Opname ${target.adjustmentNumber} diajukan untuk persetujuan Master/Owner/Admin.`,
+      };
+    }
+
+    const { data, error } = await supabaseClient.rpc('emura_submit_stock_adjustment_approval', {
+      p_adjustment_id: adjustmentId,
+    });
+    if (error) {
+      return { ok: false, message: `Gagal mengajukan persetujuan Stok Opname: ${error.message}` };
+    }
+    const adjNo =
+      typeof data === 'object' && data !== null && 'adjustment_number' in data
+        ? String((data as Record<string, unknown>).adjustment_number)
+        : 'OPN';
+    await refreshAll();
+    return {
+      ok: true,
+      message: `Dokumen Opname ${adjNo} berhasil diajukan untuk persetujuan.`,
+    };
+  };
+
+  const reviewStockAdjustment = async (
+    adjustmentId: string,
+    decision: 'DISETUJUI' | 'DITOLAK',
+    reason?: string
+  ): Promise<MutationResult> => {
+    if (!user || !canAccessModule('stok_opname') || !canApproveStockOpname(user.role)) {
+      return {
+        ok: false,
+        message: 'Akses ditolak: hanya MASTER, OWNER, atau ADMIN yang berwenang menyetujui/menolak Stok Opname.',
+      };
+    }
+    if (decision === 'DITOLAK' && (!reason || !reason.trim())) {
+      return { ok: false, message: 'Alasan penolakan wajib diisi saat menolak dokumen Stok Opname.' };
+    }
+
+    if (isDemoMode || !supabaseClient) {
+      const target = stockAdjustments.find((a) => a.id === adjustmentId);
+      if (!target) return { ok: false, message: 'Dokumen Stok Opname tidak ditemukan.' };
+      if (resolveStockAdjustmentStatus(target) !== 'MENUNGGU_PERSETUJUAN') {
+        return {
+          ok: false,
+          message: `Hanya dokumen MENUNGGU_PERSETUJUAN yang dapat direview.`,
+        };
+      }
+      const nowIso = new Date().toISOString();
+      setStockAdjustments((prev) =>
+        prev.map((a) =>
+          a.id === adjustmentId
+            ? decision === 'DISETUJUI'
+              ? { ...a, status: 'DISETUJUI', approvedAt: nowIso, approvedBy: user.fullName }
+              : {
+                  ...a,
+                  status: 'DITOLAK',
+                  rejectedAt: nowIso,
+                  rejectedBy: user.fullName,
+                  rejectedReason: reason?.trim(),
+                }
+            : a
+        )
+      );
+      appendLocalAudit(
+        'Stok Opname',
+        `REVIEW_OPNAME_${decision}`,
+        `Opname ${target.adjustmentNumber} -> ${decision} oleh ${user.fullName}`
+      );
+      return {
+        ok: true,
+        message: `Dokumen Opname ${target.adjustmentNumber} ${decision === 'DISETUJUI' ? 'disetujui' : 'ditolak'}.`,
+      };
+    }
+
+    const { data, error } = await supabaseClient.rpc('emura_review_stock_adjustment', {
+      p_adjustment_id: adjustmentId,
+      p_decision: decision,
+      p_reason: reason?.trim() || null,
+    });
+    if (error) {
+      return { ok: false, message: `Gagal mereview Stok Opname: ${error.message}` };
+    }
+    const adjNo =
+      typeof data === 'object' && data !== null && 'adjustment_number' in data
+        ? String((data as Record<string, unknown>).adjustment_number)
+        : 'OPN';
+    await refreshAll();
+    return {
+      ok: true,
+      message: `Dokumen Opname ${adjNo} ditandai ${decision}.`,
+    };
+  };
+
+  const resyncStockAdjustmentSnapshot = async (
+    adjustmentId: string
+  ): Promise<MutationResult> => {
+    if (!user || !canAccessModule('stok_opname') || user.role === 'KEUANGAN') {
+      return {
+        ok: false,
+        message: 'Akses ditolak untuk menyinkronkan ulang snapshot Stok Opname.',
+      };
+    }
+
+    if (isDemoMode || !supabaseClient) {
+      const target = stockAdjustments.find((a) => a.id === adjustmentId);
+      if (!target) return { ok: false, message: 'Dokumen Stok Opname tidak ditemukan.' };
+      const st = resolveStockAdjustmentStatus(target);
+      if (st === 'DIPROSES' || st === 'DIBATALKAN') {
+        return { ok: false, message: `Dokumen berstatus ${st} tidak dapat disinkron ulang.` };
+      }
+      const prodById = new Map(products.map((p) => [p.id, p]));
+      const nowIso = new Date().toISOString();
+      let plus = 0;
+      let minus = 0;
+      let netVal = 0;
+      const updatedItems = target.items.map((it) => {
+        const prod = prodById.get(it.productId);
+        if (!prod) return it;
+        const { stockGudang, stockToko } = resolveProductStocks(prod);
+        const sysQty = target.location === 'GUDANG' ? stockGudang : stockToko;
+        const unitCost = roundCurrency(Math.max(0, Number(prod.purchasePrice) || 0));
+        if (it.actualQty === null || it.actualQty === undefined) {
+          return {
+            ...it,
+            systemQty: sysQty,
+            diffQty: 0,
+            unitCost,
+            valueDelta: 0,
+            statusCheck: 'BELUM_DIPERIKSA' as const,
+            snapshotUpdatedAt: nowIso,
+          };
+        }
+        const diffQty = Math.round((it.actualQty - sysQty) * 1000) / 1000;
+        const valueDelta = Math.abs(diffQty) < 0.0005 ? 0 : roundCurrency(diffQty * unitCost);
+        if (diffQty > 0.0005) plus = Math.round((plus + diffQty) * 1000) / 1000;
+        else if (diffQty < -0.0005) minus = Math.round((minus + Math.abs(diffQty)) * 1000) / 1000;
+        netVal = roundCurrency(netVal + valueDelta);
+        return {
+          ...it,
+          systemQty: sysQty,
+          diffQty: Math.abs(diffQty) < 0.0005 ? 0 : diffQty,
+          unitCost,
+          valueDelta,
+          statusCheck: resolveOpnameItemStatusCheck(sysQty, it.actualQty),
+          snapshotUpdatedAt: nowIso,
+        };
+      });
+
+      setStockAdjustments((prev) =>
+        prev.map((a) =>
+          a.id === adjustmentId
+            ? {
+                ...a,
+                stockSnapshotAt: nowIso,
+                totalPlusQty: plus,
+                totalMinusQty: minus,
+                netValueDelta: netVal,
+                updatedAt: nowIso,
+                updatedBy: user.fullName,
+                items: updatedItems,
+              }
+            : a
+        )
+      );
+      appendLocalAudit(
+        'Stok Opname',
+        'RESYNC_OPNAME_SNAPSHOT',
+        `Sinkron ulang snapshot stok sistem Opname ${target.adjustmentNumber} oleh ${user.fullName}`
+      );
+      return {
+        ok: true,
+        message: `Snapshot stok sistem Opname ${target.adjustmentNumber} disinkronkan ke stok terbaru tanpa menghapus hitungan fisik.`,
+      };
+    }
+
+    const { data, error } = await supabaseClient.rpc('emura_resync_stock_adjustment_snapshot', {
+      p_adjustment_id: adjustmentId,
+    });
+    if (error) {
+      return { ok: false, message: `Gagal sinkron ulang snapshot Opname: ${error.message}` };
+    }
+    const adjNo =
+      typeof data === 'object' && data !== null && 'adjustment_number' in data
+        ? String((data as Record<string, unknown>).adjustment_number)
+        : 'OPN';
+    await refreshAll();
+    return {
+      ok: true,
+      message: `Snapshot stok sistem Opname ${adjNo} berhasil disinkronkan ulang.`,
+    };
+  };
+
+  const processStockAdjustment = async (input: {
+    adjustmentId?: string | null;
+    adjustmentDate?: string;
+    location?: StockLocation;
+    notes?: string;
+    items?: Array<{
+      productId: string;
+      actualQty: number | null;
+      reason?: string;
+      expectedSystemQty?: number;
+    }>;
+    idempotencyKey?: string;
+  }): Promise<MutationResult> => {
+    if (!user || !canAccessModule('stok_opname') || !canProcessStockOpname(user.role)) {
+      return {
+        ok: false,
+        message:
+          'Akses ditolak: hanya MASTER, OWNER, atau ADMIN yang berwenang memproses penyesuaian stok opname. Simpan draft lalu ajukan persetujuan.',
+      };
+    }
+    const idempotencyKey =
+      input.idempotencyKey ||
+      (!input.adjustmentId ? `opn-proc-${Date.now()}-${Math.random().toString(36).slice(2, 7)}` : undefined);
+
+    if (isDemoMode || !supabaseClient) {
+      const outcome = processStockAdjustmentLocal({
+        adjustmentId: input.adjustmentId,
+        adjustmentDate: input.adjustmentDate,
+        location: input.location,
+        notes: input.notes,
+        items: input.items,
+        products,
+        adjustments: stockAdjustments,
+        journalEntries,
+        actorName: user.fullName,
+        actorUsername: user.username,
+        actorRole: user.role,
+        idempotencyKey,
+      });
+      if (!outcome.ok) return outcome;
+      setProducts(outcome.products);
+      setStockAdjustments(outcome.adjustments);
+      setJournalEntries(outcome.journalEntries);
+      appendLocalAudit('Stok Opname', 'STOCK_OPNAME', outcome.message);
+      return { ok: true, message: outcome.message };
+    }
+
+    const { data, error } = await supabaseClient.rpc('emura_process_stock_adjustment', {
+      p_adjustment_id: input.adjustmentId || null,
+      p_adjustment_date: input.adjustmentDate || null,
+      p_location: input.location || null,
+      p_notes: input.notes?.trim() || null,
+      p_items:
+        input.items && input.items.length > 0
+          ? input.items.map((it) => ({
+              product_id: it.productId,
+              actual_qty: it.actualQty,
+              reason: it.reason ?? '',
+              expected_system_qty: it.expectedSystemQty,
+            }))
+          : null,
+      p_idempotency_key: idempotencyKey ?? null,
+    });
+    if (error) {
+      return { ok: false, message: `Gagal memproses Stok Opname: ${error.message}` };
+    }
+    const adjNo =
+      typeof data === 'object' && data !== null && 'adjustment_number' in data
+        ? String((data as Record<string, unknown>).adjustment_number)
+        : 'OPN';
+    await refreshAll();
+    return {
+      ok: true,
+      message: `Stok Opname ${adjNo} berhasil diproses ke Stok & Jurnal Akuntansi.`,
+    };
+  };
+
+  const submitStockAdjustment = async (input: StockAdjustmentInput): Promise<MutationResult> =>
+    processStockAdjustment(input);
+
+  const cancelStockAdjustment = async (
+    adjustmentId: string,
+    reason?: string
+  ): Promise<MutationResult> => {
+    if (!user || !canAccessModule('stok_opname') || user.role === 'KEUANGAN') {
+      return {
+        ok: false,
+        message: 'Akses ditolak: Anda tidak memiliki izin membatalkan dokumen Stok Opname.',
+      };
+    }
+
+    const existing = stockAdjustments.find((a) => a.id === adjustmentId);
+    if (
+      existing &&
+      resolveStockAdjustmentStatus(existing) === 'DIPROSES' &&
+      !canCancelProcessedStockOpname(user.role)
+    ) {
+      return {
+        ok: false,
+        message:
+          'Akses ditolak: hanya MASTER, OWNER, atau ADMIN yang dapat membatalkan Stok Opname yang sudah diproses.',
+      };
+    }
+
+    if (isDemoMode || !supabaseClient) {
+      const outcome = cancelStockAdjustmentLocal({
+        adjustmentId,
+        reason,
+        products,
+        adjustments: stockAdjustments,
+        journalEntries,
+        actorName: user.fullName,
+      });
+      if (!outcome.ok) return outcome;
+      setProducts(outcome.products);
+      setStockAdjustments(outcome.adjustments);
+      setJournalEntries(outcome.journalEntries);
+      appendLocalAudit('Stok Opname', 'CANCEL_STOCK_OPNAME', outcome.message);
+      return { ok: true, message: outcome.message };
+    }
+
+    const { data, error } = await supabaseClient.rpc('emura_cancel_stock_adjustment', {
+      p_adjustment_id: adjustmentId,
+      p_reason: reason?.trim() || null,
+    });
+    if (error) {
+      return { ok: false, message: `Gagal membatalkan Stok Opname: ${error.message}` };
+    }
+    const adjNo =
+      typeof data === 'object' && data !== null && 'adjustment_number' in data
+        ? String((data as Record<string, unknown>).adjustment_number)
+        : 'OPN';
+    await refreshAll();
+    return {
+      ok: true,
+      message: `Dokumen Stok Opname ${adjNo} berhasil dibatalkan.`,
     };
   };
 
@@ -5452,6 +6240,715 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
     return {
       ok: true,
       message: `Rekap Pendapatan Harian ${recapNo} (${cashierName}) berhasil disimpan (${evaluation.status}).`,
+    };
+  };
+
+  // --- LAPORAN PENDAPATAN HARIAN OPERASIONAL v2 (MIGRASI 0021) ---
+  const isLocalShiftClosed = useCallback(
+    (recapDate: string, shiftCode: DailyShiftCode, cashierScope?: string): boolean => {
+      const targetDate = toJakartaYmd(recapDate);
+      return dailyCashierRecaps.some((r) => {
+        if (r.recapDate !== targetDate || r.shiftStatus !== 'CLOSED') return false;
+        const rShift = r.shiftCode ?? 'ALL';
+        if (shiftCode !== 'ALL' && rShift !== shiftCode && rShift !== 'ALL') return false;
+        if (cashierScope && cashierScope !== 'ALL' && r.cashierId !== cashierScope) return false;
+        return true;
+      });
+    },
+    [dailyCashierRecaps]
+  );
+
+  const fetchDailyOperationalMovements = useCallback(
+    async (recapDate: string): Promise<DailyOperationalServerMovements | null> => {
+      if (!user || isDemoMode || !isSupabaseConfigured || !supabaseClient) {
+        return null;
+      }
+      const targetDate = toJakartaYmd(recapDate);
+      const { data, error } = await supabaseClient.rpc(
+        'emura_get_daily_operational_movements',
+        { p_recap_date: targetDate }
+      );
+      if (error || !data || typeof data !== 'object') {
+        return null;
+      }
+      const raw = data as Record<string, unknown>;
+      const depList = Array.isArray(raw.deposit_accounts) ? raw.deposit_accounts : [];
+      const prodList = Array.isArray(raw.physical_products) ? raw.physical_products : [];
+      return {
+        recapDate: raw.recap_date ? String(raw.recap_date) : targetDate,
+        depositAccounts: depList.map((d: any) => ({
+          depositAccountId: String(d.deposit_account_id ?? ''),
+          inOnDate: Number(d.in_on_date ?? 0),
+          inAfterDate: Number(d.in_after_date ?? 0),
+          soldOnDateAll: Number(d.sold_on_date_all ?? 0),
+          soldAfterDateAll: Number(d.sold_after_date_all ?? 0),
+          adjOnDate: Number(d.adj_on_date ?? 0),
+          adjAfterDate: Number(d.adj_after_date ?? 0),
+        })),
+        physicalProducts: prodList.map((p: any) => ({
+          productId: String(p.product_id ?? ''),
+          purchasedTokoOnDate: Number(p.purchased_toko_on_date ?? 0),
+          purchasedTokoAfterDate: Number(p.purchased_toko_after_date ?? 0),
+          purchasedGudangOnDate: Number(p.purchased_gudang_on_date ?? 0),
+          soldOnDateAll: Number(p.sold_on_date_all ?? 0),
+          soldAfterDateAll: Number(p.sold_after_date_all ?? 0),
+          transferTokoOnDate: Number(p.transfer_toko_on_date ?? 0),
+          transferTokoAfterDate: Number(p.transfer_toko_after_date ?? 0),
+          opnameTokoOnDate: Number(p.opname_toko_on_date ?? 0),
+          opnameTokoAfterDate: Number(p.opname_toko_after_date ?? 0),
+          rewardOnDate: Number(p.reward_on_date ?? 0),
+          rewardAfterDate: Number(p.reward_after_date ?? 0),
+        })),
+      };
+    },
+    [isDemoMode, user]
+  );
+
+  const saveDailyDepositCheck = async (
+    input: SaveDailyDepositCheckInput
+  ): Promise<MutationResult> => {
+    if (!user || user.role === 'GUDANG' || !canAccessModule('rekap_harian')) {
+      return {
+        ok: false,
+        message: 'Akses ditolak: Anda tidak memiliki izin menyimpan pemeriksaan saldo digital.',
+      };
+    }
+    if (input.actualBalance !== null && (!Number.isFinite(input.actualBalance) || input.actualBalance < 0)) {
+      return { ok: false, message: 'Saldo aktual tidak boleh bernilai negatif.' };
+    }
+    const recapDate = toJakartaYmd(input.recapDate);
+    const shiftCode: DailyShiftCode = input.shiftCode || 'ALL';
+    const cashierScope = user.role === 'KASIR' ? user.id : input.cashierScope || 'ALL';
+    const dep = depositAccounts.find((d) => d.id === input.depositAccountId);
+    const depName = dep ? resolveDepositBalanceName(dep) : 'Akun Saldo';
+
+    if (isDemoMode || !supabaseClient) {
+      if (user.role !== 'MASTER' && isLocalShiftClosed(recapDate, shiftCode, cashierScope)) {
+        return {
+          ok: false,
+          message: `Shift ${shiftCode} tanggal ${recapDate} sudah ditutup (CLOSED). Hanya MASTER yang dapat mengubah data.`,
+        };
+      }
+      const closing = roundCurrency(input.systemClosingBalance);
+      const actual = input.actualBalance !== null ? roundCurrency(input.actualBalance) : null;
+      let variance = 0;
+      let status: OperationalCheckStatus = 'BELUM_DIPERIKSA';
+      if (actual !== null) {
+        const diff = roundCurrency(actual - closing);
+        if (Math.abs(diff) < 0.01) {
+          variance = 0;
+          status = 'SESUAI';
+        } else if (diff > 0) {
+          variance = diff;
+          status = 'KELEBIHAN';
+        } else {
+          variance = diff;
+          status = 'KEKURANGAN';
+        }
+      }
+      const nowIso = new Date().toISOString();
+      setDailyDepositChecks((prev) => {
+        const existingIdx = prev.findIndex(
+          (c) =>
+            c.recapDate === recapDate &&
+            c.shiftCode === shiftCode &&
+            c.cashierScope === cashierScope &&
+            c.depositAccountId === input.depositAccountId
+        );
+        const nextRow: DailyDepositCheckRecord = {
+          id: existingIdx >= 0 ? prev[existingIdx].id : makeId('depchk'),
+          recapDate,
+          shiftCode,
+          cashierScope,
+          depositAccountId: input.depositAccountId,
+          accountName: depName,
+          systemOpeningBalance: roundCurrency(input.systemOpeningBalance),
+          systemInAmount: roundCurrency(input.systemInAmount),
+          systemSoldAmount: roundCurrency(input.systemSoldAmount),
+          systemAdjustmentAmount: roundCurrency(input.systemAdjustmentAmount),
+          systemClosingBalance: closing,
+          actualBalance: actual,
+          varianceAmount: variance,
+          status,
+          notes: input.notes?.trim() || undefined,
+          checkedBy: user.id,
+          checkedByName: user.fullName,
+          updatedAt: nowIso,
+        };
+        if (existingIdx >= 0) {
+          const copy = [...prev];
+          copy[existingIdx] = nextRow;
+          return copy;
+        }
+        return [nextRow, ...prev];
+      });
+      appendLocalAudit(
+        'Rekap Harian',
+        'CHECK_DAILY_DEPOSIT',
+        `Cek saldo ${depName} tgl ${recapDate} [${shiftCode}]: ${status}`
+      );
+      return {
+        ok: true,
+        message:
+          actual === null
+            ? `Saldo Aktual ${depName} dikosongkan (status Belum Diperiksa). Master saldo tidak berubah.`
+            : `Saldo Aktual ${depName} tersimpan (${formatRupiah(actual)}, status ${status}).`,
+      };
+    }
+
+    const { error } = await supabaseClient.rpc('emura_upsert_daily_deposit_check', {
+      p_recap_date: recapDate,
+      p_shift_code: shiftCode,
+      p_cashier_scope: cashierScope,
+      p_deposit_account_id: input.depositAccountId,
+      p_system_opening_balance: roundCurrency(input.systemOpeningBalance),
+      p_system_in_amount: roundCurrency(input.systemInAmount),
+      p_system_sold_amount: roundCurrency(input.systemSoldAmount),
+      p_system_adjustment_amount: roundCurrency(input.systemAdjustmentAmount),
+      p_system_closing_balance: roundCurrency(input.systemClosingBalance),
+      p_actual_balance: input.actualBalance !== null ? roundCurrency(input.actualBalance) : null,
+      p_notes: input.notes?.trim() || null,
+    });
+    if (error) {
+      return {
+        ok: false,
+        message: `Gagal menyimpan Saldo Aktual ${depName}: ${error.message}`,
+      };
+    }
+    await refreshAll();
+    return {
+      ok: true,
+      message:
+        input.actualBalance === null
+          ? `Saldo Aktual ${depName} direset ke Belum Diisi.`
+          : `Saldo Aktual ${depName} (${formatRupiah(input.actualBalance)}) berhasil disimpan.`,
+    };
+  };
+
+  const saveDailyStockCheck = async (
+    input: SaveDailyStockCheckInput
+  ): Promise<MutationResult> => {
+    if (!user || user.role === 'GUDANG' || !canAccessModule('rekap_harian')) {
+      return {
+        ok: false,
+        message: 'Akses ditolak: Anda tidak memiliki izin menyimpan pemeriksaan stok fisik.',
+      };
+    }
+    if (input.actualQty !== null && (!Number.isFinite(input.actualQty) || input.actualQty < 0)) {
+      return { ok: false, message: 'Stok aktual tidak boleh bernilai negatif.' };
+    }
+    const recapDate = toJakartaYmd(input.recapDate);
+    const shiftCode: DailyShiftCode = input.shiftCode || 'ALL';
+    const cashierScope = user.role === 'KASIR' ? user.id : input.cashierScope || 'ALL';
+    const prod = products.find((p) => p.id === input.productId);
+    const prodName = prod?.name ?? 'Barang Fisik';
+
+    if (isDemoMode || !supabaseClient) {
+      if (user.role !== 'MASTER' && isLocalShiftClosed(recapDate, shiftCode, cashierScope)) {
+        return {
+          ok: false,
+          message: `Shift ${shiftCode} tanggal ${recapDate} sudah ditutup (CLOSED). Hanya MASTER yang dapat mengubah data.`,
+        };
+      }
+      const closing = roundQty(input.systemClosingQty);
+      const actual = input.actualQty !== null ? roundQty(input.actualQty) : null;
+      let variance = 0;
+      let status: OperationalCheckStatus = 'BELUM_DIPERIKSA';
+      if (actual !== null) {
+        const diff = roundQty(actual - closing);
+        if (Math.abs(diff) < 0.001) {
+          variance = 0;
+          status = 'SESUAI';
+        } else if (diff > 0) {
+          variance = diff;
+          status = 'KELEBIHAN';
+        } else {
+          variance = diff;
+          status = 'KEKURANGAN';
+        }
+      }
+      const nowIso = new Date().toISOString();
+      setDailyStockChecks((prev) => {
+        const existingIdx = prev.findIndex(
+          (c) =>
+            c.recapDate === recapDate &&
+            c.shiftCode === shiftCode &&
+            c.cashierScope === cashierScope &&
+            c.productId === input.productId
+        );
+        const nextRow: DailyStockCheckRecord = {
+          id: existingIdx >= 0 ? prev[existingIdx].id : makeId('stkchk'),
+          recapDate,
+          shiftCode,
+          cashierScope,
+          productId: input.productId,
+          sku: prod?.sku ?? '',
+          itemName: prodName,
+          unitName: (prod?.unitName || 'PCS').toUpperCase(),
+          systemOpeningQty: roundQty(input.systemOpeningQty),
+          systemPurchasedQty: roundQty(input.systemPurchasedQty),
+          systemSoldQty: roundQty(input.systemSoldQty),
+          systemAdjustmentQty: roundQty(input.systemAdjustmentQty),
+          systemClosingQty: closing,
+          actualQty: actual,
+          varianceQty: variance,
+          status,
+          notes: input.notes?.trim() || undefined,
+          checkedBy: user.id,
+          checkedByName: user.fullName,
+          updatedAt: nowIso,
+        };
+        if (existingIdx >= 0) {
+          const copy = [...prev];
+          copy[existingIdx] = nextRow;
+          return copy;
+        }
+        return [nextRow, ...prev];
+      });
+      appendLocalAudit(
+        'Rekap Harian',
+        'CHECK_DAILY_STOCK',
+        `Cek stok ${prodName} tgl ${recapDate} [${shiftCode}]: ${status}`
+      );
+      return {
+        ok: true,
+        message:
+          actual === null
+            ? `Stok Aktual ${prodName} dikosongkan (status Belum Diperiksa). Master stok tidak berubah.`
+            : `Stok Aktual ${prodName} tersimpan (${actual} ${prod?.unitName ?? 'PCS'}, status ${status}).`,
+      };
+    }
+
+    const { error } = await supabaseClient.rpc('emura_upsert_daily_stock_check', {
+      p_recap_date: recapDate,
+      p_shift_code: shiftCode,
+      p_cashier_scope: cashierScope,
+      p_product_id: input.productId,
+      p_system_opening_qty: roundQty(input.systemOpeningQty),
+      p_system_purchased_qty: roundQty(input.systemPurchasedQty),
+      p_system_sold_qty: roundQty(input.systemSoldQty),
+      p_system_adjustment_qty: roundQty(input.systemAdjustmentQty),
+      p_system_closing_qty: roundQty(input.systemClosingQty),
+      p_actual_qty: input.actualQty !== null ? roundQty(input.actualQty) : null,
+      p_notes: input.notes?.trim() || null,
+    });
+    if (error) {
+      return {
+        ok: false,
+        message: `Gagal menyimpan Stok Aktual ${prodName}: ${error.message}`,
+      };
+    }
+    await refreshAll();
+    return {
+      ok: true,
+      message:
+        input.actualQty === null
+          ? `Stok Aktual ${prodName} direset ke Belum Diisi.`
+          : `Stok Aktual ${prodName} (${input.actualQty}) berhasil disimpan.`,
+    };
+  };
+
+  const addDailyCashExpense = async (
+    input: AddDailyCashExpenseInput
+  ): Promise<MutationResult> => {
+    if (!user || user.role === 'GUDANG' || !canAccessModule('rekap_harian')) {
+      return {
+        ok: false,
+        message: 'Akses ditolak: Anda tidak memiliki izin menambah biaya pengeluaran harian.',
+      };
+    }
+    const cleanDesc = input.description.trim();
+    if (!cleanDesc) {
+      return { ok: false, message: 'Keterangan pengeluaran wajib diisi.' };
+    }
+    const amount = roundCurrency(Number(input.amount || 0));
+    if (!Number.isFinite(amount) || amount <= 0) {
+      return { ok: false, message: 'Nominal pengeluaran harus lebih besar dari Rp 0.' };
+    }
+    const recapDate = toJakartaYmd(input.recapDate);
+    const shiftCode: DailyShiftCode = input.shiftCode || 'ALL';
+    const paymentMethod = input.paymentMethod ?? 'TUNAI';
+    const targetCashierId =
+      user.role === 'KASIR'
+        ? user.id
+        : input.cashierId && input.cashierId !== 'ALL'
+          ? input.cashierId
+          : user.id;
+    const idempotencyKey =
+      input.idempotencyKey?.trim() ||
+      `DCE-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+
+    if (isDemoMode || !supabaseClient) {
+      if (dailyCashExpenses.some((x) => x.idempotencyKey === idempotencyKey)) {
+        return { ok: true, message: 'Biaya pengeluaran sudah tercatat sebelumnya.' };
+      }
+      if (user.role !== 'MASTER' && isLocalShiftClosed(recapDate, shiftCode, targetCashierId)) {
+        return {
+          ok: false,
+          message: `Shift ${shiftCode} tanggal ${recapDate} sudah ditutup (CLOSED). Hanya MASTER yang dapat menambah biaya.`,
+        };
+      }
+
+      const targetCashier = appUsers.find((u) => u.id === targetCashierId);
+      const cashierName = targetCashier?.fullName ?? user.fullName;
+      const nowIso = new Date().toISOString();
+      const tunaiCash = cashAccounts.find((c) => c.type === 'TUNAI' && c.isActive !== false)
+        ?? cashAccounts.find((c) => c.type === 'TUNAI');
+
+      let linkedExpenseId: string | null = null;
+      if (paymentMethod === 'TUNAI' && tunaiCash) {
+        if (tunaiCash.balance < amount) {
+          return {
+            ok: false,
+            message: `Saldo ${tunaiCash.name} (${formatRupiah(tunaiCash.balance)}) tidak mencukupi untuk pengeluaran ${formatRupiah(amount)}.`,
+          };
+        }
+        linkedExpenseId = makeId('exp');
+        const expenseCode = `BOP-${recapDate.replace(/-/g, '')}-${String(expenses.length + 1).padStart(3, '0')}`;
+        setCashAccounts((prev) =>
+          prev.map((c) =>
+            c.id === tunaiCash.id ? { ...c, balance: roundCurrency(c.balance - amount) } : c
+          )
+        );
+        setExpenses((prev) => [
+          {
+            id: linkedExpenseId!,
+            expenseCode,
+            entryType: 'OPERASIONAL',
+            description: cleanDesc,
+            cashAccountId: tunaiCash.id,
+            cashAccountName: tunaiCash.name,
+            amount,
+            entryDate: recapDate,
+            createdBy: user.fullName,
+            createdAt: nowIso,
+          },
+          ...prev,
+        ]);
+        const jLines = buildExpenseOrCapitalJournalLines({
+          idPrefix: 'jr-dce',
+          entryType: 'OPERASIONAL',
+          description: cleanDesc,
+          cashAccount: tunaiCash,
+          amount,
+        });
+        setJournalEntries((prev) => [
+          {
+            id: makeId('je-dce'),
+            entryDate: recapDate,
+            referenceType: 'EXPENSE',
+            referenceId: linkedExpenseId!,
+            referenceNumber: expenseCode,
+            description: `Biaya Pengeluaran Laci: ${cleanDesc} (${tunaiCash.name})`,
+            totalDebit: jLines.totalDebit,
+            totalCredit: jLines.totalCredit,
+            lines: jLines.lines,
+            createdBy: user.fullName,
+            createdAt: nowIso,
+          },
+          ...prev,
+        ]);
+      }
+
+      setDailyCashExpenses((prev) => [
+        {
+          id: makeId('dce'),
+          recapDate,
+          shiftCode,
+          cashierId: targetCashierId,
+          cashierName,
+          cashAccountId: tunaiCash?.id ?? null,
+          description: cleanDesc,
+          amount,
+          paymentMethod,
+          linkedExpenseId,
+          idempotencyKey,
+          isDeleted: false,
+          createdBy: user.id,
+          createdByName: user.fullName,
+          createdAt: nowIso,
+        },
+        ...prev,
+      ]);
+      appendLocalAudit(
+        'Rekap Harian',
+        'ADD_DAILY_CASH_EXPENSE',
+        `Tambah biaya pengeluaran ${recapDate} [${shiftCode}]: ${cleanDesc} ${formatRupiah(amount)}`
+      );
+      return {
+        ok: true,
+        message: `Biaya pengeluaran "${cleanDesc}" (${formatRupiah(amount)}) berhasil dicatat.`,
+      };
+    }
+
+    const { error } = await supabaseClient.rpc('emura_add_daily_cash_expense', {
+      p_recap_date: recapDate,
+      p_shift_code: shiftCode,
+      p_cashier_id: targetCashierId,
+      p_description: cleanDesc,
+      p_amount: amount,
+      p_idempotency_key: idempotencyKey,
+      p_payment_method: paymentMethod,
+    });
+    if (error) {
+      return {
+        ok: false,
+        message: `Gagal menambah biaya pengeluaran: ${error.message}`,
+      };
+    }
+    await refreshAll();
+    return {
+      ok: true,
+      message: `Biaya pengeluaran "${cleanDesc}" (${formatRupiah(amount)}) berhasil dicatat ke Laporan & KAS.`,
+    };
+  };
+
+  const cancelDailyCashExpense = async (
+    expenseId: string,
+    reason?: string
+  ): Promise<MutationResult> => {
+    if (!user || user.role === 'GUDANG' || !canAccessModule('rekap_harian')) {
+      return {
+        ok: false,
+        message: 'Akses ditolak: Anda tidak memiliki izin membatalkan biaya pengeluaran.',
+      };
+    }
+    const cleanReason = reason?.trim() || 'Dibatalkan dari Laporan Pendapatan Harian';
+
+    if (isDemoMode || !supabaseClient) {
+      const target = dailyCashExpenses.find((r) => r.id === expenseId);
+      if (!target) {
+        return { ok: false, message: 'Data biaya pengeluaran tidak ditemukan.' };
+      }
+      if (target.isDeleted) {
+        return { ok: false, message: 'Biaya pengeluaran ini sudah dibatalkan sebelumnya.' };
+      }
+      if (
+        user.role === 'KASIR' &&
+        target.cashierId !== user.id &&
+        target.createdBy !== user.id
+      ) {
+        return {
+          ok: false,
+          message: 'Kasir hanya dapat membatalkan biaya pengeluaran milik shift dirinya sendiri.',
+        };
+      }
+      if (
+        user.role !== 'MASTER' &&
+        isLocalShiftClosed(target.recapDate, target.shiftCode, target.cashierId)
+      ) {
+        return {
+          ok: false,
+          message: `Shift ${target.shiftCode} tanggal ${target.recapDate} sudah ditutup (CLOSED). Penghapusan biaya memerlukan otorisasi MASTER.`,
+        };
+      }
+
+      const nowIso = new Date().toISOString();
+      setDailyCashExpenses((prev) =>
+        prev.map((row) =>
+          row.id === expenseId
+            ? {
+                ...row,
+                isDeleted: true,
+                deletedAt: nowIso,
+                deletedBy: user.id,
+                deletedByName: user.fullName,
+                deleteReason: cleanReason,
+              }
+            : row
+        )
+      );
+
+      if (target.linkedExpenseId) {
+        if (target.cashAccountId && target.paymentMethod === 'TUNAI') {
+          setCashAccounts((prev) =>
+            prev.map((c) =>
+              c.id === target.cashAccountId
+                ? { ...c, balance: roundCurrency(c.balance + target.amount) }
+                : c
+            )
+          );
+        }
+        setExpenses((prev) => prev.filter((ex) => ex.id !== target.linkedExpenseId));
+        setJournalEntries((prev) =>
+          prev.filter(
+            (je) =>
+              !(je.referenceType === 'EXPENSE' && je.referenceId === target.linkedExpenseId)
+          )
+        );
+      }
+      appendLocalAudit(
+        'Rekap Harian',
+        'CANCEL_DAILY_CASH_EXPENSE',
+        `Batalkan biaya "${target.description}" (${formatRupiah(target.amount)}): ${cleanReason}`
+      );
+      return {
+        ok: true,
+        message: `Biaya "${target.description}" (${formatRupiah(target.amount)}) dibatalkan dan saldo KAS dikembalikan.`,
+      };
+    }
+
+    const { error } = await supabaseClient.rpc('emura_cancel_daily_cash_expense', {
+      p_expense_id: expenseId,
+      p_reason: cleanReason,
+    });
+    if (error) {
+      return {
+        ok: false,
+        message: `Gagal membatalkan biaya pengeluaran: ${error.message}`,
+      };
+    }
+    await refreshAll();
+    return {
+      ok: true,
+      message: 'Biaya pengeluaran berhasil dibatalkan (soft-delete beraudit) & saldo KAS dipulihkan.',
+    };
+  };
+
+  const submitDailyOperationalRecap = async (
+    input: SubmitDailyOperationalRecapInput
+  ): Promise<DailyCashierRecapResult> => {
+    if (!user || user.role === 'GUDANG' || !canAccessModule('rekap_harian')) {
+      return {
+        ok: false,
+        message: 'Akses ditolak: Anda tidak memiliki izin menyimpan Laporan Pendapatan Harian.',
+      };
+    }
+    if (
+      input.drawerCashAmount === null ||
+      input.drawerCashAmount === undefined ||
+      !Number.isFinite(input.drawerCashAmount)
+    ) {
+      return {
+        ok: false,
+        message: 'Uang Tunai Aktual di Laci wajib diisi (isi 0 jika laci kosong) sebelum menyimpan.',
+      };
+    }
+    if (input.drawerCashAmount < 0) {
+      return { ok: false, message: 'Uang Tunai Aktual di Laci tidak boleh bernilai negatif.' };
+    }
+    if (!Number.isFinite(input.openingDrawerCash) || input.openingDrawerCash < 0) {
+      return { ok: false, message: 'Saldo Awal Kas Laci tidak boleh bernilai negatif.' };
+    }
+
+    const recapDate = toJakartaYmd(input.recapDate);
+    const shiftCode: DailyShiftCode = input.shiftCode || 'ALL';
+    const targetCashierId =
+      user.role === 'KASIR'
+        ? user.id
+        : input.cashierId && input.cashierId !== 'ALL'
+          ? input.cashierId
+          : user.id;
+    const targetAccount = appUsers.find((u) => u.id === targetCashierId);
+    const cashierName =
+      targetAccount?.fullName ?? (targetCashierId === user.id ? user.fullName : 'Kasir');
+    const cashierUsername =
+      targetAccount?.username ?? (targetCashierId === user.id ? user.username : 'kasir');
+    const cashierRole =
+      targetAccount?.role ?? (targetCashierId === user.id ? user.role : 'KASIR');
+
+    const opening = roundCurrency(Math.max(0, input.openingDrawerCash));
+    const cashSales = roundCurrency(Math.max(0, input.cashSalesTotal));
+    const expensesOut = roundCurrency(Math.max(0, input.expensesTotal));
+    const otherMutation = roundCurrency(input.otherCashMutation || 0);
+    const expected = roundCurrency(opening + cashSales - expensesOut + otherMutation);
+    const actualDrawer = roundCurrency(Math.max(0, input.drawerCashAmount));
+    const diffExpectedMinusActual = roundCurrency(expected - actualDrawer);
+    const status: RecapVarianceStatus =
+      diffExpectedMinusActual > 0.009
+        ? 'KURANG'
+        : diffExpectedMinusActual < -0.009
+          ? 'LEBIH'
+          : 'PAS';
+    const varianceAmount = status === 'PAS' ? 0 : diffExpectedMinusActual;
+    const shiftStatus: 'OPEN' | 'CLOSED' = input.closeShift ? 'CLOSED' : 'OPEN';
+
+    if (isDemoMode || !supabaseClient) {
+      if (user.role !== 'MASTER' && isLocalShiftClosed(recapDate, shiftCode, targetCashierId)) {
+        return {
+          ok: false,
+          message: `Shift ${shiftCode} pada tanggal ${recapDate} sudah ditutup (CLOSED). Hanya MASTER yang dapat mengubah rekap.`,
+        };
+      }
+      const nowIso = new Date().toISOString();
+      const recapId = makeId('rkp');
+      const recapNumber = `RKP-${recapDate.replace(/-/g, '')}-${String(dailyCashierRecaps.length + 1).padStart(3, '0')}`;
+      const newRecord: DailyCashierRecapRecord = {
+        id: recapId,
+        recapNumber,
+        recapDate,
+        shiftCode,
+        shiftStatus,
+        cashierId: targetCashierId,
+        cashierName,
+        cashierUsername,
+        cashierRole,
+        openingDrawerCash: opening,
+        cashSalesTotal: cashSales,
+        otherCashMutation: otherMutation,
+        actualDrawerChecked: true,
+        point1Total: roundCurrency(input.point1Total),
+        point2Total: roundCurrency(opening + cashSales + otherMutation),
+        point3Total: expensesOut,
+        systemTargetTotal: expected,
+        drawerCashAmount: actualDrawer,
+        varianceAmount,
+        status,
+        notes: input.notes?.trim() || '',
+        point1Details: input.point1Details,
+        point2Details: input.point2Details,
+        point3Details: input.point3Details,
+        createdBy: user.fullName,
+        createdAt: nowIso,
+      };
+      setDailyCashierRecaps((prev) => [newRecord, ...prev]);
+      appendLocalAudit(
+        'Rekap Harian',
+        'SAVE_DAILY_RECAP_V2',
+        `Rekap Operasional ${recapNumber} (${cashierName} · ${shiftCode}) [${shiftStatus}] status ${status}`
+      );
+      return {
+        ok: true,
+        recap: newRecord,
+        message: `Laporan Pendapatan Harian ${recapNumber} (${cashierName} · ${shiftCode}) tersimpan (${status}${shiftStatus === 'CLOSED' ? ' · Shift Dikunci' : ''}).`,
+      };
+    }
+
+    const { data, error } = await supabaseClient.rpc('emura_save_daily_cashier_recap_v2', {
+      p_recap_date: recapDate,
+      p_shift_code: shiftCode,
+      p_cashier_id: targetCashierId,
+      p_opening_drawer_cash: opening,
+      p_cash_sales_total: cashSales,
+      p_expenses_total: expensesOut,
+      p_other_cash_mutation: otherMutation,
+      p_drawer_cash_amount: actualDrawer,
+      p_actual_drawer_checked: true,
+      p_close_shift: Boolean(input.closeShift),
+      p_notes: input.notes?.trim() || '',
+      p_point1_total: roundCurrency(input.point1Total),
+      p_point1_details: input.point1Details,
+      p_point2_details: input.point2Details,
+      p_point3_details: input.point3Details,
+      p_deposit_checks_snapshot: input.depositChecksSnapshot ?? [],
+      p_stock_checks_snapshot: input.stockChecksSnapshot ?? [],
+    });
+
+    if (error) {
+      return {
+        ok: false,
+        message: `Gagal menyimpan Laporan Pendapatan Harian: ${error.message}. Pastikan SQL Migrasi 0021 sudah dijalankan di Supabase.`,
+      };
+    }
+
+    const recapNo =
+      typeof data === 'object' && data !== null && 'recap_number' in data
+        ? String((data as Record<string, unknown>).recap_number)
+        : 'RKP';
+    await refreshAll();
+    return {
+      ok: true,
+      message: `Laporan Pendapatan Harian ${recapNo} (${cashierName}) berhasil disimpan (${status}${shiftStatus === 'CLOSED' ? ' · Shift Ditutup' : ''}).`,
     };
   };
 
@@ -6170,7 +7667,7 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
       p_amount: amount,
       p_notes: input.notes?.trim() || null,
     };
-    if (schemaVersion === '0020') {
+    if ((Number(schemaVersion ?? '0') || 0) >= 20) {
       transferPayload.p_entry_date = entryDate;
     }
 
@@ -7638,6 +9135,9 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
         stockTransfers,
         stockAdjustments,
         dailyCashierRecaps,
+        dailyDepositChecks,
+        dailyStockChecks,
+        dailyCashExpenses,
         expenses,
         depositTopups,
         depositTransfers,
@@ -7664,6 +9164,9 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
     stockTransfers,
     stockAdjustments,
     dailyCashierRecaps,
+    dailyDepositChecks,
+    dailyStockChecks,
+    dailyCashExpenses,
     expenses,
     depositTopups,
     depositTransfers,
@@ -7733,6 +9236,9 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
       setStockTransfers(d.stockTransfers);
       setStockAdjustments(Array.isArray(d.stockAdjustments) ? d.stockAdjustments : []);
       setDailyCashierRecaps(Array.isArray(d.dailyCashierRecaps) ? d.dailyCashierRecaps : []);
+      setDailyDepositChecks(Array.isArray(d.dailyDepositChecks) ? d.dailyDepositChecks : []);
+      setDailyStockChecks(Array.isArray(d.dailyStockChecks) ? d.dailyStockChecks : []);
+      setDailyCashExpenses(Array.isArray(d.dailyCashExpenses) ? d.dailyCashExpenses : []);
       setExpenses(d.expenses);
       setDepositTopups(d.depositTopups);
       setDepositTransfers(Array.isArray(d.depositTransfers) ? d.depositTransfers : []);
@@ -7780,6 +9286,10 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
       stockTransfers,
       stockAdjustments,
       dailyCashierRecaps,
+      dailyDepositChecks,
+      dailyStockChecks,
+      dailyCashExpenses,
+      depositBalanceAuditDeltas,
       customExpenseCategories,
       customerPayments,
       rewardRedemptions,
@@ -7838,8 +9348,24 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
       updatePurchase,
       deletePurchase,
       submitStockTransfer,
+      saveStockTransferDraft,
+      processStockTransfer,
+      updateStockTransfer,
+      cancelStockTransfer,
       submitStockAdjustment,
+      saveStockAdjustmentDraft,
+      submitStockAdjustmentApproval,
+      reviewStockAdjustment,
+      resyncStockAdjustmentSnapshot,
+      processStockAdjustment,
+      cancelStockAdjustment,
       submitDailyCashierRecap,
+      fetchDailyOperationalMovements,
+      saveDailyDepositCheck,
+      saveDailyStockCheck,
+      addDailyCashExpense,
+      cancelDailyCashExpense,
+      submitDailyOperationalRecap,
       payPurchaseDebt,
       cancelPurchaseApPayment,
       updatePurchaseApPayment,
@@ -7879,6 +9405,10 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
       stockTransfers,
       stockAdjustments,
       dailyCashierRecaps,
+      dailyDepositChecks,
+      dailyStockChecks,
+      dailyCashExpenses,
+      depositBalanceAuditDeltas,
       customExpenseCategories,
       customerPayments,
       rewardRedemptions,
@@ -7898,6 +9428,7 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
       getUserEffectivePermissions,
       searchPosProducts,
       lookupPosProductByExactCode,
+      fetchDailyOperationalMovements,
       exportFullBackup,
     ]
   );

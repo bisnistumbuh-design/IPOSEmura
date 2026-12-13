@@ -23,7 +23,6 @@ import {
 } from '../../utils/purchaseAndAccounting';
 import {
   canManageCatalogAndSuppliers,
-  canManageStockTransfer,
   canViewCostAndProfit,
 } from '../../utils/rbac';
 
@@ -1206,7 +1205,7 @@ export function MasterProductsTab() {
               <strong className="text-amber-800">{formatNumberId(stockAggregateTotals.mutated)}</strong>
             </span>
           </div>
-          {canAccessModule('pembelian') && user && canManageStockTransfer(user.role) && (
+          {canAccessModule('mutasi') && (
             <Link
               to="/mutasi"
               className="font-semibold text-[#0B5B43] hover:underline whitespace-nowrap"

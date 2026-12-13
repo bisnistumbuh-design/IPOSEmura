@@ -39,14 +39,32 @@ import {
   parseAndValidateBackupJson,
 } from '../src/utils/backupSerializer';
 import {
+  canApproveStockOpname,
   canBackdatePosSale,
+  canCancelProcessedStockOpname,
   canDeletePosTransactions,
   canDeleteSalesFromList,
   canManageStockTransfer,
+  canProcessStockOpname,
   canViewCashierShortageReport,
   resolveEffectiveModuleAccess,
   resolveEffectiveSensitiveFinance,
 } from '../src/utils/rbac';
+import {
+  cancelStockAdjustmentLocal,
+  cancelStockTransferLocal,
+  computeMutasiKpiSummary,
+  detectOpnameStaleStockConflicts,
+  filterAndSortPhysicalProductsForMutasi,
+  getNextStockAdjustmentNumber,
+  getNextStockTransferNumber,
+  processStockAdjustmentLocal,
+  processStockTransferLocal,
+  resolveOpnameItemStatusCheck,
+  saveOrUpdateMutasiDraftLocal,
+  saveOrUpdateOpnameDraftLocal,
+  updateStockTransferLocal,
+} from '../src/utils/stockWorkflow';
 import {
   cancelPurchaseApPaymentRecord,
   deleteDepositTransferRecord,
@@ -68,8 +86,14 @@ import {
 } from '../src/utils/cashierReport';
 import {
   buildDailyCashierRecapComputation,
+  buildDailyDigitalDepositReportRows,
+  buildDailyDrawerReconciliation,
+  buildDailyOperationalExpenses,
+  buildDailyPhysicalStockReportRows,
   evaluateDailyCashierVariance,
   filterAndSummarizeCashierRecaps,
+  parseOptionalNonNegativeInput,
+  resolveSaleShiftCode,
 } from '../src/utils/dailyRecapCalculator';
 import { filterSalesList } from '../src/utils/salesList';
 import {
@@ -87,7 +111,10 @@ import {
 } from '../src/utils/posCalculator';
 import type {
   CartItem,
+  DailyCashExpenseRecord,
   DailyCashierRecapRecord,
+  DailyDepositCheckRecord,
+  DailyStockCheckRecord,
   DiscountCodeRecord,
   SalesTransactionRecord,
 } from '../src/types/emura';
@@ -4224,6 +4251,1210 @@ test('Pencarian Barang POS: telko, telkomsel, 7gb, 7gb/7hr, telkomsel 7gb, SKU l
   assert.equal(posPageCode.includes('lookupPosProductByExactCode'), true);
 });
 
+test('Laporan Pendapatan Harian (Bagian 1): seluruh akun saldo digital tampil (terjual, tidak terjual, saldo 0, topup saja), pisah modal vs margin, dan cek saldo aktual non-destruktif', () => {
+  const targetDate = '2026-12-10';
+  const deposits = [
+    { ...DEMO_DEPOSIT_ACCOUNTS[0], id: 'dep-digi', code: 'DIGI', provider: 'Digipos', accountName: 'DIGIPOS', balance: 1_200_000, isActive: true },
+    { ...DEMO_DEPOSIT_ACCOUNTS[0], id: 'dep-dompul', code: 'DMP', provider: 'XL', accountName: 'Dompul/RITA', balance: 500_000, isActive: true },
+    { ...DEMO_DEPOSIT_ACCOUNTS[0], id: 'dep-zero', code: 'ZERO', provider: 'Bank', accountName: 'Bill Platina', balance: 0, isActive: true },
+    { ...DEMO_DEPOSIT_ACCOUNTS[0], id: 'dep-seabank', code: 'SEA', provider: 'SeaBank', accountName: 'SEABANK', balance: 250_000, isActive: true },
+    { ...DEMO_DEPOSIT_ACCOUNTS[0], id: 'dep-shopee', code: 'SHP', provider: 'ShopeePay', accountName: 'SHOPEEPAY', balance: 300_000, isActive: true },
+  ];
 
+  const baseProd = DEMO_PRODUCTS[0];
+  const products = [
+    { ...baseProd, id: 'dig-1', sku: 'PULSA-50', name: 'Pulsa Telkomsel 50K', productType: 'SALDO_DIGITAL' as const, depositAccountId: 'dep-digi', purchasePrice: 48_500, sellingPrice: 52_000 },
+  ];
+
+  // Topup ke Dompul tanpa penjualan pada targetDate, plus topup setelah targetDate ke DIGIPOS
+  const topups = [
+    {
+      id: 'top-1',
+      topupNumber: 'TOP-001',
+      depositAccountId: 'dep-dompul',
+      depositAccountName: 'Dompul/RITA',
+      cashAccountId: 'kas-1',
+      cashAccountName: 'Kas Laci',
+      nominal: 200_000,
+      adminFee: 0,
+      totalKasOut: 200_000,
+      notes: 'Tambah saldo Dompul',
+      createdBy: 'Owner',
+      createdAt: '2026-12-10T03:00:00.000Z',
+    },
+    {
+      id: 'top-after',
+      topupNumber: 'TOP-002',
+      depositAccountId: 'dep-digi',
+      depositAccountName: 'DIGIPOS',
+      cashAccountId: 'kas-1',
+      cashAccountName: 'Kas Laci',
+      nominal: 300_000,
+      adminFee: 0,
+      totalKasOut: 300_000,
+      notes: 'Topup besoknya',
+      createdBy: 'Owner',
+      createdAt: '2026-12-11T04:00:00.000Z',
+    },
+  ];
+
+  // Transfer antar saldo digital: SEABANK -> SHOPEEPAY 150.000 + admin 1.000 pada targetDate
+  const depTransfers = [
+    {
+      id: 'dtr-1',
+      transferNumber: 'DTR-001',
+      transferDate: targetDate,
+      fromDepositAccountId: 'dep-seabank',
+      fromDepositAccountName: 'SEABANK',
+      toDepositAccountId: 'dep-shopee',
+      toDepositAccountName: 'SHOPEEPAY',
+      amount: 150_000,
+      adminFee: 1_000,
+      totalFromOut: 151_000,
+      notes: 'Isi ShopeePay dari SeaBank',
+      createdBy: 'Master',
+      createdAt: '2026-12-10T05:00:00.000Z',
+    },
+  ];
+
+  // Penjualan DIGIPOS pada 2026-12-10 10:00 WIB (Shift PAGI):
+  // Harga jual ke pelanggan Rp 52.000, modal saldo terpotong Rp 48.500 -> Saldo Terjual wajib Rp 48.500!
+  const sales: SalesTransactionRecord[] = [
+    {
+      id: 'sale-dig-1',
+      invoiceNumber: 'INV-DIG-1',
+      saleDate: targetDate,
+      createdAt: '2026-12-10T03:00:00.000Z', // 10:00 WIB
+      cashierId: 'kasir-1',
+      cashierName: 'Nayla',
+      cashierUsername: 'nayla',
+      cashierRole: 'KASIR',
+      customerId: null,
+      customerCode: 'UMUM',
+      customerName: 'UMUM',
+      customerLevel: 'BARU',
+      paymentStatus: 'LUNAS',
+      subtotal: 52_000,
+      discountTotal: 0,
+      grandTotal: 52_000,
+      cogsTotal: 48_500,
+      cashAllocated: 52_000,
+      qrisAllocated: 0,
+      transferAllocated: 0,
+      receivableAmount: 0,
+      changeDue: 0,
+      transferAccountName: '',
+      items: [
+        {
+          id: 'sli-1',
+          productId: 'dig-1',
+          sku: 'PULSA-50',
+          itemName: 'Pulsa Telkomsel 50K',
+          productType: 'SALDO_DIGITAL',
+          depositAccountId: 'dep-digi',
+          purchasePrice: 48_500,
+          qty: 1,
+          unitPrice: 52_000,
+          lineTotal: 52_000,
+          depositOpeningBalance: 948_500,
+          depositClosingBalance: 900_000,
+        },
+      ],
+    },
+  ];
+
+  const depositChecks: DailyDepositCheckRecord[] = [
+    {
+      id: 'dc-1',
+      recapDate: targetDate,
+      shiftCode: 'ALL',
+      cashierScope: 'ALL',
+      depositAccountId: 'dep-digi',
+      accountName: 'DIGIPOS',
+      systemOpeningBalance: 948_500,
+      systemInAmount: 0,
+      systemSoldAmount: 48_500,
+      systemAdjustmentAmount: 0,
+      systemClosingBalance: 900_000,
+      actualBalance: 895_000, // Kurang Rp 5.000
+      varianceAmount: -5_000,
+      status: 'KEKURANGAN',
+      checkedByName: 'Nayla',
+      updatedAt: '2026-12-10T12:00:00.000Z',
+    },
+    {
+      id: 'dc-zero',
+      recapDate: targetDate,
+      shiftCode: 'ALL',
+      cashierScope: 'ALL',
+      depositAccountId: 'dep-zero',
+      accountName: 'Bill Platina',
+      systemOpeningBalance: 0,
+      systemInAmount: 0,
+      systemSoldAmount: 0,
+      systemAdjustmentAmount: 0,
+      systemClosingBalance: 0,
+      actualBalance: 0, // Nol eksplisit harus SESUAI, bukan Belum Diisi
+      varianceAmount: 0,
+      status: 'SESUAI',
+      checkedByName: 'Nayla',
+      updatedAt: '2026-12-10T12:00:00.000Z',
+    },
+  ];
+
+  const reportAll = buildDailyDigitalDepositReportRows({
+    recapDate: targetDate,
+    depositAccounts: deposits,
+    products,
+    salesTransactions: sales,
+    depositTopups: topups,
+    depositTransfers: depTransfers,
+    depositChecks,
+    activityFilter: 'ALL',
+  });
+
+  // Semua 5 akun tampil (termasuk tidak terjual & saldo 0 & topup saja)
+  assert.equal(reportAll.allRows.length, 5);
+  assert.equal(reportAll.filteredRows.length, 5);
+
+  const rowDigi = reportAll.allRows.find((r) => r.depositAccountId === 'dep-digi');
+  assert.ok(rowDigi);
+  // Balance saat ini 1.200.000, dikurangi topup besok 300.000 -> Closing 2026-12-10 = 900.000
+  // Terjual 48.500 (bukan 52.000 harga jual!) -> Opening 2026-12-10 = 948.500
+  assert.equal(rowDigi.closingBalance, 900_000);
+  assert.equal(rowDigi.soldAmount, 48_500);
+  assert.equal(rowDigi.salesRevenue, 52_000);
+  assert.equal(rowDigi.estimatedMargin, 3_500);
+  assert.equal(rowDigi.openingBalance, 948_500);
+  assert.equal(rowDigi.actualBalance, 895_000);
+  assert.equal(rowDigi.varianceAmount, -5_000);
+  assert.equal(rowDigi.status, 'KEKURANGAN');
+
+  const rowDompul = reportAll.allRows.find((r) => r.depositAccountId === 'dep-dompul');
+  assert.ok(rowDompul);
+  assert.equal(rowDompul.openingBalance, 300_000);
+  assert.equal(rowDompul.inAmount, 200_000);
+  assert.equal(rowDompul.soldAmount, 0);
+  assert.equal(rowDompul.closingBalance, 500_000);
+  assert.equal(rowDompul.actualBalance, null);
+  assert.equal(rowDompul.status, 'BELUM_DIPERIKSA');
+
+  const rowZero = reportAll.allRows.find((r) => r.depositAccountId === 'dep-zero');
+  assert.ok(rowZero);
+  assert.equal(rowZero.openingBalance, 0);
+  assert.equal(rowZero.closingBalance, 0);
+  assert.equal(rowZero.actualBalance, 0);
+  assert.equal(rowZero.status, 'SESUAI');
+
+  const rowSea = reportAll.allRows.find((r) => r.depositAccountId === 'dep-seabank');
+  const rowShopee = reportAll.allRows.find((r) => r.depositAccountId === 'dep-shopee');
+  assert.ok(rowSea && rowShopee);
+  assert.equal(rowSea.adjustmentAmount, -151_000);
+  assert.equal(rowSea.openingBalance, 401_000);
+  assert.equal(rowShopee.inAmount, 150_000);
+  assert.equal(rowShopee.openingBalance, 150_000);
+
+  // Filter Terjual / Tidak Terjual & Pencarian
+  const onlySold = buildDailyDigitalDepositReportRows({
+    recapDate: targetDate,
+    depositAccounts: deposits,
+    products,
+    salesTransactions: sales,
+    depositTopups: topups,
+    depositTransfers: depTransfers,
+    activityFilter: 'TERJUAL',
+  });
+  assert.equal(onlySold.filteredRows.length, 1);
+  assert.equal(onlySold.filteredRows[0].depositAccountId, 'dep-digi');
+
+  const onlyUnsold = buildDailyDigitalDepositReportRows({
+    recapDate: targetDate,
+    depositAccounts: deposits,
+    products,
+    salesTransactions: sales,
+    depositTopups: topups,
+    depositTransfers: depTransfers,
+    activityFilter: 'TIDAK_TERJUAL',
+    searchQuery: 'platina',
+  });
+  assert.equal(onlyUnsold.filteredRows.length, 1);
+  assert.equal(onlyUnsold.filteredRows[0].depositAccountId, 'dep-zero');
+
+  // Validasi input negatif ditolak, kosong = null, nol diizinkan
+  assert.deepEqual(parseOptionalNonNegativeInput(''), { valid: true, value: null });
+  assert.deepEqual(parseOptionalNonNegativeInput('0'), { valid: true, value: 0 });
+  assert.equal(parseOptionalNonNegativeInput('-500').valid, false);
+});
+
+test('Laporan Pendapatan Harian (Bagian 2): seluruh barang fisik, mutasi beli/transfer/opname/hadiah, multi-satuan tidak dicampur, & pagination >100 SKU', () => {
+  const targetDate = '2026-12-10';
+  const baseProd = DEMO_PRODUCTS[0];
+  const pA = {
+    ...baseProd,
+    id: 'phy-a',
+    sku: 'VCR-TSEL-7GB',
+    barcode: '899000111',
+    name: 'Voucher Telkomsel 7GB/7hr',
+    productType: 'FISIK' as const,
+    unitName: 'PCS',
+    stockToko: 18,
+    stockGudang: 20,
+    stockQty: 38,
+    isActive: true,
+  };
+  const pB = {
+    ...baseProd,
+    id: 'phy-b',
+    sku: 'KRT-BOX-01',
+    barcode: '899000222',
+    name: 'Kartu Perdana Paket',
+    productType: 'FISIK' as const,
+    unitName: 'BOX',
+    stockToko: 4,
+    stockGudang: 10,
+    stockQty: 14,
+    isActive: true,
+  };
+  const extraCatalog = Array.from({ length: 123 }, (_, i) => ({
+    ...baseProd,
+    id: `phy-extra-${i + 1}`,
+    sku: `SKU-EX-${String(i + 1).padStart(3, '0')}`,
+    barcode: `888000${String(i + 1).padStart(3, '0')}`,
+    name: `Produk Fisik Katalog ${i + 1}`,
+    productType: 'FISIK' as const,
+    unitName: i % 2 === 0 ? 'PCS' : 'PACK',
+    stockToko: 0,
+    stockGudang: 0,
+    stockQty: 0,
+    isActive: true,
+  }));
+
+  const allProducts = [pA, pB, ...extraCatalog];
+
+  // Pembelian ke TOKO (pA +5 pcs) dan ke GUDANG (pB +2 box) pada targetDate
+  const purchases = [
+    {
+      id: 'pur-toko',
+      invoiceNumber: 'PB-01',
+      supplierInvoiceNo: 'SUP-01',
+      purchaseDate: targetDate,
+      supplierId: 'sup-1',
+      supplierName: 'Supplier A',
+      targetLocation: 'TOKO' as const,
+      paymentMethod: 'TUNAI_KAS' as const,
+      cashAccountId: 'kas-1',
+      cashAccountName: 'Kas Laci',
+      paymentStatus: 'LUNAS' as const,
+      subtotal: 100_000,
+      otherCost: 0,
+      grandTotal: 100_000,
+      paidAmount: 100_000,
+      remainingDebt: 0,
+      notes: '',
+      createdBy: 'Admin',
+      createdAt: '2026-12-10T02:00:00.000Z',
+      items: [
+        {
+          id: 'pi-1',
+          productId: 'phy-a',
+          sku: pA.sku,
+          itemName: pA.name,
+          categoryCode: 'VCR',
+          qty: 5,
+          unitCost: 20_000,
+          lineTotal: 100_000,
+        },
+      ],
+    },
+    {
+      id: 'pur-gudang',
+      invoiceNumber: 'PB-02',
+      supplierInvoiceNo: 'SUP-02',
+      purchaseDate: targetDate,
+      supplierId: 'sup-1',
+      supplierName: 'Supplier A',
+      targetLocation: 'GUDANG' as const,
+      paymentMethod: 'TUNAI_KAS' as const,
+      cashAccountId: 'kas-1',
+      cashAccountName: 'Kas Laci',
+      paymentStatus: 'LUNAS' as const,
+      subtotal: 200_000,
+      otherCost: 0,
+      grandTotal: 200_000,
+      paidAmount: 200_000,
+      remainingDebt: 0,
+      notes: '',
+      createdBy: 'Admin',
+      createdAt: '2026-12-10T02:30:00.000Z',
+      items: [
+        {
+          id: 'pi-2',
+          productId: 'phy-b',
+          sku: pB.sku,
+          itemName: pB.name,
+          categoryCode: 'KRT',
+          qty: 2,
+          unitCost: 100_000,
+          lineTotal: 200_000,
+        },
+      ],
+    },
+  ];
+
+  // Transfer Gudang -> Toko (+3 pcs pA), Opname Toko (-1 pcs pA)
+  const stockTransfers = [
+    {
+      id: 'trf-1',
+      transferNumber: 'TRF-1',
+      transferDate: targetDate,
+      fromLocation: 'GUDANG' as const,
+      toLocation: 'TOKO' as const,
+      notes: '',
+      createdBy: 'Gudang',
+      totalQty: 3,
+      createdAt: '2026-12-10T03:00:00.000Z',
+      items: [{ id: 'ti-1', productId: 'phy-a', sku: pA.sku, itemName: pA.name, qty: 3 }],
+    },
+  ];
+
+  const stockAdjustments = [
+    {
+      id: 'adj-1',
+      adjustmentNumber: 'OPN-1',
+      adjustmentDate: targetDate,
+      location: 'TOKO' as const,
+      notes: 'Rusak 1',
+      totalPlusQty: 0,
+      totalMinusQty: 1,
+      netValueDelta: -20_000,
+      createdBy: 'Admin',
+      createdAt: '2026-12-10T04:00:00.000Z',
+      items: [
+        {
+          id: 'ai-1',
+          productId: 'phy-a',
+          sku: pA.sku,
+          itemName: pA.name,
+          location: 'TOKO' as const,
+          systemQty: 19,
+          actualQty: 18,
+          diffQty: -1,
+          unitCost: 20_000,
+          valueDelta: -20_000,
+          reason: 'Rusak',
+        },
+      ],
+    },
+  ];
+
+  // Terjual 4 pcs pA pada targetDate
+  const sales: SalesTransactionRecord[] = [
+    {
+      id: 'sale-phy-1',
+      invoiceNumber: 'INV-PHY-1',
+      saleDate: targetDate,
+      createdAt: '2026-12-10T08:00:00.000Z', // 15:00 WIB (SIANG)
+      cashierId: 'kasir-1',
+      cashierName: 'Nayla',
+      cashierUsername: 'nayla',
+      cashierRole: 'KASIR',
+      customerId: null,
+      customerCode: 'UMUM',
+      customerName: 'UMUM',
+      customerLevel: 'BARU',
+      paymentStatus: 'LUNAS',
+      subtotal: 120_000,
+      discountTotal: 0,
+      grandTotal: 120_000,
+      cogsTotal: 80_000,
+      cashAllocated: 120_000,
+      qrisAllocated: 0,
+      transferAllocated: 0,
+      receivableAmount: 0,
+      changeDue: 0,
+      transferAccountName: '',
+      items: [
+        {
+          id: 'sli-phy-1',
+          productId: 'phy-a',
+          sku: pA.sku,
+          itemName: pA.name,
+          productType: 'FISIK',
+          purchasePrice: 20_000,
+          qty: 4,
+          unitPrice: 30_000,
+          lineTotal: 120_000,
+        },
+      ],
+    },
+  ];
+
+  const stockChecks: DailyStockCheckRecord[] = [
+    {
+      id: 'sc-1',
+      recapDate: targetDate,
+      shiftCode: 'ALL',
+      cashierScope: 'ALL',
+      productId: 'phy-a',
+      sku: pA.sku,
+      itemName: pA.name,
+      unitName: 'PCS',
+      systemOpeningQty: 15,
+      systemPurchasedQty: 5,
+      systemSoldQty: 4,
+      systemAdjustmentQty: 2,
+      systemClosingQty: 18,
+      actualQty: 17, // kurang 1
+      varianceQty: -1,
+      status: 'KEKURANGAN',
+      checkedByName: 'Nayla',
+      updatedAt: '2026-12-10T11:00:00.000Z',
+    },
+  ];
+
+  const page1 = buildDailyPhysicalStockReportRows({
+    recapDate: targetDate,
+    products: allProducts,
+    salesTransactions: sales,
+    purchases,
+    stockTransfers,
+    stockAdjustments,
+    stockChecks,
+    page: 1,
+    pageSize: 20,
+  });
+
+  // 125 barang fisik, 7 halaman
+  assert.equal(page1.allRows.length, 125);
+  assert.equal(page1.pagedRows.length, 20);
+  assert.equal(page1.totalPages, 7);
+
+  const page7 = buildDailyPhysicalStockReportRows({
+    recapDate: targetDate,
+    products: allProducts,
+    salesTransactions: sales,
+    purchases,
+    stockTransfers,
+    stockAdjustments,
+    stockChecks,
+    page: 7,
+    pageSize: 20,
+  });
+  assert.equal(page7.pagedRows.length, 5);
+
+  // Cek pA: Closing=18, Beli Toko=5, Terjual=4, Adj=(+3 - 1)=+2 -> Opening = 18 - (5 - 4 + 2) = 15
+  const rowA = page1.allRows.find((r) => r.productId === 'phy-a');
+  assert.ok(rowA);
+  assert.equal(rowA.openingQty, 15);
+  assert.equal(rowA.purchasedQty, 5);
+  assert.equal(rowA.soldQty, 4);
+  assert.equal(rowA.adjustmentQty, 2);
+  assert.equal(rowA.closingQty, 18);
+  assert.equal(rowA.actualQty, 17);
+  assert.equal(rowA.varianceQty, -1);
+  assert.equal(rowA.status, 'KEKURANGAN');
+
+  // Cek pB: Beli ke Gudang TIDAK menaikkan purchasedQty Toko (tetap 0) dan ada catatan Gudang
+  const rowB = page1.allRows.find((r) => r.productId === 'phy-b');
+  assert.ok(rowB);
+  assert.equal(rowB.purchasedQty, 0);
+  assert.equal(rowB.gudangPurchasedQty, 2);
+  assert.equal(rowB.closingQty, 4);
+  assert.equal(rowB.actualQty, null);
+  assert.equal(rowB.status, 'BELUM_DIPERIKSA');
+
+  // Ringkasan satuan terpisah (BOX, PACK, PCS tidak digabung menjadi satu angka)
+  assert.equal(page1.unitSummaries.map((u) => u.unitName).join(','), 'BOX,PACK,PCS');
+  const boxSummary = page1.unitSummaries.find((u) => u.unitName === 'BOX');
+  const pcsSummary = page1.unitSummaries.find((u) => u.unitName === 'PCS');
+  assert.equal(boxSummary?.totalClosing, 4);
+  assert.equal(pcsSummary?.totalSold, 4);
+
+  // Pencarian multi-kata tidak berurutan (nama, SKU, barcode)
+  const searchUnordered = buildDailyPhysicalStockReportRows({
+    recapDate: targetDate,
+    products: allProducts,
+    salesTransactions: sales,
+    purchases,
+    stockTransfers,
+    stockAdjustments,
+    searchQuery: '7hr telkomsel',
+  });
+  assert.equal(searchUnordered.filteredRows.length, 1);
+  assert.equal(searchUnordered.filteredRows[0].productId, 'phy-a');
+
+  const searchByBarcode = buildDailyPhysicalStockReportRows({
+    recapDate: targetDate,
+    products: allProducts,
+    salesTransactions: sales,
+    purchases,
+    stockTransfers,
+    stockAdjustments,
+    searchQuery: '899000222',
+  });
+  assert.equal(searchByBarcode.filteredRows.length, 1);
+  assert.equal(searchByBarcode.filteredRows[0].productId, 'phy-b');
+});
+
+test('Laporan Pendapatan Harian (Bagian 3 & 4): Biaya Pengeluaran soft-delete tanpa double count, split bayar campuran laci tunai saja, shift filter, & selisih kas', () => {
+  const targetDate = '2026-12-10';
+  const cashAccounts = [
+    { id: 'kas-tunai', code: 'KAS-1', name: 'Kas Laci Toko', type: 'TUNAI' as const, balance: 1_000_000, isActive: true },
+    { id: 'kas-bca', code: 'BCA-1', name: 'Bank BCA', type: 'BANK' as const, balance: 2_000_000, isActive: true },
+  ];
+
+  // Bagian 3: Biaya Pengeluaran
+  const dailyCashExpenses: DailyCashExpenseRecord[] = [
+    {
+      id: 'dce-1',
+      recapDate: targetDate,
+      shiftCode: 'PAGI',
+      cashierId: 'kasir-1',
+      cashierName: 'Nayla',
+      cashAccountId: 'kas-tunai',
+      description: 'Beli kertas struk',
+      amount: 25_000,
+      paymentMethod: 'TUNAI',
+      linkedExpenseId: 'exp-linked-1',
+      idempotencyKey: 'k-1',
+      isDeleted: false,
+      createdBy: 'kasir-1',
+      createdByName: 'Nayla',
+      createdAt: '2026-12-10T03:00:00.000Z',
+    },
+    {
+      id: 'dce-2-deleted',
+      recapDate: targetDate,
+      shiftCode: 'PAGI',
+      cashierId: 'kasir-1',
+      cashierName: 'Nayla',
+      cashAccountId: 'kas-tunai',
+      description: 'Salah input parkir',
+      amount: 10_000,
+      paymentMethod: 'TUNAI',
+      linkedExpenseId: null,
+      idempotencyKey: 'k-2',
+      isDeleted: true,
+      deletedAt: '2026-12-10T03:30:00.000Z',
+      deletedByName: 'Nayla',
+      deleteReason: 'Salah nominal',
+      createdBy: 'kasir-1',
+      createdByName: 'Nayla',
+      createdAt: '2026-12-10T03:10:00.000Z',
+    },
+  ];
+
+  const expenses = [
+    // Linked ke dce-1 -> wajib terdeduplikasi (tidak dihitung 2x!)
+    {
+      id: 'exp-linked-1',
+      expenseCode: 'BOP-01',
+      entryType: 'OPERASIONAL' as const,
+      description: 'Beli kertas struk',
+      cashAccountId: 'kas-tunai',
+      cashAccountName: 'Kas Laci Toko',
+      amount: 25_000,
+      entryDate: targetDate,
+      createdBy: 'Nayla',
+      createdAt: '2026-12-10T03:00:00.000Z',
+    },
+    // Pengeluaran dari modul Akuntansi (tidak terkait dce) via BANK -> tidak masuk tunai laci
+    {
+      id: 'exp-bank-1',
+      expenseCode: 'BOP-02',
+      entryType: 'OPERASIONAL' as const,
+      description: 'Bayar internet bank',
+      cashAccountId: 'kas-bca',
+      cashAccountName: 'Bank BCA',
+      amount: 200_000,
+      entryDate: targetDate,
+      createdBy: 'Admin',
+      createdAt: '2026-12-10T04:00:00.000Z',
+    },
+  ];
+
+  const expReport = buildDailyOperationalExpenses({
+    recapDate: targetDate,
+    shiftCode: 'PAGI',
+    cashierId: 'kasir-1',
+    cashierName: 'Nayla',
+    dailyCashExpenses,
+    expenses,
+    cashAccounts,
+  });
+
+  assert.equal(expReport.activeRows.length, 1);
+  assert.equal(expReport.cancelledRows.length, 1);
+  assert.equal(expReport.totalCashExpenses, 25_000);
+
+  // Bagian 4: Penjualan tunai + campuran (QRIS/Transfer/Piutang dikecualikan dari laci)
+  const sales: SalesTransactionRecord[] = [
+    // Shift PAGI (09:30 WIB): Tunai 60.000 + QRIS 40.000
+    {
+      id: 's-pagi-1',
+      invoiceNumber: 'INV-P1',
+      saleDate: targetDate,
+      createdAt: '2026-12-10T02:30:00.000Z',
+      cashierId: 'kasir-1',
+      cashierName: 'Nayla',
+      cashierUsername: 'nayla',
+      cashierRole: 'KASIR',
+      customerId: null,
+      customerCode: 'UMUM',
+      customerName: 'UMUM',
+      customerLevel: 'BARU',
+      paymentStatus: 'LUNAS',
+      subtotal: 100_000,
+      discountTotal: 0,
+      grandTotal: 100_000,
+      cogsTotal: 80_000,
+      cashAllocated: 60_000,
+      qrisAllocated: 40_000,
+      transferAllocated: 0,
+      receivableAmount: 0,
+      changeDue: 0,
+      transferAccountName: '',
+      items: [],
+    },
+    // Shift SIANG (15:00 WIB): Transfer 150.000 (tunai 0) -> tidak masuk Shift PAGI & tidak masuk kas laci
+    {
+      id: 's-siang-1',
+      invoiceNumber: 'INV-S1',
+      saleDate: targetDate,
+      createdAt: '2026-12-10T08:00:00.000Z',
+      cashierId: 'kasir-1',
+      cashierName: 'Nayla',
+      cashierUsername: 'nayla',
+      cashierRole: 'KASIR',
+      customerId: null,
+      customerCode: 'UMUM',
+      customerName: 'UMUM',
+      customerLevel: 'BARU',
+      paymentStatus: 'LUNAS',
+      subtotal: 150_000,
+      discountTotal: 0,
+      grandTotal: 150_000,
+      cogsTotal: 120_000,
+      cashAllocated: 0,
+      qrisAllocated: 0,
+      transferAllocated: 150_000,
+      receivableAmount: 0,
+      changeDue: 0,
+      transferAccountName: 'Bank BCA',
+      items: [],
+    },
+  ];
+
+  assert.equal(resolveSaleShiftCode(sales[0]), 'PAGI');
+  assert.equal(resolveSaleShiftCode(sales[1]), 'SIANG');
+
+  // Saat Uang Tunai Aktual kosong (null) -> status BELUM_DIPERIKSA
+  const reconUnchecked = buildDailyDrawerReconciliation({
+    recapDate: targetDate,
+    cashierId: 'kasir-1',
+    shiftCode: 'PAGI',
+    openingDrawerCash: 100_000,
+    otherCashMutation: 0,
+    actualDrawerCash: null,
+    salesTransactions: sales,
+    cashExpensesTotal: expReport.totalCashExpenses,
+  });
+  // Expected = 100.000 (awal) + 60.000 (tunai) - 25.000 (biaya) = 135.000
+  assert.equal(reconUnchecked.cashSalesTotal, 60_000);
+  assert.equal(reconUnchecked.qrisSalesTotal, 40_000);
+  assert.equal(reconUnchecked.expectedDrawerCash, 135_000);
+  assert.equal(reconUnchecked.status, 'BELUM_DIPERIKSA');
+  assert.equal(reconUnchecked.drawerVariance, null);
+
+  // Saat Uang Tunai Aktual = 130.000 -> Kurang 5.000 (Actual - Expected = -5000; legacyVariance = +5000)
+  const reconKurang = buildDailyDrawerReconciliation({
+    recapDate: targetDate,
+    cashierId: 'kasir-1',
+    shiftCode: 'PAGI',
+    openingDrawerCash: 100_000,
+    otherCashMutation: 0,
+    actualDrawerCash: 130_000,
+    salesTransactions: sales,
+    cashExpensesTotal: expReport.totalCashExpenses,
+  });
+  assert.equal(reconKurang.status, 'KURANG');
+  assert.equal(reconKurang.drawerVariance, -5_000);
+  assert.equal(reconKurang.legacyStatus, 'KURANG');
+  assert.equal(reconKurang.legacyVarianceAmount, 5_000);
+
+  // Saat Uang Tunai Aktual = 0 pada ekspektasi > 0 -> valid, bukan null
+  const reconZero = buildDailyDrawerReconciliation({
+    recapDate: targetDate,
+    cashierId: 'kasir-1',
+    shiftCode: 'PAGI',
+    openingDrawerCash: 100_000,
+    otherCashMutation: 0,
+    actualDrawerCash: 0,
+    salesTransactions: sales,
+    cashExpensesTotal: expReport.totalCashExpenses,
+  });
+  assert.equal(reconZero.actualDrawerCash, 0);
+  assert.equal(reconZero.status, 'KURANG');
+  assert.equal(reconZero.drawerVariance, -135_000);
+});
+
+test('SQL Migrasi 0021 & UI RekapHarianPage Sistem Tab: default Laporan Saldo, tab Laporan Barang penuh, tanpa 2 kolom & tanpa filter aktivitas', () => {
+  const sqlPath = path.resolve(
+    process.cwd(),
+    'supabase',
+    'migrations',
+    '0021_daily_operational_report.sql'
+  );
+  const sql = fs.readFileSync(sqlPath, 'utf8');
+  assert.equal(sql.includes("'version', '0021'"), true);
+  assert.equal(sql.includes("'daily_operational_report_ready', TRUE"), true);
+  assert.equal(sql.includes('CREATE TABLE IF NOT EXISTS public.daily_deposit_checks'), true);
+  assert.equal(sql.includes('CREATE TABLE IF NOT EXISTS public.daily_stock_checks'), true);
+  assert.equal(sql.includes('CREATE TABLE IF NOT EXISTS public.daily_cash_expenses'), true);
+  assert.equal(sql.includes('emura_get_daily_operational_movements'), true);
+  assert.equal(sql.includes('emura_upsert_daily_deposit_check'), true);
+  assert.equal(sql.includes('emura_upsert_daily_stock_check'), true);
+  assert.equal(sql.includes('emura_add_daily_cash_expense'), true);
+  assert.equal(sql.includes('emura_cancel_daily_cash_expense'), true);
+  assert.equal(sql.includes('emura_save_daily_cashier_recap_v2'), true);
+  assert.equal(sql.includes('emura_is_recap_shift_closed'), true);
+  assert.equal(sql.includes("v_role <> 'MASTER' AND public.emura_is_recap_shift_closed"), true);
+  assert.equal(sql.includes('DELETE FROM public.daily_deposit_checks'), true);
+  assert.equal(sql.includes('DELETE FROM public.daily_stock_checks'), true);
+  assert.equal(sql.includes('DELETE FROM public.daily_cash_expenses'), true);
+
+  const pageCode = fs.readFileSync(
+    path.resolve(process.cwd(), 'src', 'pages', 'RekapHarianPage.tsx'),
+    'utf8'
+  );
+  // Judul, deskripsi, dan filter utama tetap utuh
+  assert.equal(pageCode.includes('Laporan Pendapatan Harian'), true);
+  assert.equal(
+    pageCode.includes(
+      'Laporan saldo digital, penjualan barang fisik, biaya pengeluaran, dan pemeriksaan kas harian berdasarkan tanggal serta shift kasir.'
+    ),
+    true
+  );
+  assert.equal(pageCode.includes('Tanggal Rekap'), true);
+  assert.equal(pageCode.includes('Kasir Aktif'), true);
+  assert.equal(pageCode.includes('Shift Operasional'), true);
+  assert.equal(pageCode.includes('Segarkan'), true);
+
+  // Tata letak dua kolom berdampingan dihapus, diganti sistem Tab penuh aksesibel
+  assert.equal(pageCode.includes('lg:grid-cols-2'), false);
+  assert.equal(pageCode.includes("useState<DailyReportTab>('SALDO')"), true);
+  assert.equal(pageCode.includes('role="tablist"'), true);
+  assert.equal(pageCode.includes('role="tab"'), true);
+  assert.equal(pageCode.includes('role="tabpanel"'), true);
+  assert.equal(pageCode.includes('Laporan Saldo'), true);
+  assert.equal(pageCode.includes('Laporan Barang'), true);
+  assert.equal(pageCode.includes("activeTab === 'SALDO'"), true);
+  assert.equal(pageCode.includes("activeTab === 'BARANG'"), true);
+  assert.equal(pageCode.includes('handleTabKeyDown'), true);
+  assert.equal(pageCode.includes('lg:min-w-0'), true);
+  assert.equal(pageCode.includes('overflow-x-auto'), true);
+
+  // Filter aktivitas Semua / Terjual / Tidak Terjual dihapus dari kedua panel
+  assert.equal(pageCode.includes('depFilter'), false);
+  assert.equal(pageCode.includes('physFilter'), false);
+  assert.equal(pageCode.includes('TIDAK_TERJUAL'), false);
+  assert.equal(pageCode.includes('OperationalActivityFilter'), false);
+
+  // Pencarian independen & pelindungan draft belum disimpan saat pindah tab / ganti filter
+  assert.equal(pageCode.includes('depSearch'), true);
+  assert.equal(pageCode.includes('physSearch'), true);
+  assert.equal(pageCode.includes('depDrafts'), true);
+  assert.equal(pageCode.includes('physDrafts'), true);
+  assert.equal(pageCode.includes('beforeunload'), true);
+  assert.equal(pageCode.includes('pendingScopeChange'), true);
+
+  // Bagian 1, 2, 3, 4 lengkap & tetap tersedia di bawah area tab
+  assert.equal(pageCode.includes('1. Laporan Penjualan Saldo Digital'), true);
+  assert.equal(pageCode.includes('2. Laporan Penjualan Barang Fisik'), true);
+  assert.equal(pageCode.includes('3. Biaya Pengeluaran'), true);
+  assert.equal(pageCode.includes('4. Jumlah Uang di Laci'), true);
+  assert.equal(pageCode.includes('Total Biaya Pengeluaran:'), true);
+  assert.equal(pageCode.includes('Simpan Rekap'), true);
+});
+
+test('Pemisahan Menu Mutasi Stok (Gudang -> Toko): Draft, Proses, Edit, Batal Soft-Cancel, Idempotensi, 0-Stock Block, & KPI', () => {
+  const products = [
+    {
+      ...DEMO_PRODUCTS[0],
+      id: 'p-gdg-1',
+      sku: 'PRD-001',
+      name: 'Kartu Perdana Telkomsel 3GB',
+      productType: 'FISIK' as const,
+      stockGudang: 25,
+      stockToko: 5,
+      stockQty: 30,
+      purchasePrice: 12_000,
+      isActive: true,
+    },
+    {
+      ...DEMO_PRODUCTS[0],
+      id: 'p-gdg-zero',
+      sku: 'PRD-002',
+      name: 'Voucher XL 10GB',
+      productType: 'FISIK' as const,
+      stockGudang: 0,
+      stockToko: 10,
+      stockQty: 10,
+      purchasePrice: 20_000,
+      isActive: true,
+    },
+  ];
+
+  // Pencarian mutasi menampilkan produk stok 0 agar kasir/gudang jelas melihat stoknya 0 (bukan hilang misterius)
+  const searchZero = filterAndSortPhysicalProductsForMutasi(products, 'voucher xl');
+  assert.equal(searchZero.length, 1);
+  assert.equal(searchZero[0].id, 'p-gdg-zero');
+  assert.equal(resolveProductStocks(searchZero[0]).stockGudang, 0);
+
+  // Format penomoran MTS-YYYYMMDD-XXXX
+  const docNo1 = getNextStockTransferNumber([], '2026-12-12');
+  assert.equal(docNo1, 'MTS-20261212-0001');
+
+  // Simpan sebagai DRAFT -> TIDAK mengubah stok Gudang ataupun Toko
+  const draftRes = saveOrUpdateMutasiDraftLocal({
+    transferDate: '2026-12-12',
+    notes: 'Persiapan display pagi',
+    items: [{ productId: 'p-gdg-1', qty: 10 }],
+    products,
+    transfers: [],
+    actorName: 'Staf Gudang',
+    actorUsername: 'gudang1',
+    actorRole: 'GUDANG',
+    idempotencyKey: 'idem-mut-1',
+  });
+  assert.equal(draftRes.ok, true);
+  if (!draftRes.ok) return;
+  assert.equal(draftRes.record.transferNumber, 'MTS-20261212-0001');
+  assert.equal(draftRes.record.status, 'DRAFT');
+  assert.equal(draftRes.record.fromLocation, 'GUDANG');
+  assert.equal(draftRes.record.toLocation, 'TOKO');
+
+  // Duplikat idempotencyKey tidak menggandakan dokumen
+  const dupDraft = saveOrUpdateMutasiDraftLocal({
+    transferDate: '2026-12-12',
+    notes: 'Klik dobel',
+    items: [{ productId: 'p-gdg-1', qty: 10 }],
+    products,
+    transfers: draftRes.transfers,
+    actorName: 'Staf Gudang',
+    idempotencyKey: 'idem-mut-1',
+  });
+  assert.equal(dupDraft.ok, true);
+  if (!dupDraft.ok) return;
+  assert.equal(dupDraft.transfers.length, 1);
+
+  // Blokir jika barang Gudang berstok 0 dicoba diproses
+  const zeroBlock = processStockTransferLocal({
+    transferDate: '2026-12-12',
+    items: [{ productId: 'p-gdg-zero', qty: 2 }],
+    products,
+    transfers: draftRes.transfers,
+    actorName: 'Staf Gudang',
+  });
+  assert.equal(zeroBlock.ok, false);
+
+  // Proses Draft -> Stok Gudang 25->15, Stok Toko 5->15, snapshot before/after lengkap
+  const procRes = processStockTransferLocal({
+    transferId: draftRes.record.id,
+    products,
+    transfers: draftRes.transfers,
+    actorName: 'Staf Gudang',
+    actorUsername: 'gudang1',
+    actorRole: 'GUDANG',
+  });
+  assert.equal(procRes.ok, true);
+  if (!procRes.ok) return;
+  assert.equal(procRes.record.status, 'DIPROSES');
+  assert.equal(procRes.products[0].stockGudang, 15);
+  assert.equal(procRes.products[0].stockToko, 15);
+  assert.equal(procRes.record.items[0].beforeGudang, 25);
+  assert.equal(procRes.record.items[0].afterGudang, 15);
+  assert.equal(procRes.record.items[0].beforeToko, 5);
+  assert.equal(procRes.record.items[0].afterToko, 15);
+
+  // Idempotensi proses ulang dokumen DIPROSES tidak memotong stok dua kali
+  const reProc = processStockTransferLocal({
+    transferId: procRes.record.id,
+    products: procRes.products,
+    transfers: procRes.transfers,
+    actorName: 'Staf Gudang',
+  });
+  assert.equal(reProc.ok, true);
+  if (!reProc.ok) return;
+  assert.equal(reProc.products[0].stockGudang, 15);
+  assert.equal(reProc.products[0].stockToko, 15);
+
+  // Edit dokumen DIPROSES: ubah qty 10 -> 14 (delta +4): Gudang 15->11, Toko 15->19
+  const editRes = updateStockTransferLocal({
+    transferId: procRes.record.id,
+    transferDate: '2026-12-12',
+    notes: 'Revisi tambah 4 pcs',
+    items: [{ productId: 'p-gdg-1', qty: 14 }],
+    products: procRes.products,
+    transfers: procRes.transfers,
+    actorName: 'Admin',
+  });
+  assert.equal(editRes.ok, true);
+  if (!editRes.ok) return;
+  assert.equal(editRes.products[0].stockGudang, 11);
+  assert.equal(editRes.products[0].stockToko, 19);
+
+  // Edit blokir jika mengurangi stok Toko lebih kecil dari stok terjual
+  const soldProducts = editRes.products.map((p, idx) =>
+    idx === 0 ? { ...p, stockToko: 2, stockQty: (p.stockGudang ?? 0) + 2 } : p
+  );
+  const editBlocked = updateStockTransferLocal({
+    transferId: editRes.record.id,
+    transferDate: '2026-12-12',
+    items: [{ productId: 'p-gdg-1', qty: 5 }],
+    products: soldProducts,
+    transfers: editRes.transfers,
+    actorName: 'Admin',
+  });
+  assert.equal(editBlocked.ok, false);
+
+  // Batalkan mutasi DIPROSES -> stok kembali Toko 19->5, Gudang 11->25, status DIBATALKAN
+  const cancelRes = cancelStockTransferLocal({
+    transferId: editRes.record.id,
+    reason: 'Salah pilih barang',
+    products: editRes.products,
+    transfers: editRes.transfers,
+    actorName: 'Admin',
+  });
+  assert.equal(cancelRes.ok, true);
+  if (!cancelRes.ok) return;
+  assert.equal(cancelRes.record.status, 'DIBATALKAN');
+  assert.equal(cancelRes.products[0].stockGudang, 25);
+  assert.equal(cancelRes.products[0].stockToko, 5);
+
+  // KPI Mutasi hanya menghitung dokumen DIPROSES, bukan DRAFT/DIBATALKAN
+  const kpi = computeMutasiKpiSummary(cancelRes.transfers, cancelRes.products);
+  assert.equal(kpi.validDocumentCount, 0);
+  assert.equal(kpi.cancelledDocumentCount, 1);
+  assert.equal(kpi.totalMutatedUnits, 0);
+  assert.equal(kpi.totalGudangStock, 25);
+});
+
+test('Pemisahan Menu Stok Opname (Gudang vs Toko Terpisah): Null Belum Diperiksa vs 0, Konflik Stok, GL, Pembatalan, & RBAC', () => {
+  // RBAC: Gudang/Admin/Owner/Master/Kasir (draft toko) bisa akses opname; Kasir tidak bisa mutasi/approve/proses; Keuangan diblokir opname & mutasi
+  assert.equal(resolveEffectiveModuleAccess('GUDANG', 'mutasi', null), true);
+  assert.equal(resolveEffectiveModuleAccess('GUDANG', 'stok_opname', null), true);
+  assert.equal(resolveEffectiveModuleAccess('KASIR', 'mutasi', null), false);
+  assert.equal(resolveEffectiveModuleAccess('KASIR', 'stok_opname', null), true);
+  assert.equal(resolveEffectiveModuleAccess('KEUANGAN', 'stok_opname', null), false);
+  assert.equal(resolveEffectiveModuleAccess('KEUANGAN', 'saldo_digital', null), true);
+  assert.equal(resolveEffectiveModuleAccess('GUDANG', 'saldo_digital', null), false);
+
+  assert.equal(canApproveStockOpname('KASIR'), false);
+  assert.equal(canProcessStockOpname('KASIR'), false);
+  assert.equal(canApproveStockOpname('GUDANG'), false);
+  assert.equal(canProcessStockOpname('GUDANG'), false);
+  assert.equal(canApproveStockOpname('ADMIN'), true);
+  assert.equal(canProcessStockOpname('OWNER'), true);
+  assert.equal(canCancelProcessedStockOpname('MASTER'), true);
+  assert.equal(canCancelProcessedStockOpname('GUDANG'), false);
+
+  // Format penomoran OPN-YYYYMMDD-XXXX
+  assert.equal(getNextStockAdjustmentNumber([], '2026-12-12'), 'OPN-20261212-0001');
+
+  const products = [
+    {
+      ...DEMO_PRODUCTS[0],
+      id: 'opn-p1',
+      sku: 'ACC-01',
+      name: 'Adapter 20W',
+      productType: 'FISIK' as const,
+      stockGudang: 12,
+      stockToko: 4,
+      stockQty: 16,
+      purchasePrice: 50_000,
+      isActive: true,
+    },
+    {
+      ...DEMO_PRODUCTS[0],
+      id: 'opn-p2',
+      sku: 'ACC-02',
+      name: 'Headset Kabel',
+      productType: 'FISIK' as const,
+      stockGudang: 8,
+      stockToko: 3,
+      stockQty: 11,
+      purchasePrice: 30_000,
+      isActive: true,
+    },
+  ];
+
+  // Null actualQty -> BELUM_DIPERIKSA; 0 actualQty -> KEKURANGAN (bukan null)
+  assert.equal(resolveOpnameItemStatusCheck(4, null), 'BELUM_DIPERIKSA');
+  assert.equal(resolveOpnameItemStatusCheck(4, 0), 'KEKURANGAN');
+  assert.equal(resolveOpnameItemStatusCheck(4, 4), 'SESUAI');
+  assert.equal(resolveOpnameItemStatusCheck(4, 6), 'KELEBIHAN');
+
+  // Draft Opname pada lokasi TOKO (tidak menjumlahkan Gudang 12):
+  // opn-p1 actual = 6 (Lebih +2), opn-p2 actual = null (Belum Diperiksa)
+  const draftOpn = saveOrUpdateOpnameDraftLocal({
+    adjustmentDate: '2026-12-12',
+    location: 'TOKO',
+    notes: 'Opname rak aksesoris Toko',
+    items: [
+      { productId: 'opn-p1', actualQty: 6, reason: 'Barang retur display' },
+      { productId: 'opn-p2', actualQty: null, reason: '' },
+    ],
+    products,
+    adjustments: [],
+    actorName: 'Staf Gudang',
+    actorRole: 'GUDANG',
+  });
+  assert.equal(draftOpn.ok, true);
+  if (!draftOpn.ok) return;
+  assert.equal(draftOpn.record.status, 'DRAFT');
+  assert.equal(draftOpn.record.items[0].systemQty, 4); // Stok TOKO saja, bukan 16
+  assert.equal(draftOpn.record.items[0].actualQty, 6);
+  assert.equal(draftOpn.record.items[0].diffQty, 2);
+  assert.equal(draftOpn.record.items[0].statusCheck, 'KELEBIHAN');
+  assert.equal(draftOpn.record.items[1].actualQty, null);
+  assert.equal(draftOpn.record.items[1].statusCheck, 'BELUM_DIPERIKSA');
+
+  // Proteksi konflik stok berubah saat stok Toko berubah sebelum diproses
+  const changedProducts = products.map((p) =>
+    p.id === 'opn-p1' ? { ...p, stockToko: 3, stockQty: 15 } : p
+  );
+  const conflicts = detectOpnameStaleStockConflicts({
+    location: 'TOKO',
+    items: draftOpn.record.items,
+    products: changedProducts,
+  });
+  assert.equal(conflicts.length, 1);
+  assert.equal(conflicts[0].snapshotSystemQty, 4);
+  assert.equal(conflicts[0].liveSystemQty, 3);
+
+  const blockedByConflict = processStockAdjustmentLocal({
+    adjustmentId: draftOpn.record.id,
+    products: changedProducts,
+    adjustments: draftOpn.adjustments,
+    journalEntries: [],
+    actorName: 'Admin',
+  });
+  assert.equal(blockedByConflict.ok, false);
+
+  // Proses pada stok sinkron (4) -> stok Toko naik 4->6, stok Gudang tetap 12, item null tidak disentuh, Jurnal GL terbuat
+  const processedOpn = processStockAdjustmentLocal({
+    adjustmentId: draftOpn.record.id,
+    products,
+    adjustments: draftOpn.adjustments,
+    journalEntries: [],
+    actorName: 'Admin',
+    actorRole: 'ADMIN',
+  });
+  assert.equal(processedOpn.ok, true);
+  if (!processedOpn.ok) return;
+  assert.equal(processedOpn.record.status, 'DIPROSES');
+  assert.equal(processedOpn.products[0].stockToko, 6);
+  assert.equal(processedOpn.products[0].stockGudang, 12);
+  assert.equal(processedOpn.products[1].stockToko, 3);
+  assert.equal(processedOpn.journalEntries.length, 1);
+  assert.equal(processedOpn.journalEntries[0].referenceType, 'STOCK_OPNAME');
+  assert.equal(processedOpn.journalEntries[0].totalDebit, 100_000);
+
+  // Laporan Harian & Laba/Rugi hanya memperhitungkan dokumen DIPROSES (menghiraukan DRAFT & DIBATALKAN)
+  const draftOnlyOpn = saveOrUpdateOpnameDraftLocal({
+    adjustmentDate: '2026-12-12',
+    location: 'TOKO',
+    items: [{ productId: 'opn-p2', actualQty: 0, reason: 'Hilang' }],
+    products: processedOpn.products,
+    adjustments: processedOpn.adjustments,
+    actorName: 'Staf',
+  });
+  assert.equal(draftOnlyOpn.ok, true);
+  if (!draftOnlyOpn.ok) return;
+
+  const pnl = buildProfitLossReport({
+    sales: [],
+    expenses: [],
+    depositTopups: [],
+    purchases: [],
+    rewardRedemptions: [],
+    stockAdjustments: draftOnlyOpn.adjustments,
+  });
+  // Hanya dokumen DIPROSES (+100.000) masuk pendapatan selisih, draft (-90.000) diabaikan
+  assert.equal(pnl.stockOpnameGain, 100_000);
+  assert.equal(pnl.stockOpnameLoss, 0);
+
+  const dailyRows = buildDailyPhysicalStockReportRows({
+    recapDate: '2026-12-12',
+    products: processedOpn.products,
+    salesTransactions: [],
+    purchases: [],
+    stockTransfers: [],
+    stockAdjustments: draftOnlyOpn.adjustments,
+  });
+  const rowP1 = dailyRows.allRows.find((r) => r.productId === 'opn-p1');
+  const rowP2 = dailyRows.allRows.find((r) => r.productId === 'opn-p2');
+  assert.equal(rowP1?.adjustmentQty, 2);
+  assert.equal(rowP2?.adjustmentQty, 0);
+
+  // Pembatalan Stok Opname DIPROSES -> stok Toko balik 6->4 & Jurnal GL STOCK_OPNAME terhapus
+  const cancelOpn = cancelStockAdjustmentLocal({
+    adjustmentId: processedOpn.record.id,
+    reason: 'Audit ulang salah input',
+    products: processedOpn.products,
+    adjustments: draftOnlyOpn.adjustments,
+    journalEntries: processedOpn.journalEntries,
+    actorName: 'Master',
+  });
+  assert.equal(cancelOpn.ok, true);
+  if (!cancelOpn.ok) return;
+  assert.equal(cancelOpn.record.status, 'DIBATALKAN');
+  assert.equal(cancelOpn.products[0].stockToko, 4);
+  assert.equal(cancelOpn.journalEntries.length, 0);
+});
+
+test('SQL Migrasi 0022 & Pemisahan Navigasi/Halaman Pembelian, Mutasi Stok, Stok Opname, dan Saldo Digital', () => {
+  const sql0022 = fs.readFileSync(
+    path.resolve(process.cwd(), 'supabase', 'migrations', '0022_separate_mutasi_stok_and_opname_workflow.sql'),
+    'utf8'
+  );
+  assert.equal(sql0022.includes("'version', '0022'"), true);
+  assert.equal(sql0022.includes("'mutasi_opname_separated_ready', TRUE"), true);
+  assert.equal(sql0022.includes('emura_save_stock_transfer_draft'), true);
+  assert.equal(sql0022.includes('emura_process_stock_transfer'), true);
+  assert.equal(sql0022.includes('emura_update_stock_transfer'), true);
+  assert.equal(sql0022.includes('emura_cancel_stock_transfer'), true);
+  assert.equal(sql0022.includes('emura_save_stock_adjustment_draft'), true);
+  assert.equal(sql0022.includes('emura_submit_stock_adjustment_approval'), true);
+  assert.equal(sql0022.includes('emura_review_stock_adjustment'), true);
+  assert.equal(sql0022.includes('emura_resync_stock_adjustment_snapshot'), true);
+  assert.equal(sql0022.includes('emura_process_stock_adjustment'), true);
+  assert.equal(sql0022.includes('emura_cancel_stock_adjustment'), true);
+  assert.equal(sql0022.includes('emura_reset_transactions_only_v2'), true);
+
+  const appShellCode = fs.readFileSync(
+    path.resolve(process.cwd(), 'src', 'components', 'AppShell.tsx'),
+    'utf8'
+  );
+  assert.equal(appShellCode.includes("path: '/pembelian'"), true);
+  assert.equal(appShellCode.includes("path: '/mutasi'"), true);
+  assert.equal(appShellCode.includes("path: '/stok-opname'"), true);
+  assert.equal(appShellCode.includes("path: '/saldo-digital'"), true);
+
+  const appTsxCode = fs.readFileSync(path.resolve(process.cwd(), 'src', 'App.tsx'), 'utf8');
+  assert.equal(appTsxCode.includes('<MutasiStokPage />'), true);
+  assert.equal(appTsxCode.includes('<StokOpnamePage />'), true);
+  assert.equal(appTsxCode.includes('<SaldoDigitalPage />'), true);
+  assert.equal(appTsxCode.includes('initialTab="mutasi"'), false);
+
+  const pembelianCode = fs.readFileSync(
+    path.resolve(process.cwd(), 'src', 'pages', 'PembelianPage.tsx'),
+    'utf8'
+  );
+  assert.equal(pembelianCode.includes('submitStockTransfer'), false);
+  assert.equal(pembelianCode.includes('submitStockAdjustment'), false);
+  assert.equal(pembelianCode.includes('submitDepositTopup'), false);
+});
 
 

@@ -31,6 +31,8 @@ import {
   buildPurchaseJournalLines,
   calculatePurchaseSummary,
   computeWarrantyUntil,
+  isProcessedStockAdjustment,
+  isProcessedStockTransfer,
   resolveDepositBalanceName,
   resolveProductLifecycleType,
   resolveProductStocks,
@@ -494,8 +496,9 @@ export function rollbackAllTransactionsForReset(params: {
     }
   }
 
-  // 3. Reverse Stock Transfers (Gudang <-> Toko)
+  // 3. Reverse Stock Transfers (Gudang <-> Toko) — hanya dokumen berstatus DIPROSES
   for (const tr of params.stockTransfers) {
+    if (!isProcessedStockTransfer(tr)) continue;
     for (const item of tr.items) {
       const qty = Math.max(0, Number(item.qty) || 0);
       if (!item.productId || qty <= 0) continue;
@@ -512,9 +515,11 @@ export function rollbackAllTransactionsForReset(params: {
     }
   }
 
-  // 4. Reverse Stock Adjustments (Stok Opname)
+  // 4. Reverse Stock Adjustments (Stok Opname) — hanya dokumen berstatus DIPROSES
   for (const adj of params.stockAdjustments) {
+    if (!isProcessedStockAdjustment(adj)) continue;
     for (const item of adj.items) {
+      if (item.actualQty === null || item.actualQty === undefined) continue;
       const diff = Number(item.diffQty) || 0;
       if (!item.productId || Math.abs(diff) < 0.0001) continue;
       if (item.location === 'GUDANG') {

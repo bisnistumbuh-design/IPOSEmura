@@ -750,6 +750,18 @@ export interface ProfitLossReportSummary {
   netProfit: number;
 }
 
+export function isProcessedStockTransfer(
+  tr: Pick<StockTransferRecord, 'status'>
+): boolean {
+  return (tr.status ?? 'DIPROSES') === 'DIPROSES';
+}
+
+export function isProcessedStockAdjustment(
+  adj: Pick<StockAdjustmentRecord, 'status'>
+): boolean {
+  return (adj.status ?? 'DIPROSES') === 'DIPROSES';
+}
+
 export function buildProfitLossReport(params: {
   sales: SalesTransactionRecord[];
   expenses: ExpenseRecord[];
@@ -816,7 +828,9 @@ export function buildProfitLossReport(params: {
   let stockOpnameGain = 0;
   let stockOpnameLoss = 0;
   for (const adj of params.stockAdjustments ?? []) {
+    if (!isProcessedStockAdjustment(adj)) continue;
     for (const item of adj.items) {
+      if (item.actualQty === null || item.actualQty === undefined) continue;
       const delta = Number(item.valueDelta) || 0;
       if (delta > 0) stockOpnameGain += delta;
       else if (delta < 0) stockOpnameLoss += Math.abs(delta);
@@ -1259,6 +1273,7 @@ export function summarizeStockTransfersByProduct(
   const sorted = [...transfers].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 
   for (const tr of sorted) {
+    if (!isProcessedStockTransfer(tr)) continue;
     for (const item of tr.items) {
       const qty = Math.max(0, Number(item.qty) || 0);
       if (qty <= 0) continue;

@@ -44,10 +44,31 @@ export const ACCESS_CHECKLIST_ITEMS: AccessChecklistItem[] = [
   },
   {
     key: 'pembelian',
-    label: 'Pembelian & Mutasi Gudang→Toko',
-    description: 'Input faktur pembelian barang serta Mutasi Gudang ke Toko (kecuali Kasir & Keuangan).',
+    label: 'Pembelian Barang',
+    description: 'Input faktur pembelian barang fisik (Gudang/Toko), riwayat faktur & utang supplier.',
     isModule: true,
     moduleId: 'pembelian',
+  },
+  {
+    key: 'mutasi',
+    label: 'Mutasi Stok (Gudang → Toko)',
+    description: 'Pemindahan stok barang fisik dari Gudang ke Toko beserta draft, edit & pembatalan aman.',
+    isModule: true,
+    moduleId: 'mutasi',
+  },
+  {
+    key: 'stok_opname',
+    label: 'Stok Opname (Gudang & Toko)',
+    description: 'Pemeriksaan stok fisik vs sistem, pengajuan selisih, persetujuan & penyesuaian GL.',
+    isModule: true,
+    moduleId: 'stok_opname',
+  },
+  {
+    key: 'saldo_digital',
+    label: 'Saldo Digital & Transfer',
+    description: 'Pembelian / Top Up saldo deposit dari KAS serta transfer antar saldo digital.',
+    isModule: true,
+    moduleId: 'saldo_digital',
   },
   {
     key: 'master',
@@ -122,25 +143,25 @@ export const ROLE_SUMMARIES: Record<EmuraRole, RoleSummary> = {
   ADMIN: {
     role: 'ADMIN',
     label: 'Admin Operasional',
-    description: 'Kelola master barang, supplier, pelanggan, pembelian, penjualan, dan laporan operasional.',
+    description: 'Kelola master barang, supplier, pelanggan, pembelian, mutasi, opname, dan laporan operasional.',
     restrictionNote: 'Tidak otomatis melihat laporan laba rugi sensitif, biaya internal, atau fitur backup.',
   },
   KEUANGAN: {
     role: 'KEUANGAN',
     label: 'Staf Keuangan',
     description: 'Rekening KAS, akun deposit, biaya usaha, piutang, utang supplier, rekonsiliasi, dan laporan keuangan.',
-    restrictionNote: 'Tidak mengubah daftar pengguna atau langsung mengedit stok barang.',
+    restrictionNote: 'Tidak mengubah daftar pengguna atau langsung mengedit/memutasi stok barang.',
   },
   KASIR: {
     role: 'KASIR',
     label: 'Kasir Toko',
-    description: 'Penjualan POS, pembayaran tunai/QRIS/transfer, piutang diizinkan, dan laporan kasir shift sendiri.',
-    restrictionNote: 'Dilarang melihat harga modal/HPP, Laba Rugi, seluruh rekening KAS, biaya, atau backup.',
+    description: 'Penjualan POS, pemeriksaan stok opname toko (draft/ajukan persetujuan), pembayaran tunai/QRIS/transfer, dan rekap shift.',
+    restrictionNote: 'Dilarang melihat harga modal/HPP, Laba Rugi, seluruh rekening KAS, biaya, atau menyetujui penyesuaian stok.',
   },
   GUDANG: {
     role: 'GUDANG',
     label: 'Staf Gudang',
-    description: 'Kelola stok SKU barang, penerimaan pembelian, dan daftar supplier.',
+    description: 'Kelola stok SKU barang, penerimaan pembelian, mutasi Gudang → Toko, draft stok opname, dan daftar supplier.',
     restrictionNote: 'Tidak mengakses kasir POS, rekening KAS, laporan keuangan/Laba Rugi, atau akun pengguna.',
   },
 };
@@ -154,6 +175,9 @@ export const ROLE_PERMISSION_MATRIX: Record<
     pos: ['VIEW', 'CREATE', 'EDIT', 'APPROVE', 'VOID', 'EXPORT'],
     penjualan: ['VIEW', 'VOID', 'EXPORT'],
     pembelian: ['VIEW', 'CREATE', 'EDIT', 'APPROVE', 'VOID', 'EXPORT'],
+    mutasi: ['VIEW', 'CREATE', 'EDIT', 'APPROVE', 'VOID', 'EXPORT'],
+    stok_opname: ['VIEW', 'CREATE', 'EDIT', 'APPROVE', 'VOID', 'EXPORT'],
+    saldo_digital: ['VIEW', 'CREATE', 'EDIT', 'VOID', 'EXPORT'],
     master: ['VIEW', 'CREATE', 'EDIT', 'APPROVE', 'EXPORT', 'ADMIN'],
     akuntansi: ['VIEW', 'CREATE', 'EDIT', 'APPROVE', 'VOID', 'EXPORT'],
     laporan: ['VIEW', 'EXPORT'],
@@ -167,6 +191,9 @@ export const ROLE_PERMISSION_MATRIX: Record<
     pos: ['VIEW', 'CREATE', 'APPROVE', 'VOID', 'EXPORT'],
     penjualan: ['VIEW', 'VOID', 'EXPORT'],
     pembelian: ['VIEW', 'CREATE', 'APPROVE', 'VOID', 'EXPORT'],
+    mutasi: ['VIEW', 'CREATE', 'EDIT', 'APPROVE', 'VOID', 'EXPORT'],
+    stok_opname: ['VIEW', 'CREATE', 'EDIT', 'APPROVE', 'VOID', 'EXPORT'],
+    saldo_digital: ['VIEW', 'CREATE', 'EDIT', 'VOID', 'EXPORT'],
     master: ['VIEW', 'CREATE', 'EDIT', 'APPROVE', 'EXPORT'],
     akuntansi: ['VIEW', 'CREATE', 'APPROVE', 'EXPORT'],
     laporan: ['VIEW', 'EXPORT'],
@@ -180,6 +207,9 @@ export const ROLE_PERMISSION_MATRIX: Record<
     pos: ['VIEW', 'CREATE', 'EDIT', 'EXPORT'],
     penjualan: ['VIEW', 'VOID', 'EXPORT'],
     pembelian: ['VIEW', 'CREATE', 'EDIT', 'EXPORT'],
+    mutasi: ['VIEW', 'CREATE', 'EDIT', 'APPROVE', 'VOID', 'EXPORT'],
+    stok_opname: ['VIEW', 'CREATE', 'EDIT', 'APPROVE', 'VOID', 'EXPORT'],
+    saldo_digital: ['VIEW', 'CREATE', 'EDIT', 'EXPORT'],
     master: ['VIEW', 'CREATE', 'EDIT', 'EXPORT'],
     akuntansi: [],
     laporan: ['VIEW', 'EXPORT'],
@@ -193,6 +223,9 @@ export const ROLE_PERMISSION_MATRIX: Record<
     pos: ['VIEW'],
     penjualan: ['VIEW', 'EXPORT'],
     pembelian: ['VIEW', 'APPROVE', 'EXPORT'],
+    mutasi: [],
+    stok_opname: [],
+    saldo_digital: ['VIEW', 'CREATE', 'EDIT', 'VOID', 'EXPORT'],
     master: ['VIEW', 'CREATE', 'EDIT'],
     akuntansi: ['VIEW', 'CREATE', 'EDIT', 'APPROVE', 'EXPORT'],
     laporan: ['VIEW', 'EXPORT'],
@@ -206,6 +239,9 @@ export const ROLE_PERMISSION_MATRIX: Record<
     pos: ['VIEW', 'CREATE'],
     penjualan: ['VIEW'],
     pembelian: [],
+    mutasi: [],
+    stok_opname: ['VIEW', 'CREATE', 'EDIT'],
+    saldo_digital: [],
     master: [],
     akuntansi: [],
     laporan: ['VIEW'],
@@ -219,6 +255,9 @@ export const ROLE_PERMISSION_MATRIX: Record<
     pos: [],
     penjualan: [],
     pembelian: ['VIEW', 'CREATE', 'EDIT'],
+    mutasi: ['VIEW', 'CREATE', 'EDIT', 'VOID', 'EXPORT'],
+    stok_opname: ['VIEW', 'CREATE', 'EDIT', 'EXPORT'],
+    saldo_digital: [],
     master: ['VIEW', 'CREATE', 'EDIT'],
     akuntansi: [],
     laporan: ['VIEW'],
@@ -313,6 +352,18 @@ export function canManageAppUsers(role: EmuraRole): boolean {
 
 export function canManageStockTransfer(role: EmuraRole): boolean {
   return role !== 'KASIR' && role !== 'KEUANGAN';
+}
+
+export function canApproveStockOpname(role: EmuraRole): boolean {
+  return role === 'MASTER' || role === 'OWNER' || role === 'ADMIN';
+}
+
+export function canProcessStockOpname(role: EmuraRole): boolean {
+  return role === 'MASTER' || role === 'OWNER' || role === 'ADMIN';
+}
+
+export function canCancelProcessedStockOpname(role: EmuraRole): boolean {
+  return role === 'MASTER' || role === 'OWNER' || role === 'ADMIN';
 }
 
 export function canViewCashierShortageReport(role: EmuraRole): boolean {

@@ -9,12 +9,15 @@ import { KekuranganKasirPage } from './pages/KekuranganKasirPage';
 import { LaporanPage } from './pages/LaporanPage';
 import { LoginPage } from './pages/LoginPage';
 import { MasterPage } from './pages/MasterPage';
+import { MutasiStokPage } from './pages/MutasiStokPage';
 import { PelangganPage } from './pages/PelangganPage';
 import { PembelianPage } from './pages/PembelianPage';
 import { PengaturanPage } from './pages/PengaturanPage';
 import { PenjualanPage } from './pages/PenjualanPage';
 import { PosPage } from './pages/PosPage';
 import { RekapHarianPage } from './pages/RekapHarianPage';
+import { SaldoDigitalPage } from './pages/SaldoDigitalPage';
+import { StokOpnamePage } from './pages/StokOpnamePage';
 
 function ProtectedRoute({ children }: { children: React.ReactNode }) {
   const { user } = useAuth();
@@ -69,7 +72,23 @@ function AppRoutes() {
         path="/mutasi"
         element={
           <ProtectedRoute>
-            <PembelianPage initialTab="mutasi" />
+            <MutasiStokPage />
+          </ProtectedRoute>
+        }
+      />
+      <Route
+        path="/stok-opname"
+        element={
+          <ProtectedRoute>
+            <StokOpnamePage />
+          </ProtectedRoute>
+        }
+      />
+      <Route
+        path="/saldo-digital"
+        element={
+          <ProtectedRoute>
+            <SaldoDigitalPage />
           </ProtectedRoute>
         }
       />

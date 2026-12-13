@@ -47,7 +47,6 @@ import {
   canBackdatePosSale,
   canDeletePosTransactions,
   canManageCustomersAndDiscounts,
-  canManageStockTransfer,
   canPerformAction,
 } from '../utils/rbac';
 
@@ -611,7 +610,7 @@ export function PosPage() {
 
   const canCreateSale =
     currentUserOverride?.moduleAccess?.pos === true || canPerformAction(user.role, 'pos', 'CREATE');
-  const canUseStockTransfer = canManageStockTransfer(user.role);
+  const canUseStockTransfer = canAccessModule('mutasi');
   const canManagePromo = canManageCustomersAndDiscounts(user.role);
   const canDeleteByDate = canDeletePosTransactions(user.role);
   const unpaidAllowed = Boolean(selectedCustomer && selectedCustomer.code !== 'UMUM');
@@ -1170,7 +1169,6 @@ export function PosPage() {
           <span>{feedback.text}</span>
           {!feedback.ok &&
             feedback.text.includes('Mutasi Gudang') &&
-            canAccessModule('pembelian') &&
             canUseStockTransfer && (
               <Link
                 to="/mutasi"

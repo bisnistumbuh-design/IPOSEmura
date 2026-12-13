@@ -29,6 +29,8 @@ import {
   downloadMigration0018Sql,
   downloadMigration0019Sql,
   downloadMigration0020Sql,
+  downloadMigration0021Sql,
+  downloadMigration0022Sql,
   SQL_MIGRATION_0008_CONTENT,
   SQL_MIGRATION_0008_FILENAME,
   SQL_MIGRATION_0009_CONTENT,
@@ -55,6 +57,10 @@ import {
   SQL_MIGRATION_0019_FILENAME,
   SQL_MIGRATION_0020_CONTENT,
   SQL_MIGRATION_0020_FILENAME,
+  SQL_MIGRATION_0021_CONTENT,
+  SQL_MIGRATION_0021_FILENAME,
+  SQL_MIGRATION_0022_CONTENT,
+  SQL_MIGRATION_0022_FILENAME,
 } from '../data/sqlMigrations';
 import type { EmuraBackupPayload, EmuraRole, ModuleId } from '../types/emura';
 import { downloadBackupJsonFile, parseAndValidateBackupJson } from '../utils/backupSerializer';
@@ -68,7 +74,10 @@ const MODULES: { id: ModuleId; label: string }[] = [
   { id: 'dashboard', label: 'Dashboard' },
   { id: 'pos', label: 'Penjualan POS' },
   { id: 'penjualan', label: 'Daftar Penjualan' },
-  { id: 'pembelian', label: 'Pembelian & Mutasi' },
+  { id: 'pembelian', label: 'Pembelian Barang' },
+  { id: 'mutasi', label: 'Mutasi Stok (Gudang -> Toko)' },
+  { id: 'stok_opname', label: 'Stok Opname' },
+  { id: 'saldo_digital', label: 'Saldo Digital & Transfer' },
   { id: 'master', label: 'Master Data & Impor' },
   { id: 'akuntansi', label: 'Akuntansi & Biaya' },
   { id: 'laporan', label: 'Laporan' },
@@ -119,6 +128,8 @@ export function PengaturanPage({ initialTab = 'akses' }: { initialTab?: Pengatur
 
   // SQL Copy feedback
   const [selectedMigration, setSelectedMigration] = useState<
+    | '0022'
+    | '0021'
     | '0020'
     | '0019'
     | '0018'
@@ -132,7 +143,7 @@ export function PengaturanPage({ initialTab = 'akses' }: { initialTab?: Pengatur
     | '0010'
     | '0009'
     | '0008'
-  >('0020');
+  >('0022');
   const [sqlCopied, setSqlCopied] = useState(false);
 
   if (!user || !canAccessModule('pengaturan')) {
@@ -226,7 +237,11 @@ export function PengaturanPage({ initialTab = 'akses' }: { initialTab?: Pengatur
   };
 
   const activeSqlFilename =
-    selectedMigration === '0020'
+    selectedMigration === '0022'
+      ? SQL_MIGRATION_0022_FILENAME
+      : selectedMigration === '0021'
+      ? SQL_MIGRATION_0021_FILENAME
+      : selectedMigration === '0020'
       ? SQL_MIGRATION_0020_FILENAME
       : selectedMigration === '0019'
       ? SQL_MIGRATION_0019_FILENAME
@@ -252,7 +267,11 @@ export function PengaturanPage({ initialTab = 'akses' }: { initialTab?: Pengatur
       ? SQL_MIGRATION_0009_FILENAME
       : SQL_MIGRATION_0008_FILENAME;
   const activeSqlContent =
-    selectedMigration === '0020'
+    selectedMigration === '0022'
+      ? SQL_MIGRATION_0022_CONTENT
+      : selectedMigration === '0021'
+      ? SQL_MIGRATION_0021_CONTENT
+      : selectedMigration === '0020'
       ? SQL_MIGRATION_0020_CONTENT
       : selectedMigration === '0019'
       ? SQL_MIGRATION_0019_CONTENT
@@ -279,7 +298,9 @@ export function PengaturanPage({ initialTab = 'akses' }: { initialTab?: Pengatur
       : SQL_MIGRATION_0008_CONTENT;
 
   const handleDownloadActiveSql = () => {
-    if (selectedMigration === '0020') downloadMigration0020Sql();
+    if (selectedMigration === '0022') downloadMigration0022Sql();
+    else if (selectedMigration === '0021') downloadMigration0021Sql();
+    else if (selectedMigration === '0020') downloadMigration0020Sql();
     else if (selectedMigration === '0019') downloadMigration0019Sql();
     else if (selectedMigration === '0018') downloadMigration0018Sql();
     else if (selectedMigration === '0017') downloadMigration0017Sql();
@@ -320,7 +341,7 @@ export function PengaturanPage({ initialTab = 'akses' }: { initialTab?: Pengatur
             Pengaturan, Hak Akses &amp; Backup Data
           </h1>
           <p className="mt-1 text-sm text-slate-600">
-            Atur ceklist hak akses per akun, backup/restore file JSON lokal (hemat storage Supabase), reset data, dan unduh migrasi SQL terbaru (0020).
+            Atur ceklist hak akses per akun, backup/restore file JSON lokal (hemat storage Supabase), reset data, dan unduh migrasi SQL terbaru (0022).
           </p>
         </div>
 
@@ -561,8 +582,12 @@ export function PengaturanPage({ initialTab = 'akses' }: { initialTab?: Pengatur
                   Migrasi Supabase: {activeSqlFilename}
                 </h2>
                 <p className="mt-0.5 text-xs text-slate-600">
-                  {selectedMigration === '0020'
-                    ? 'Terbaru (0020): Fitur Edit & Hapus terintegrasi penuh untuk Mutasi Internal (Antar Rekening KAS & Transfer Antar Saldo Digital), Biaya & Modal (Operasional, Custom, Admin Bank, Prive, Modal), serta Utang Supplier (Edit/Batal Pelunasan AP & Edit/Hapus Faktur Pembelian) otomatis memperbarui saldo KAS, Saldo Digital, Stok Gudang/Toko, Jurnal GL, Buku Kas, Laba/Rugi & Neraca.'
+                  {selectedMigration === '0022'
+                    ? 'Terbaru (0022): Pemisahan Menu Mutasi Stok (Gudang -> Toko), Stok Opname (Gudang & Toko), dan Saldo Digital; siklus Draft/Proses/Approval/Batal aman non-destruktif; proteksi konflik stok sistem; serta integrasi penuh Reset & Pergerakan Harian.'
+                    : selectedMigration === '0021'
+                    ? 'Migrasi 0021: Laporan Pendapatan Harian Operasional (Pemeriksaan Saldo Digital Aktual, Stok Barang Fisik Aktual, Biaya Pengeluaran dengan Soft-Delete & Kunci Shift, Perhitungan Uang Laci, serta RPC Agregasi Pergerakan aman RBAC & >1.000 produk).'
+                    : selectedMigration === '0020'
+                    ? 'Migrasi 0020: Fitur Edit & Hapus terintegrasi penuh untuk Mutasi Internal (Antar Rekening KAS & Transfer Antar Saldo Digital), Biaya & Modal (Operasional, Custom, Admin Bank, Prive, Modal), serta Utang Supplier (Edit/Batal Pelunasan AP & Edit/Hapus Faktur Pembelian) otomatis memperbarui saldo KAS, Saldo Digital, Stok Gudang/Toko, Jurnal GL, Buku Kas, Laba/Rugi & Neraca.'
                     : selectedMigration === '0019'
                     ? 'Migrasi 0019: Perbaikan error record "v_cat" is not assigned yet saat Setoran Modal / Saldo Awal / Biaya Operasional & Prive, serta fitur baru Transfer Antar Saldo Digital (misal Seabank (25) → Shopeepay) lengkap dengan Jurnal GL & Reset 2 Mode.'
                     : selectedMigration === '0018'
@@ -595,6 +620,34 @@ export function PengaturanPage({ initialTab = 'akses' }: { initialTab?: Pengatur
                 <button
                   type="button"
                   onClick={() => {
+                    setSelectedMigration('0022');
+                    setSqlCopied(false);
+                  }}
+                  className={`rounded-md px-2.5 py-1 ${
+                    selectedMigration === '0022'
+                      ? 'bg-[#0B5B43] text-white'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  0022 (Terbaru)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectedMigration('0021');
+                    setSqlCopied(false);
+                  }}
+                  className={`rounded-md px-2.5 py-1 ${
+                    selectedMigration === '0021'
+                      ? 'bg-[#0B5B43] text-white'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  0021
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
                     setSelectedMigration('0020');
                     setSqlCopied(false);
                   }}
@@ -604,7 +657,7 @@ export function PengaturanPage({ initialTab = 'akses' }: { initialTab?: Pengatur
                       : 'text-slate-600 hover:text-slate-900'
                   }`}
                 >
-                  0020 (Terbaru)
+                  0020
                 </button>
                 <button
                   type="button"

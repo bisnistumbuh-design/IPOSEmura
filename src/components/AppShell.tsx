@@ -5,6 +5,7 @@ import {
   BookOpen,
   Boxes,
   ClipboardCheck,
+  ClipboardList,
   LayoutDashboard,
   LogOut,
   Menu,
@@ -14,17 +15,14 @@ import {
   ShoppingCart,
   UserMinus,
   Users,
+  Wallet,
   X,
 } from 'lucide-react';
 import { NavLink, useLocation, useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import { useEmuraData } from '../context/EmuraDataContext';
 import type { EmuraRole, ModuleId } from '../types/emura';
-import {
-  canManageStockTransfer,
-  canViewCashierShortageReport,
-  ROLE_SUMMARIES,
-} from '../utils/rbac';
+import { canViewCashierShortageReport, ROLE_SUMMARIES } from '../utils/rbac';
 
 interface NavItem {
   id: string;
@@ -32,7 +30,6 @@ interface NavItem {
   path: string;
   label: string;
   icon: React.ComponentType<{ className?: string }>;
-  requireStockTransfer?: boolean;
   requireNotGudang?: boolean;
   requireCashierShortageAccess?: boolean;
 }
@@ -42,14 +39,9 @@ const NAV_ITEMS: NavItem[] = [
   { id: 'pos', moduleId: 'pos', path: '/pos', label: 'Kasir POS', icon: ShoppingCart },
   { id: 'penjualan', moduleId: 'penjualan', path: '/penjualan', label: 'Penjualan', icon: ReceiptText },
   { id: 'pembelian', moduleId: 'pembelian', path: '/pembelian', label: 'Pembelian', icon: PackagePlus },
-  {
-    id: 'mutasi',
-    moduleId: 'pembelian',
-    path: '/mutasi',
-    label: 'Mutasi Stok',
-    icon: ArrowRightLeft,
-    requireStockTransfer: true,
-  },
+  { id: 'mutasi', moduleId: 'mutasi', path: '/mutasi', label: 'Mutasi Stok', icon: ArrowRightLeft },
+  { id: 'stok_opname', moduleId: 'stok_opname', path: '/stok-opname', label: 'Stok Opname', icon: ClipboardList },
+  { id: 'saldo_digital', moduleId: 'saldo_digital', path: '/saldo-digital', label: 'Saldo Digital', icon: Wallet },
   { id: 'master', moduleId: 'master', path: '/master', label: 'Master Data', icon: Boxes },
   { id: 'akuntansi', moduleId: 'akuntansi', path: '/akuntansi', label: 'Akuntansi & Kas', icon: BookOpen },
   { id: 'laporan', moduleId: 'laporan', path: '/laporan', label: 'Laporan', icon: BarChart3 },
@@ -89,7 +81,6 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const visibleNavItems = NAV_ITEMS.filter(
     (item) =>
       canAccessModule(item.moduleId) &&
-      (!item.requireStockTransfer || canManageStockTransfer(user.role)) &&
       (!item.requireNotGudang || user.role !== 'GUDANG') &&
       (!item.requireCashierShortageAccess || canViewCashierShortageReport(user.role))
   );
