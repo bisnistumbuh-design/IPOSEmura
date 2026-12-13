@@ -276,40 +276,53 @@ export function toJakartaYmd(raw: string): string {
   return getJakartaDateParts(parsed).ymd;
 }
 
-export function resolveJakartaHour(rawIso: string): number {
+export function resolveJakartaTimeMinutes(rawIso: string): number {
   const parsed = new Date(rawIso);
-  if (Number.isNaN(parsed.getTime())) return 9;
+  if (Number.isNaN(parsed.getTime())) return 9 * 60;
   const parts = new Intl.DateTimeFormat('en-GB', {
     timeZone: 'Asia/Jakarta',
     hour: '2-digit',
+    minute: '2-digit',
     hourCycle: 'h23',
   }).formatToParts(parsed);
   const hourStr = parts.find((p) => p.type === 'hour')?.value ?? '09';
+  const minuteStr = parts.find((p) => p.type === 'minute')?.value ?? '00';
   const hourNum = Number(hourStr);
-  return Number.isFinite(hourNum) ? hourNum : 9;
+  const minuteNum = Number(minuteStr);
+  const safeHour = Number.isFinite(hourNum) ? hourNum % 24 : 9;
+  const safeMinute = Number.isFinite(minuteNum) ? minuteNum : 0;
+  return safeHour * 60 + safeMinute;
+}
+
+export function resolveJakartaHour(rawIso: string): number {
+  return Math.floor(resolveJakartaTimeMinutes(rawIso) / 60);
+}
+
+export function normalizeShiftCode(raw?: string | null): DailyShiftCode {
+  const upper = String(raw ?? 'ALL').trim().toUpperCase();
+  if (upper === 'SHIFT_1' || upper === 'PAGI') return 'SHIFT_1';
+  if (upper === 'SHIFT_2' || upper === 'SIANG' || upper === 'MALAM') return 'SHIFT_2';
+  return 'ALL';
 }
 
 export function resolveSaleShiftCode(
   tx: Pick<SalesTransactionRecord, 'createdAt'>
 ): Exclude<DailyShiftCode, 'ALL'> {
-  const hour = resolveJakartaHour(tx.createdAt);
-  if (hour < 14) return 'PAGI';
-  if (hour < 20) return 'SIANG';
-  return 'MALAM';
+  const totalMinutes = resolveJakartaTimeMinutes(tx.createdAt);
+  // Shift 1: 08:00 - 16:00 WIB (<= 960 menit), Shift 2: 16:01 - 22:00 WIB (> 960 menit)
+  return totalMinutes <= 16 * 60 ? 'SHIFT_1' : 'SHIFT_2';
 }
 
 export function resolveCurrentShiftCode(date: Date = new Date()): Exclude<DailyShiftCode, 'ALL'> {
   return resolveSaleShiftCode({ createdAt: date.toISOString() });
 }
 
-export function formatShiftLabel(shiftCode: DailyShiftCode): string {
-  switch (shiftCode) {
-    case 'PAGI':
-      return 'Shift Pagi (< 14:00)';
-    case 'SIANG':
-      return 'Shift Siang (14:00 - 19:59)';
-    case 'MALAM':
-      return 'Shift Malam (>= 20:00)';
+export function formatShiftLabel(shiftCode: DailyShiftCode | string): string {
+  switch (normalizeShiftCode(shiftCode)) {
+    case 'SHIFT_1':
+      return 'Shift 1 (08:00 - 16:00 WIB)';
+    case 'SHIFT_2':
+      return 'Shift 2 (16:01 - 22:00 WIB)';
     default:
       return 'Semua Shift';
   }
@@ -389,7 +402,8 @@ function matchesSaleFilters(
   if (tx.paymentStatus === 'VOID') return false;
   if (resolveSaleTransactionYmd(tx) !== targetDate) return false;
   if (cashierId && cashierId !== 'ALL' && tx.cashierId !== cashierId) return false;
-  if (shiftCode !== 'ALL' && resolveSaleShiftCode(tx) !== shiftCode) return false;
+  const normalizedShift = normalizeShiftCode(shiftCode);
+  if (normalizedShift !== 'ALL' && resolveSaleShiftCode(tx) !== normalizedShift) return false;
   return true;
 }
 
@@ -545,11 +559,12 @@ export function buildDailyDigitalDepositReportRows(params: {
     }
   }
 
+  const normalizedShift = normalizeShiftCode(shiftCode);
   const checkMap = new Map<string, DailyDepositCheckRecord>();
   for (const chk of depositChecks) {
     if (
       chk.recapDate === targetDate &&
-      chk.shiftCode === shiftCode &&
+      normalizeShiftCode(chk.shiftCode) === normalizedShift &&
       chk.cashierScope === cashierScope
     ) {
       checkMap.set(chk.depositAccountId, chk);
@@ -921,11 +936,12 @@ export function buildDailyPhysicalStockReportRows(params: {
     }
   }
 
+  const normalizedShift = normalizeShiftCode(shiftCode);
   const checkMap = new Map<string, DailyStockCheckRecord>();
   for (const chk of stockChecks) {
     if (
       chk.recapDate === targetDate &&
-      chk.shiftCode === shiftCode &&
+      normalizeShiftCode(chk.shiftCode) === normalizedShift &&
       chk.cashierScope === cashierScope
     ) {
       checkMap.set(chk.productId, chk);
@@ -1184,9 +1200,10 @@ export function buildDailyOperationalExpenses(params: {
   const activeRows: DailyOperationalExpenseItem[] = [];
   const cancelledRows: DailyCashExpenseRecord[] = [];
 
+  const normalizedShift = normalizeShiftCode(shiftCode);
   for (const row of dailyCashExpenses) {
     if (toJakartaYmd(row.recapDate) !== targetDate) continue;
-    if (shiftCode !== 'ALL' && row.shiftCode !== shiftCode) continue;
+    if (normalizedShift !== 'ALL' && normalizeShiftCode(row.shiftCode) !== normalizedShift) continue;
     if (cashierId && cashierId !== 'ALL' && row.cashierId !== cashierId) continue;
 
     if (row.isDeleted) {

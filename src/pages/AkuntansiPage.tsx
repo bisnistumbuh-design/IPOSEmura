@@ -44,6 +44,7 @@ interface PurchaseEditLineDraft {
   unitCost: string;
   expiryDate: string;
   warrantyMonths: string;
+  warrantyUntil: string;
 }
 
 function getTodayLocalYmd(): string {
@@ -611,6 +612,7 @@ export function AkuntansiPage() {
         unitCost: String(item.unitCost),
         expiryDate: item.expiryDate ?? '',
         warrantyMonths: String(item.warrantyMonths ?? 0),
+        warrantyUntil: item.warrantyUntil ?? '',
       }))
     );
   };
@@ -628,6 +630,7 @@ export function AkuntansiPage() {
         unitCost: String(candidate.purchasePrice || 0),
         expiryDate: candidate.expiryDate ?? '',
         warrantyMonths: String(candidate.warrantyMonths ?? 0),
+        warrantyUntil: '',
       },
     ]);
   };
@@ -652,6 +655,7 @@ export function AkuntansiPage() {
         unitCost: Number(row.unitCost) || 0,
         expiryDate: row.expiryDate.trim() || undefined,
         warrantyMonths: Math.max(0, Math.floor(Number(row.warrantyMonths) || 0)),
+        warrantyUntil: row.warrantyUntil.trim() || undefined,
       })),
     });
     setSubmitting(false);

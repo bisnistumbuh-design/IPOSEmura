@@ -120,7 +120,7 @@ export function MasterPage() {
   };
 
   const tabs: { id: MasterTab; label: string }[] = [
-    { id: 'barang', label: 'Barang & SKU' },
+    { id: 'barang', label: 'Daftar Barang' },
     { id: 'deposit', label: 'Akun Deposit' },
     { id: 'kas', label: 'Rekening KAS' },
     { id: 'supplier', label: 'Supplier' },
@@ -136,7 +136,7 @@ export function MasterPage() {
         <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
           <div>
             <h1 className="text-2xl font-bold tracking-tight text-slate-900">
-              Master Data Terintegrasi
+              Master Data
             </h1>
             <p className="mt-1 text-sm text-slate-600">
               Kelola SKU (stok Gudang &amp; Toko), akun deposit, rekening KAS, supplier, pelanggan, impor Excel/CSV massal, serta reset data.

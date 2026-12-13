@@ -1221,7 +1221,7 @@ export function MasterProductsTab() {
               <tr>
                 <th className="px-4 py-3 font-semibold">SKU</th>
                 <th className="px-4 py-3 font-semibold">Nama Item</th>
-                <th className="px-4 py-3 font-semibold">Kategori / Supplier</th>
+                <th className="px-4 py-3 font-semibold">Kategori</th>
                 <th className="px-4 py-3 font-semibold">Masa Aktif / Garansi</th>
                 {canSeeCost && <th className="px-4 py-3 font-semibold text-right">Harga Modal</th>}
                 <th className="px-4 py-3 font-semibold text-right">Harga Jual</th>
@@ -1264,10 +1264,6 @@ export function MasterProductsTab() {
                           <span className="font-mono text-[10px] text-slate-400">
                             ({item.categoryCode})
                           </span>
-                        </div>
-                        <div className="text-[11px] text-slate-500">
-                          {item.jenisProduk ? `Jenis: ${item.jenisProduk} · ` : ''}
-                          {item.supplierName}
                         </div>
                       </td>
                       <td className="px-4 py-2.5 whitespace-nowrap">

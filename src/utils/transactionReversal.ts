@@ -9,6 +9,7 @@ import type {
   ExpenseCategoryType,
   ExpenseRecord,
   JournalEntryRecord,
+  ProductCategoryRecord,
   ProductItem,
   PurchaseLineRecord,
   PurchasePaymentMethod,
@@ -1504,10 +1505,12 @@ export function updatePurchaseRecord(params: {
     unitCost: number;
     expiryDate?: string;
     warrantyMonths?: number;
+    warrantyUntil?: string;
   }>;
   purchases: PurchaseRecord[];
   suppliers: SupplierRecord[];
   products: ProductItem[];
+  productCategories?: ProductCategoryRecord[];
   cashAccounts: CashAccount[];
   journalEntries: JournalEntryRecord[];
 }): ReversalOutcome<{
@@ -1562,11 +1565,17 @@ export function updatePurchaseRecord(params: {
     const lifecycleKind = resolveProductLifecycleType(
       prod.categoryCode,
       prod.categoryName,
-      prod.productType
+      prod.productType,
+      params.productCategories
     );
     let expiryDate: string | undefined;
     let warrantyMonths: number | undefined;
     let warrantyUntil: string | undefined;
+
+    const rawWarrantyUntil = (raw.warrantyUntil ?? '').trim();
+    if (rawWarrantyUntil && !/^\d{4}-\d{2}-\d{2}$/.test(rawWarrantyUntil)) {
+      return { ok: false, message: `Format tanggal masa garansi untuk ${prod.name} tidak valid.` };
+    }
 
     if (lifecycleKind === 'EXPIRY') {
       expiryDate = (raw.expiryDate ?? prod.expiryDate ?? '').trim();
@@ -1576,13 +1585,19 @@ export function updatePurchaseRecord(params: {
           message: `Masa aktif (tanggal kedaluwarsa) wajib diisi untuk ${prod.name}.`,
         };
       }
+      warrantyUntil = rawWarrantyUntil || undefined;
     } else if (lifecycleKind === 'WARRANTY') {
       const months = Math.floor(Number(raw.warrantyMonths ?? prod.warrantyMonths ?? 0));
       if (months < 0 || !Number.isFinite(months)) {
         return { ok: false, message: `Masa garansi untuk ${prod.name} tidak valid.` };
       }
       warrantyMonths = months;
-      warrantyUntil = months > 0 ? computeWarrantyUntil(params.purchaseDate, months) : undefined;
+      warrantyUntil =
+        rawWarrantyUntil || (months > 0 ? computeWarrantyUntil(params.purchaseDate, months) : undefined);
+    } else {
+      const rawExp = (raw.expiryDate ?? '').trim();
+      expiryDate = /^\d{4}-\d{2}-\d{2}$/.test(rawExp) ? rawExp : undefined;
+      warrantyUntil = rawWarrantyUntil || undefined;
     }
 
     resolvedLines.push({

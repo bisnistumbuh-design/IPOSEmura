@@ -630,7 +630,7 @@ export interface DailyRecapExpenseLine {
   amount: number;
 }
 
-export type DailyShiftCode = 'ALL' | 'PAGI' | 'SIANG' | 'MALAM';
+export type DailyShiftCode = 'ALL' | 'SHIFT_1' | 'SHIFT_2';
 
 export type OperationalCheckStatus =
   | 'BELUM_DIPERIKSA'

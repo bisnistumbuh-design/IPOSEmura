@@ -26,6 +26,7 @@ import {
   buildDailyPhysicalStockReportRows,
   type DailyOperationalServerMovements,
   formatShiftLabel,
+  normalizeShiftCode,
   parseOptionalNonNegativeInput,
   roundQty,
 } from '../utils/dailyRecapCalculator';
@@ -212,7 +213,7 @@ export function RekapHarianPage() {
   const closedShiftRecord = useMemo(() => {
     return dailyCashierRecaps.find((r) => {
       if (r.recapDate !== recapDate || r.shiftStatus !== 'CLOSED') return false;
-      const rShift = r.shiftCode ?? 'ALL';
+      const rShift = normalizeShiftCode(r.shiftCode);
       if (selectedShift !== 'ALL' && rShift !== selectedShift && rShift !== 'ALL') return false;
       if (effectiveCashierId !== 'ALL' && r.cashierId !== effectiveCashierId) return false;
       return true;
@@ -807,9 +808,8 @@ export function RekapHarianPage() {
               className="h-10 rounded-lg border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-800 focus:border-[#0B5B43] focus:outline-none"
             >
               <option value="ALL">Semua Shift</option>
-              <option value="PAGI">Shift Pagi (&lt; 14:00)</option>
-              <option value="SIANG">Shift Siang (14:00 - 19:59)</option>
-              <option value="MALAM">Shift Malam (&gt;= 20:00)</option>
+              <option value="SHIFT_1">Shift 1 (08:00 - 16:00 WIB)</option>
+              <option value="SHIFT_2">Shift 2 (16:01 - 22:00 WIB)</option>
             </select>
           </div>
 
@@ -1304,32 +1304,26 @@ export function RekapHarianPage() {
                     const isSesuai = row.status === 'SESUAI';
 
                     return (
-                      <tr key={row.productId} className="align-top hover:bg-slate-50/60">
-                        <td className="px-4 py-3">
-                          <div className="font-semibold text-slate-900">{row.itemName}</div>
-                          <div className="font-mono text-[11px] text-slate-500">
-                            {row.sku}
-                            {row.barcode ? ` · ${row.barcode}` : ''} · {row.unitName}
-                          </div>
-                          {row.adjustmentNote && (
-                            <div className="mt-0.5 text-[11px] text-amber-700">
-                              {row.adjustmentNote}
-                            </div>
-                          )}
-                          {row.checkedByName && row.actualQty !== null && (
-                            <div className="mt-0.5 text-[10px] text-slate-400">
-                              Dicek {row.checkedByName}
-                            </div>
-                          )}
+                      <tr key={row.productId} className="align-middle hover:bg-slate-50/60">
+                        <td className="px-4 py-2.5 font-semibold text-slate-900">
+                          {row.itemName}
                         </td>
-                        <td className="px-3 py-3 text-right font-mono text-slate-700 tabular-nums whitespace-nowrap">
+                        <td className="px-3 py-2.5 text-right font-mono text-slate-700 tabular-nums whitespace-nowrap">
                           {formatNumberId(row.openingQty)} {row.unitName}
                         </td>
-                        <td className="px-3 py-3 text-right font-mono text-emerald-700 tabular-nums whitespace-nowrap">
+                        <td className="px-3 py-2.5 text-right font-mono text-emerald-700 tabular-nums whitespace-nowrap">
                           {formatNumberId(row.purchasedQty)} {row.unitName}
                         </td>
-                        <td className="px-3 py-3 text-right font-mono font-semibold text-slate-900 tabular-nums whitespace-nowrap">
-                          {formatNumberId(row.soldQty)} {row.unitName}
+                        <td className="px-3 py-2.5 text-right font-mono tabular-nums whitespace-nowrap">
+                          <span
+                            className={
+                              row.soldQty > 0
+                                ? 'font-bold text-red-600'
+                                : 'font-semibold text-slate-900'
+                            }
+                          >
+                            {formatNumberId(row.soldQty)} {row.unitName}
+                          </span>
                           {row.adjustmentQty !== 0 && (
                             <div className="text-[10px] font-normal text-slate-500">
                               Penyesuaian {row.adjustmentQty > 0 ? '+' : ''}
@@ -1337,10 +1331,10 @@ export function RekapHarianPage() {
                             </div>
                           )}
                         </td>
-                        <td className="px-3 py-3 text-right font-mono font-bold text-[#0B5B43] tabular-nums whitespace-nowrap">
+                        <td className="px-3 py-2.5 text-right font-mono font-bold text-[#0B5B43] tabular-nums whitespace-nowrap">
                           {formatNumberId(row.closingQty)} {row.unitName}
                         </td>
-                        <td className="px-3 py-2.5 text-right whitespace-nowrap">
+                        <td className="px-3 py-2 text-right whitespace-nowrap">
                           <div className="inline-flex items-center justify-end gap-1.5">
                             <input
                               type="number"
@@ -1381,7 +1375,7 @@ export function RekapHarianPage() {
                           </div>
                         </td>
                         <td
-                          className={`px-4 py-3 text-right font-mono font-bold tabular-nums whitespace-nowrap ${
+                          className={`px-4 py-2.5 text-right font-mono font-bold tabular-nums whitespace-nowrap ${
                             isKurang
                               ? 'bg-red-600 text-white'
                               : isLebih

@@ -311,6 +311,7 @@ export interface PurchaseLineInput {
   unitCost: number;
   expiryDate?: string;
   warrantyMonths?: number;
+  warrantyUntil?: string;
 }
 
 export interface PurchaseInput {
@@ -5117,6 +5118,11 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
       return { ok: false, message: 'Tambahkan minimal 1 item barang pada faktur pembelian.' };
     }
 
+    const todayJkt = toJakartaYmd(new Date().toISOString());
+    const effectivePurchaseDate = canSelectManualPurchaseDate(user.role)
+      ? input.purchaseDate
+      : todayJkt;
+
     const resolvedLines: Array<{
       product: ProductItem;
       qty: number;
@@ -5149,11 +5155,20 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
       const lifecycleKind = resolveProductLifecycleType(
         product.categoryCode,
         product.categoryName,
-        product.productType
+        product.productType,
+        productCategories
       );
       let expiryDate: string | undefined;
       let warrantyMonths: number | undefined;
       let warrantyUntil: string | undefined;
+
+      const rawWarrantyUntil = (raw.warrantyUntil ?? '').trim();
+      if (rawWarrantyUntil && !/^\d{4}-\d{2}-\d{2}$/.test(rawWarrantyUntil)) {
+        return {
+          ok: false,
+          message: `Format tanggal masa garansi untuk ${product.name} tidak valid.`,
+        };
+      }
 
       if (lifecycleKind === 'EXPIRY') {
         expiryDate = (raw.expiryDate ?? product.expiryDate ?? '').trim();
@@ -5163,6 +5178,7 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
             message: `Masa aktif (tanggal kedaluwarsa) wajib diisi untuk ${product.name} (${product.categoryName}).`,
           };
         }
+        warrantyUntil = rawWarrantyUntil || undefined;
       } else if (lifecycleKind === 'WARRANTY') {
         const months = Math.floor(Number(raw.warrantyMonths ?? product.warrantyMonths ?? 0));
         if (months < 0 || !Number.isFinite(months)) {
@@ -5172,7 +5188,13 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
           };
         }
         warrantyMonths = months;
-        warrantyUntil = months > 0 ? computeWarrantyUntil(input.purchaseDate, months) : undefined;
+        warrantyUntil =
+          rawWarrantyUntil ||
+          (months > 0 ? computeWarrantyUntil(effectivePurchaseDate, months) : undefined);
+      } else {
+        const rawExp = (raw.expiryDate ?? '').trim();
+        expiryDate = /^\d{4}-\d{2}-\d{2}$/.test(rawExp) ? rawExp : undefined;
+        warrantyUntil = rawWarrantyUntil || undefined;
       }
 
       resolvedLines.push({
@@ -5206,11 +5228,6 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
         };
       }
     }
-
-    const todayJkt = toJakartaYmd(new Date().toISOString());
-    const effectivePurchaseDate = canSelectManualPurchaseDate(user.role)
-      ? input.purchaseDate
-      : todayJkt;
 
     if (isDemoMode || !supabaseClient) {
       const now = new Date();
@@ -5404,6 +5421,7 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
         purchases,
         suppliers,
         products,
+        productCategories,
         cashAccounts,
         journalEntries,
       });
@@ -5436,13 +5454,20 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
       p_cash_account_id: input.paymentMethod === 'TUNAI_KAS' ? input.cashAccountId : null,
       p_other_cost: Math.max(0, Number(input.otherCost) || 0),
       p_notes: input.notes?.trim() || null,
-      p_items: input.items.map((l) => ({
-        product_id: l.productId,
-        qty: Number(l.qty) || 0,
-        unit_cost: Number(l.unitCost) || 0,
-        expiry_date: l.expiryDate?.trim() || null,
-        warranty_months: Math.max(0, Math.floor(Number(l.warrantyMonths) || 0)),
-      })),
+      p_items: input.items.map((l) => {
+        const months = Math.max(0, Math.floor(Number(l.warrantyMonths) || 0));
+        const explicitUntil = l.warrantyUntil?.trim() || '';
+        const computedUntil =
+          explicitUntil || (months > 0 ? computeWarrantyUntil(effectivePurchaseDate, months) : '');
+        return {
+          product_id: l.productId,
+          qty: Number(l.qty) || 0,
+          unit_cost: Number(l.unitCost) || 0,
+          expiry_date: l.expiryDate?.trim() || null,
+          warranty_months: months,
+          warranty_until: computedUntil || null,
+        };
+      }),
       p_target_location: input.targetLocation ?? 'GUDANG',
     });
 

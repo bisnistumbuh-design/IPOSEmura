@@ -1,10 +1,10 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
-  CalendarClock,
   CheckCircle2,
   Pencil,
   Plus,
-  ShieldCheck,
+  Search,
   Trash2,
   Wallet,
   X,
@@ -14,11 +14,13 @@ import { AccessDeniedView } from '../components/AccessDeniedView';
 import { useAuth } from '../context/AuthContext';
 import { useEmuraData } from '../context/EmuraDataContext';
 import type {
+  ProductItem,
   PurchasePaymentMethod,
   PurchaseRecord,
   StockLocation,
 } from '../types/emura';
 import { formatJakartaDateTime, formatNumberId, formatRupiah } from '../utils/formatters';
+import { searchPosProductsPaged } from '../utils/posCalculator';
 import {
   buildPurchaseJournalLines,
   calculatePurchaseSummary,
@@ -41,6 +43,7 @@ interface PurchaseDraftLine {
   unitCost: string;
   expiryDate: string;
   warrantyMonths: string;
+  warrantyUntil: string;
 }
 
 function getTodayLocalYmd(): string {
@@ -52,6 +55,19 @@ function getTodayLocalYmd(): string {
 
 function createDraftKey(): string {
   return `row-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+}
+
+function createEmptyDraftLine(): PurchaseDraftLine {
+  return {
+    rowKey: createDraftKey(),
+    productId: '',
+    codeQuery: '',
+    qty: '1',
+    unitCost: '0',
+    expiryDate: '',
+    warrantyMonths: '0',
+    warrantyUntil: '',
+  };
 }
 
 export function PembelianPage() {
@@ -86,11 +102,20 @@ export function PembelianPage() {
   const [supplierInvoiceNo, setSupplierInvoiceNo] = useState('');
   const [purchaseDate, setPurchaseDate] = useState(() => getTodayLocalYmd());
   const [targetLocation, setTargetLocation] = useState<StockLocation>('GUDANG');
-  const [paymentMethod, setPaymentMethod] = useState<PurchasePaymentMethod>('KREDIT');
+  const [paymentMethod, setPaymentMethod] = useState<PurchasePaymentMethod>('TUNAI_KAS');
   const [cashAccountId, setCashAccountId] = useState('');
   const [otherCostInput, setOtherCostInput] = useState('0');
   const [notes, setNotes] = useState('');
   const [draftLines, setDraftLines] = useState<PurchaseDraftLine[]>([]);
+  const [openDropdownRowKey, setOpenDropdownRowKey] = useState<string | null>(null);
+  const [dropdownHighlightIdx, setDropdownHighlightIdx] = useState(0);
+  const [dropdownRect, setDropdownRect] = useState<{
+    top: number;
+    left: number;
+    width: number;
+  } | null>(null);
+  const codeInputRefs = useRef<Record<string, HTMLInputElement | null>>({});
+  const dropdownPortalRef = useRef<HTMLDivElement | null>(null);
 
   // State Pelunasan Utang Supplier
   const [settlingId, setSettlingId] = useState<string | null>(null);
@@ -147,20 +172,9 @@ export function PembelianPage() {
 
   useEffect(() => {
     if (draftLines.length === 0 && physicalProducts.length > 0) {
-      const first = physicalProducts[0];
-      setDraftLines([
-        {
-          rowKey: createDraftKey(),
-          productId: first.id,
-          codeQuery: first.sku || '',
-          qty: '10',
-          unitCost: String(first.purchasePrice || 0),
-          expiryDate: first.expiryDate ?? '',
-          warrantyMonths: String(first.warrantyMonths ?? 0),
-        },
-      ]);
+      setDraftLines([createEmptyDraftLine()]);
     }
-  }, [physicalProducts, draftLines.length]);
+  }, [physicalProducts.length, draftLines.length]);
 
   const allPhysicalProducts = useMemo(
     () => products.filter((p) => p.productType === 'FISIK'),
@@ -179,15 +193,77 @@ export function PembelianPage() {
     return extras.length > 0 ? [...physicalProducts, ...extras] : physicalProducts;
   }, [editingPurchaseId, purchases, physicalProducts, allPhysicalProducts]);
 
+  const searchablePurchaseProducts = useMemo(
+    () => selectablePurchaseProducts.map((p) => (p.isActive ? p : { ...p, isActive: true })),
+    [selectablePurchaseProducts]
+  );
+
   const productLookup = useMemo(
     () => new Map(allPhysicalProducts.map((p) => [p.id, p])),
     [allPhysicalProducts]
   );
 
+  const updateDropdownPosition = useCallback((rowKey: string) => {
+    const inputEl = codeInputRefs.current[rowKey];
+    if (!inputEl) {
+      setDropdownRect(null);
+      return;
+    }
+    const rect = inputEl.getBoundingClientRect();
+    const minWidth = Math.max(rect.width, 340);
+    const maxAllowedLeft = Math.max(12, window.innerWidth - minWidth - 12);
+    setDropdownRect({
+      top: rect.bottom + 4,
+      left: Math.min(rect.left, maxAllowedLeft),
+      width: Math.min(minWidth, window.innerWidth - 24),
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!openDropdownRowKey) {
+      setDropdownRect(null);
+      return;
+    }
+    updateDropdownPosition(openDropdownRowKey);
+
+    const handleReposition = () => {
+      updateDropdownPosition(openDropdownRowKey);
+    };
+    const handlePointerDown = (ev: MouseEvent) => {
+      const target = ev.target as Node | null;
+      const inputEl = codeInputRefs.current[openDropdownRowKey];
+      const portalEl = dropdownPortalRef.current;
+      if (inputEl && target && inputEl.contains(target)) return;
+      if (portalEl && target && portalEl.contains(target)) return;
+      setOpenDropdownRowKey(null);
+    };
+
+    window.addEventListener('resize', handleReposition);
+    window.addEventListener('scroll', handleReposition, true);
+    document.addEventListener('mousedown', handlePointerDown);
+    return () => {
+      window.removeEventListener('resize', handleReposition);
+      window.removeEventListener('scroll', handleReposition, true);
+      document.removeEventListener('mousedown', handlePointerDown);
+    };
+  }, [openDropdownRowKey, updateDropdownPosition]);
+
+  const activeDropdownRow = useMemo(
+    () => (openDropdownRowKey ? draftLines.find((r) => r.rowKey === openDropdownRowKey) ?? null : null),
+    [openDropdownRowKey, draftLines]
+  );
+
+  const activeDropdownMatches = useMemo(() => {
+    if (!activeDropdownRow) return [] as ProductItem[];
+    const q = activeDropdownRow.codeQuery.trim();
+    if (!q) return [] as ProductItem[];
+    return searchPosProductsPaged(searchablePurchaseProducts, q, { offset: 0, limit: 15 }).items;
+  }, [activeDropdownRow, searchablePurchaseProducts]);
+
   const parsedLines = useMemo(
     () =>
       draftLines.map((row) => {
-        const product = productLookup.get(row.productId);
+        const product = row.productId ? productLookup.get(row.productId) : undefined;
         const qty = Math.max(0, Number(row.qty) || 0);
         const unitCost = Math.max(0, Number(row.unitCost) || 0);
         const lifecycleKind = product
@@ -200,9 +276,10 @@ export function PembelianPage() {
           : 'NONE';
         const warrantyMonths = Math.max(0, Math.floor(Number(row.warrantyMonths) || 0));
         const warrantyUntil =
-          lifecycleKind === 'WARRANTY' && warrantyMonths > 0
+          row.warrantyUntil.trim() ||
+          (lifecycleKind === 'WARRANTY' && warrantyMonths > 0
             ? computeWarrantyUntil(purchaseDate, warrantyMonths)
-            : '';
+            : '');
 
         return {
           ...row,
@@ -279,7 +356,7 @@ export function PembelianPage() {
   if (!user || !canAccessModule('pembelian')) {
     return (
       <AccessDeniedView
-        moduleName="Pembelian Barang & Penerimaan Supplier"
+        moduleName="Pembelian dan Penerimaan Barang Supplier"
         currentRole={user?.role ?? 'KASIR'}
         allowedRolesHint="MASTER, OWNER, ADMIN, KEUANGAN, GUDANG"
       />
@@ -299,65 +376,124 @@ export function PembelianPage() {
   const canOpenSaldoDigital = canAccessModule('saldo_digital') || canAccessModule('akuntansi');
 
   const handleAddLine = () => {
-    const usedIds = new Set(draftLines.map((l) => l.productId));
-    const candidate = physicalProducts.find((p) => !usedIds.has(p.id)) ?? physicalProducts[0];
-    if (!candidate) return;
-    setDraftLines((prev) => [
-      ...prev,
-      {
-        rowKey: createDraftKey(),
-        productId: candidate.id,
-        codeQuery: candidate.sku || '',
-        qty: '1',
-        unitCost: String(candidate.purchasePrice || 0),
-        expiryDate: candidate.expiryDate ?? '',
-        warrantyMonths: String(candidate.warrantyMonths ?? 0),
-      },
-    ]);
+    if (physicalProducts.length === 0) return;
+    setDraftLines((prev) => [...prev, createEmptyDraftLine()]);
   };
 
-  const handleSelectLineProduct = (rowKey: string, nextProductId: string) => {
-    const prod = productLookup.get(nextProductId);
+  const handlePickSearchProduct = (rowKey: string, prod: ProductItem) => {
+    const lifecycle = resolveProductLifecycleType(
+      prod.categoryCode,
+      prod.categoryName,
+      prod.productType,
+      productCategories
+    );
+    const defaultWarrantyUntil =
+      lifecycle === 'WARRANTY' && (prod.warrantyMonths ?? 0) > 0
+        ? computeWarrantyUntil(purchaseDate, prod.warrantyMonths ?? 0)
+        : '';
     setDraftLines((prev) =>
       prev.map((row) =>
         row.rowKey === rowKey
           ? {
               ...row,
-              productId: nextProductId,
-              codeQuery: prod?.sku ?? row.codeQuery,
-              unitCost: String(prod?.purchasePrice ?? 0),
-              expiryDate: prod?.expiryDate ?? '',
-              warrantyMonths: String(prod?.warrantyMonths ?? 0),
+              productId: prod.id,
+              codeQuery: prod.sku,
+              unitCost: String(prod.purchasePrice || 0),
+              expiryDate: row.expiryDate || (prod.expiryDate ?? ''),
+              warrantyMonths: String(prod.warrantyMonths ?? 0),
+              warrantyUntil: row.warrantyUntil || defaultWarrantyUntil,
             }
           : row
       )
     );
+    setOpenDropdownRowKey(null);
+    setDropdownHighlightIdx(0);
   };
 
   const handleCodeInputChanged = (rowKey: string, val: string) => {
-    const q = val.trim().toLowerCase();
+    const trimmed = val.trim();
     setDraftLines((prev) =>
       prev.map((row) => {
         if (row.rowKey !== rowKey) return row;
-        const matched = physicalProducts.find(
-          (p) =>
-            p.sku.toLowerCase() === q ||
-            p.barcode.toLowerCase() === q ||
-            p.name.toLowerCase().includes(q)
-        );
-        if (matched) {
+        if (!trimmed) {
           return {
             ...row,
             codeQuery: val,
-            productId: matched.id,
-            unitCost: String(matched.purchasePrice || 0),
-            expiryDate: matched.expiryDate ?? '',
-            warrantyMonths: String(matched.warrantyMonths ?? 0),
+            productId: '',
+            unitCost: '0',
+            expiryDate: '',
+            warrantyMonths: '0',
+            warrantyUntil: '',
           };
         }
-        return { ...row, codeQuery: val };
+        const currentProd = row.productId ? productLookup.get(row.productId) : undefined;
+        const keepCurrent =
+          currentProd && currentProd.sku.trim().toLowerCase() === trimmed.toLowerCase();
+        return {
+          ...row,
+          codeQuery: val,
+          productId: keepCurrent ? row.productId : '',
+        };
       })
     );
+    setDropdownHighlightIdx(0);
+    if (trimmed) {
+      setOpenDropdownRowKey(rowKey);
+    } else {
+      setOpenDropdownRowKey(null);
+    }
+  };
+
+  const handleCodeInputKeyDown = (
+    e: React.KeyboardEvent<HTMLInputElement>,
+    row: Pick<PurchaseDraftLine, 'rowKey' | 'codeQuery'>
+  ) => {
+    const isDropdownOpen =
+      openDropdownRowKey === row.rowKey && row.codeQuery.trim().length > 0;
+
+    if (e.key === 'ArrowDown') {
+      if (isDropdownOpen && activeDropdownMatches.length > 0) {
+        e.preventDefault();
+        setDropdownHighlightIdx((prev) => (prev + 1) % activeDropdownMatches.length);
+      }
+      return;
+    }
+    if (e.key === 'ArrowUp') {
+      if (isDropdownOpen && activeDropdownMatches.length > 0) {
+        e.preventDefault();
+        setDropdownHighlightIdx((prev) =>
+          (prev - 1 + activeDropdownMatches.length) % activeDropdownMatches.length
+        );
+      }
+      return;
+    }
+    if (e.key === 'Escape') {
+      if (isDropdownOpen) {
+        e.preventDefault();
+        setOpenDropdownRowKey(null);
+      }
+      return;
+    }
+    if (e.key === 'Enter') {
+      const q = row.codeQuery.trim();
+      if (!q) return;
+      if (isDropdownOpen && activeDropdownMatches.length > 0) {
+        e.preventDefault();
+        const picked =
+          activeDropdownMatches[
+            Math.min(dropdownHighlightIdx, activeDropdownMatches.length - 1)
+          ];
+        if (picked) handlePickSearchProduct(row.rowKey, picked);
+        return;
+      }
+      const exact = searchablePurchaseProducts.find(
+        (p) => p.sku.trim().toLowerCase() === q.toLowerCase() || p.barcode.trim().toLowerCase() === q.toLowerCase()
+      );
+      if (exact) {
+        e.preventDefault();
+        handlePickSearchProduct(row.rowKey, exact);
+      }
+    }
   };
 
   const handleUpdateLineField = (
@@ -371,37 +507,29 @@ export function PembelianPage() {
   };
 
   const handleRemoveLine = (rowKey: string) => {
+    if (openDropdownRowKey === rowKey) {
+      setOpenDropdownRowKey(null);
+    }
     setDraftLines((prev) => (prev.length > 1 ? prev.filter((r) => r.rowKey !== rowKey) : prev));
   };
 
   const resetPurchaseForm = () => {
     setEditingPurchaseId(null);
+    setOpenDropdownRowKey(null);
     if (suppliers.length > 0) setSupplierId(suppliers[0].id);
     setSupplierInvoiceNo('');
     setPurchaseDate(getTodayLocalYmd());
     setTargetLocation('GUDANG');
-    setPaymentMethod('KREDIT');
+    setPaymentMethod('TUNAI_KAS');
     if (cashAccounts.length > 0) setCashAccountId(cashAccounts[0].id);
     setOtherCostInput('0');
     setNotes('');
-    if (physicalProducts.length > 0) {
-      const first = physicalProducts[0];
-      setDraftLines([
-        {
-          rowKey: createDraftKey(),
-          productId: first.id,
-          codeQuery: first.sku || '',
-          qty: '10',
-          unitCost: String(first.purchasePrice || 0),
-          expiryDate: first.expiryDate ?? '',
-          warrantyMonths: String(first.warrantyMonths ?? 0),
-        },
-      ]);
-    }
+    setDraftLines(physicalProducts.length > 0 ? [createEmptyDraftLine()] : []);
   };
 
   const handleStartEditPurchase = (pur: PurchaseRecord) => {
     setFeedback(null);
+    setOpenDropdownRowKey(null);
     setConfirmDeletePurchaseId(null);
     setSettlingId(null);
     setEditingApPaymentId(null);
@@ -430,6 +558,7 @@ export function PembelianPage() {
           unitCost: String(it.unitCost),
           expiryDate: it.expiryDate ?? '',
           warrantyMonths: String(it.warrantyMonths ?? 0),
+          warrantyUntil: it.warrantyUntil ?? '',
         };
       })
     );
@@ -441,6 +570,16 @@ export function PembelianPage() {
   const handleSubmitPurchase = async (e: React.FormEvent) => {
     e.preventDefault();
     setFeedback(null);
+
+    const missingIdx = draftLines.findIndex((row) => !row.productId.trim());
+    if (missingIdx >= 0) {
+      setFeedback({
+        ok: false,
+        text: `Pilih barang fisik dari daftar Kode Barang pada baris ke-${missingIdx + 1}.`,
+      });
+      return;
+    }
+
     setSubmitting(true);
 
     const payload = {
@@ -458,6 +597,7 @@ export function PembelianPage() {
         unitCost: Number(row.unitCost) || 0,
         expiryDate: row.expiryDate.trim() || undefined,
         warrantyMonths: Math.max(0, Math.floor(Number(row.warrantyMonths) || 0)),
+        warrantyUntil: row.warrantyUntil.trim() || undefined,
       })),
     };
 
@@ -475,6 +615,7 @@ export function PembelianPage() {
         setSupplierInvoiceNo('');
         setOtherCostInput('0');
         setNotes('');
+        setDraftLines(physicalProducts.length > 0 ? [createEmptyDraftLine()] : []);
       }
     }
   };
@@ -540,7 +681,7 @@ export function PembelianPage() {
       <div className="flex flex-col gap-4 border-b border-slate-200 pb-4 sm:flex-row sm:items-center sm:justify-between">
         <div>
           <h1 className="text-2xl font-bold tracking-tight text-slate-900">
-            Pembelian Barang &amp; Penerimaan Supplier
+            Pembelian dan Penerimaan Barang Supplier
           </h1>
           <p className="mt-1 text-sm text-slate-600">
             Catat faktur pembelian barang fisik, tentukan tujuan penerimaan stok ke <strong>Gudang</strong> atau <strong>Toko</strong>, pantau harga beli, serta kelola utang supplier (AP).
@@ -640,7 +781,7 @@ export function PembelianPage() {
       {/* Form Faktur Pembelian Barang */}
       <form
         onSubmit={handleSubmitPurchase}
-        className="rounded-xl border border-slate-200 bg-white p-6 space-y-5"
+        className="rounded-xl border border-slate-200 bg-white p-5 space-y-4"
       >
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
           <div>
@@ -649,11 +790,11 @@ export function PembelianPage() {
                 ? `Edit Faktur Pembelian (${editingPurchaseRecord.invoiceNumber})`
                 : 'Form Pembelian Barang Fisik'}
             </h2>
-            <p className="mt-0.5 text-xs text-slate-500">
-              {editingPurchaseRecord
-                ? 'Mengubah faktur akan otomatis menyesuaikan stok Gudang/Toko, utang AP/rekening KAS, dan Jurnal GL terkait.'
-                : 'Pilih tujuan masuk stok (Gudang atau langsung Toko), isi Masa Aktif (Perdana/Voucher) atau Masa Garansi (Aksesoris).'}
-            </p>
+            {editingPurchaseRecord && (
+              <p className="mt-0.5 text-xs text-slate-500">
+                Mengubah faktur akan otomatis menyesuaikan stok Gudang/Toko, utang AP/rekening KAS, dan Jurnal GL terkait.
+              </p>
+            )}
           </div>
           <div className="flex flex-wrap items-center gap-2">
             {editingPurchaseRecord && (
@@ -679,7 +820,7 @@ export function PembelianPage() {
           </div>
         </div>
 
-        <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-5 text-xs">
+        <div className="grid gap-3.5 sm:grid-cols-2 lg:grid-cols-5 text-xs">
           <div>
             <label htmlFor="po-supplier" className="block font-semibold text-slate-700">
               Supplier ({suppliers.length}) *
@@ -695,7 +836,7 @@ export function PembelianPage() {
               ) : (
                 suppliers.map((sup) => (
                   <option key={sup.id} value={sup.id}>
-                    {sup.code} — {sup.name}
+                    {sup.name}
                   </option>
                 ))
               )}
@@ -731,7 +872,7 @@ export function PembelianPage() {
             />
             {!canSelectDate && (
               <span className="mt-0.5 block text-[10px] text-slate-400">
-                Hanya Master, Owner, dan Admin yang dapat mengubah tanggal pembelian.
+                Tanggal otomatis sesuai hari ini.
               </span>
             )}
           </div>
@@ -761,31 +902,30 @@ export function PembelianPage() {
               onChange={(e) => setPaymentMethod(e.target.value as PurchasePaymentMethod)}
               className="mt-1.5 h-10 w-full rounded-lg border border-slate-200 bg-white px-3 text-xs font-semibold focus:border-[#0B5B43] focus:outline-none"
             >
-              <option value="KREDIT">Kredit (Utang Supplier / AP)</option>
-              <option value="TUNAI_KAS">Bayar Langsung via KAS</option>
+              <option value="TUNAI_KAS">Cash</option>
+              <option value="KREDIT">Kredit</option>
             </select>
           </div>
         </div>
 
         {targetLocation === 'GUDANG' && (
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50/70 px-3.5 py-2.5 text-xs text-amber-950">
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50/60 px-3 py-2 text-xs text-amber-950">
             <span>
-              Stok yang masuk ke <strong>Gudang</strong> tidak dapat dijual langsung di Kasir POS sebelum dilakukan{' '}
-              <strong>Mutasi Stok (Gudang → Toko)</strong>.
+              Stok masuk <strong>Gudang</strong> perlu dimutasi ke <strong>Toko</strong> sebelum dijual di Kasir POS.
             </span>
             {canOpenMutasi && (
               <Link
                 to="/mutasi"
                 className="font-bold text-[#0B5B43] hover:underline whitespace-nowrap"
               >
-                Buka Menu Mutasi Stok →
+                Mutasi Stok →
               </Link>
             )}
           </div>
         )}
 
         {paymentMethod === 'TUNAI_KAS' && (
-          <div className="rounded-lg border border-emerald-200 bg-emerald-50/40 p-3.5 text-xs">
+          <div className="rounded-lg border border-emerald-200 bg-emerald-50/40 p-3 text-xs">
             <label htmlFor="po-kas" className="block font-semibold text-[#0B5B43]">
               Pilih Rekening KAS Pembayaran *
             </label>
@@ -814,15 +954,15 @@ export function PembelianPage() {
           <table className="w-full text-left text-xs">
             <thead className="border-b border-slate-200 bg-slate-50 text-slate-600">
               <tr>
-                <th className="w-36 px-3 py-3 font-semibold">Kode Barang</th>
-                <th className="min-w-[240px] px-3 py-3 font-semibold">SKU Barang Fisik</th>
-                <th className="w-24 px-3 py-3 font-semibold text-right">Qty</th>
-                <th className="w-36 px-3 py-3 font-semibold text-right">Harga Beli (Rp)</th>
-                <th className="min-w-[220px] px-3 py-3 font-semibold">
+                <th className="min-w-[170px] px-3 py-2.5 font-semibold">Kode Barang</th>
+                <th className="min-w-[340px] px-3 py-2.5 font-semibold">SKU Barang Fisik</th>
+                <th className="w-24 px-3 py-2.5 font-semibold text-right">Qty</th>
+                <th className="w-36 px-3 py-2.5 font-semibold text-right">Harga Beli (Rp)</th>
+                <th className="w-44 px-3 py-2.5 font-semibold">
                   Masa Aktif / Masa Garansi
                 </th>
-                <th className="w-36 px-3 py-3 font-semibold text-right">Subtotal</th>
-                <th className="w-14 px-3 py-3 text-center font-semibold">Hapus</th>
+                <th className="w-32 px-3 py-2.5 font-semibold text-right">Subtotal</th>
+                <th className="w-12 px-3 py-2.5 text-center font-semibold">Hapus</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
@@ -835,41 +975,65 @@ export function PembelianPage() {
               ) : (
                 parsedLines.map((line, idx) => {
                   const stocks = line.product ? resolveProductStocks(line.product) : null;
+                  const isExpiry = line.lifecycleKind === 'EXPIRY';
+                  const activeDateValue = isExpiry ? line.expiryDate : line.warrantyUntil;
                   return (
                     <tr key={line.rowKey} className="align-top hover:bg-slate-50/50">
                       <td className="px-3 py-2.5">
-                        <input
-                          aria-label={`Kode barang baris ${idx + 1}`}
-                          type="text"
-                          value={line.codeQuery}
-                          onChange={(e) => handleCodeInputChanged(line.rowKey, e.target.value)}
-                          placeholder="Ketik kode / SKU"
-                          className="h-9 w-full rounded-lg border border-slate-200 bg-white px-2.5 font-mono text-xs focus:border-[#0B5B43] focus:outline-none"
-                        />
+                        <div className="relative">
+                          <Search
+                            className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400"
+                            aria-hidden="true"
+                          />
+                          <input
+                            ref={(el) => {
+                              codeInputRefs.current[line.rowKey] = el;
+                            }}
+                            aria-label={`Kode barang baris ${idx + 1}`}
+                            type="text"
+                            autoComplete="off"
+                            value={line.codeQuery}
+                            onFocus={() => {
+                              if (line.codeQuery.trim() && !line.product) {
+                                setOpenDropdownRowKey(line.rowKey);
+                                setDropdownHighlightIdx(0);
+                              }
+                            }}
+                            onChange={(e) => handleCodeInputChanged(line.rowKey, e.target.value)}
+                            onKeyDown={(e) => handleCodeInputKeyDown(e, line)}
+                            placeholder="Ketik kode / nama barang"
+                            className="h-9 w-full rounded-lg border border-slate-200 bg-white pl-8 pr-2.5 font-mono text-xs text-slate-900 placeholder:font-sans focus:border-[#0B5B43] focus:outline-none"
+                          />
+                        </div>
                       </td>
 
                       <td className="px-3 py-2.5">
-                        <select
-                          aria-label={`Pilih SKU baris ${idx + 1}`}
-                          value={line.productId}
-                          onChange={(e) => handleSelectLineProduct(line.rowKey, e.target.value)}
-                          className="h-9 w-full rounded-lg border border-slate-200 bg-white px-2.5 text-xs font-semibold text-slate-900 focus:border-[#0B5B43] focus:outline-none"
-                        >
-                          {selectablePurchaseProducts.map((p) => (
-                            <option key={p.id} value={p.id}>
-                              {p.name}
-                            </option>
-                          ))}
-                        </select>
-                        {line.product && stocks && (
-                          <div className="mt-1 flex items-center justify-between text-[11px] text-slate-500">
-                            <span className="font-mono text-slate-400">SKU: {line.product.sku}</span>
-                            <span className="font-medium text-[#0B5B43]">
-                              Gudang: {formatNumberId(stocks.stockGudang)} · Toko:{' '}
-                              {formatNumberId(stocks.stockToko)} {line.product.unitName}
-                            </span>
+                        <div className="flex items-center gap-2">
+                          <input
+                            aria-label={`SKU barang fisik baris ${idx + 1}`}
+                            type="text"
+                            readOnly
+                            disabled
+                            tabIndex={-1}
+                            value={line.product?.name ?? ''}
+                            placeholder="Otomatis terisi saat barang dipilih"
+                            className="h-9 min-w-[170px] flex-1 cursor-not-allowed rounded-lg border border-slate-200 bg-slate-50 px-2.5 text-xs font-semibold text-slate-900 placeholder:font-normal placeholder:text-slate-400 focus:outline-none"
+                          />
+                          <div
+                            aria-label={`Status stok gudang dan toko baris ${idx + 1}`}
+                            className={`inline-flex h-9 shrink-0 items-center rounded-lg border px-2.5 font-mono text-[11px] font-semibold tabular-nums whitespace-nowrap ${
+                              line.product && stocks
+                                ? 'border-emerald-200 bg-emerald-50/50 text-[#0B5B43]'
+                                : 'border-slate-200 bg-slate-50 text-slate-400'
+                            }`}
+                          >
+                            {line.product && stocks
+                              ? `Gudang: ${formatNumberId(stocks.stockGudang)} · Toko: ${formatNumberId(
+                                  stocks.stockToko
+                                )} ${line.product.unitName}`
+                              : 'Gudang: - · Toko: -'}
                           </div>
-                        )}
+                        </div>
                       </td>
 
                       <td className="px-3 py-2.5">
@@ -898,59 +1062,29 @@ export function PembelianPage() {
                       </td>
 
                       <td className="px-3 py-2.5">
-                        {line.lifecycleKind === 'EXPIRY' && (
-                          <div className="space-y-1">
-                            <div className="flex items-center gap-1.5 text-[11px] font-semibold text-[#0B5B43]">
-                              <CalendarClock className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                              <span>Masa Aktif ({line.product?.categoryName}) *</span>
-                            </div>
-                            <input
-                              aria-label={`Masa aktif baris ${idx + 1}`}
-                              type="date"
-                              required
-                              value={line.expiryDate}
-                              onChange={(e) =>
-                                handleUpdateLineField(line.rowKey, 'expiryDate', e.target.value)
-                              }
-                              className="h-9 w-full rounded-lg border border-emerald-200 bg-emerald-50/40 px-2.5 font-mono text-xs focus:border-[#0B5B43] focus:outline-none"
-                            />
-                          </div>
-                        )}
-
-                        {line.lifecycleKind === 'WARRANTY' && (
-                          <div className="space-y-1">
-                            <div className="flex items-center gap-1.5 text-[11px] font-semibold text-amber-800">
-                              <ShieldCheck className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                              <span>Masa Garansi (Bulan)</span>
-                            </div>
-                            <div className="flex items-center gap-2">
-                              <input
-                                aria-label={`Masa garansi bulan baris ${idx + 1}`}
-                                type="number"
-                                min={0}
-                                max={60}
-                                value={line.warrantyMonths}
-                                onChange={(e) =>
-                                  handleUpdateLineField(
-                                    line.rowKey,
-                                    'warrantyMonths',
-                                    e.target.value
-                                  )
-                                }
-                                className="h-9 w-20 rounded-lg border border-amber-200 bg-amber-50/40 px-2.5 text-right font-mono text-xs tabular-nums focus:border-[#0B5B43] focus:outline-none"
-                              />
-                              <span className="text-[11px] text-slate-600">
-                                {line.warrantyUntil
-                                  ? `bln · s.d. ${line.warrantyUntil}`
-                                  : 'bulan'}
-                              </span>
-                            </div>
-                          </div>
-                        )}
-
-                        {line.lifecycleKind === 'NONE' && (
-                          <span className="text-[11px] text-slate-400">Stok fisik umum</span>
-                        )}
+                        <input
+                          aria-label={`Masa aktif atau masa garansi baris ${idx + 1}`}
+                          title={
+                            isExpiry
+                              ? 'Masa Aktif Habis (Wajib diisi)'
+                              : 'Tanggal Masa Garansi / Masa Aktif Habis'
+                          }
+                          type="date"
+                          required={isExpiry}
+                          value={activeDateValue}
+                          onChange={(e) =>
+                            handleUpdateLineField(
+                              line.rowKey,
+                              isExpiry ? 'expiryDate' : 'warrantyUntil',
+                              e.target.value
+                            )
+                          }
+                          className={`h-9 w-full rounded-lg border px-2.5 font-mono text-xs focus:border-[#0B5B43] focus:outline-none ${
+                            isExpiry
+                              ? 'border-emerald-200 bg-emerald-50/40'
+                              : 'border-slate-200 bg-white'
+                          }`}
+                        />
                       </td>
 
                       <td className="px-3 py-2.5 text-right font-mono font-bold text-slate-900 tabular-nums whitespace-nowrap">
@@ -975,6 +1109,64 @@ export function PembelianPage() {
             </tbody>
           </table>
         </div>
+
+        {openDropdownRowKey &&
+          activeDropdownRow &&
+          activeDropdownRow.codeQuery.trim().length > 0 &&
+          dropdownRect &&
+          typeof document !== 'undefined' &&
+          createPortal(
+            <div
+              ref={dropdownPortalRef}
+              role="listbox"
+              aria-label="Daftar pilihan barang fisik"
+              style={{
+                position: 'fixed',
+                top: dropdownRect.top,
+                left: dropdownRect.left,
+                width: dropdownRect.width,
+                zIndex: 60,
+              }}
+              className="max-h-64 overflow-y-auto rounded-lg border border-slate-200 bg-white divide-y divide-slate-100"
+            >
+              {activeDropdownMatches.length === 0 ? (
+                <div className="px-3 py-2.5 text-xs text-slate-500">
+                  Tidak ada barang fisik cocok untuk &ldquo;{activeDropdownRow.codeQuery.trim()}&rdquo;.
+                </div>
+              ) : (
+                activeDropdownMatches.map((prod, mIdx) => {
+                  const st = resolveProductStocks(prod);
+                  const highlighted =
+                    mIdx === Math.min(dropdownHighlightIdx, activeDropdownMatches.length - 1);
+                  return (
+                    <button
+                      key={prod.id}
+                      type="button"
+                      role="option"
+                      aria-selected={highlighted}
+                      onMouseDown={(ev) => ev.preventDefault()}
+                      onClick={() => handlePickSearchProduct(activeDropdownRow.rowKey, prod)}
+                      className={`flex w-full items-center justify-between gap-3 px-3 py-2 text-left text-xs transition-colors ${
+                        highlighted ? 'bg-emerald-50' : 'hover:bg-slate-50'
+                      }`}
+                    >
+                      <div className="min-w-0">
+                        <div className="truncate font-semibold text-slate-900">{prod.name}</div>
+                        <div className="font-mono text-[10px] text-slate-500">
+                          {prod.sku} · Gudang: {formatNumberId(st.stockGudang)} · Toko:{' '}
+                          {formatNumberId(st.stockToko)} {prod.unitName}
+                        </div>
+                      </div>
+                      <span className="shrink-0 font-mono text-[11px] font-semibold text-[#0B5B43] tabular-nums">
+                        {formatRupiah(prod.purchasePrice)}
+                      </span>
+                    </button>
+                  );
+                })
+              )}
+            </div>,
+            document.body
+          )}
 
         {/* Biaya Lain, Catatan & Pratinjau Pembukuan GL */}
         <div className="grid gap-6 lg:grid-cols-12">
@@ -1184,9 +1376,7 @@ export function PembelianPage() {
                           className="rounded border border-slate-200 bg-slate-50/80 px-2.5 py-1.5"
                         >
                           <div className="flex justify-between gap-2 font-medium text-slate-900">
-                            <span>
-                              {item.sku} — {item.itemName}
-                            </span>
+                            <span>{item.itemName}</span>
                             <span className="font-mono font-bold tabular-nums whitespace-nowrap">
                               {formatNumberId(item.qty)} × {formatRupiah(item.unitCost)}
                             </span>
@@ -1197,10 +1387,14 @@ export function PembelianPage() {
                                 Masa Aktif: {item.expiryDate}
                               </span>
                             )}
-                            {item.warrantyMonths !== undefined && item.warrantyMonths > 0 && (
+                            {(item.warrantyUntil ||
+                              (item.warrantyMonths !== undefined && item.warrantyMonths > 0)) && (
                               <span className="rounded bg-amber-100 px-1.5 py-0.5 font-mono font-semibold text-amber-900">
-                                Garansi: {item.warrantyMonths} bln
-                                {item.warrantyUntil ? ` (s.d. ${item.warrantyUntil})` : ''}
+                                Masa Garansi
+                                {item.warrantyMonths && item.warrantyMonths > 0
+                                  ? ` (${item.warrantyMonths} bln)`
+                                  : ''}
+                                {item.warrantyUntil ? `: s.d. ${item.warrantyUntil}` : ''}
                               </span>
                             )}
                           </div>

@@ -95,6 +95,8 @@ import {
   buildDailyPhysicalStockReportRows,
   evaluateDailyCashierVariance,
   filterAndSummarizeCashierRecaps,
+  formatShiftLabel,
+  normalizeShiftCode,
   parseOptionalNonNegativeInput,
   resolveSaleShiftCode,
 } from '../src/utils/dailyRecapCalculator';
@@ -4815,7 +4817,7 @@ test('Laporan Pendapatan Harian (Bagian 3 & 4): Biaya Pengeluaran soft-delete ta
     {
       id: 'dce-1',
       recapDate: targetDate,
-      shiftCode: 'PAGI',
+      shiftCode: 'SHIFT_1',
       cashierId: 'kasir-1',
       cashierName: 'Nayla',
       cashAccountId: 'kas-tunai',
@@ -4832,7 +4834,7 @@ test('Laporan Pendapatan Harian (Bagian 3 & 4): Biaya Pengeluaran soft-delete ta
     {
       id: 'dce-2-deleted',
       recapDate: targetDate,
-      shiftCode: 'PAGI',
+      shiftCode: 'SHIFT_1',
       cashierId: 'kasir-1',
       cashierName: 'Nayla',
       cashAccountId: 'kas-tunai',
@@ -4882,7 +4884,7 @@ test('Laporan Pendapatan Harian (Bagian 3 & 4): Biaya Pengeluaran soft-delete ta
 
   const expReport = buildDailyOperationalExpenses({
     recapDate: targetDate,
-    shiftCode: 'PAGI',
+    shiftCode: 'SHIFT_1',
     cashierId: 'kasir-1',
     cashierName: 'Nayla',
     dailyCashExpenses,
@@ -4896,9 +4898,9 @@ test('Laporan Pendapatan Harian (Bagian 3 & 4): Biaya Pengeluaran soft-delete ta
 
   // Bagian 4: Penjualan tunai + campuran (QRIS/Transfer/Piutang dikecualikan dari laci)
   const sales: SalesTransactionRecord[] = [
-    // Shift PAGI (09:30 WIB): Tunai 60.000 + QRIS 40.000
+    // Shift 1 (09:30 WIB): Tunai 60.000 + QRIS 40.000
     {
-      id: 's-pagi-1',
+      id: 's-shift1-1',
       invoiceNumber: 'INV-P1',
       saleDate: targetDate,
       createdAt: '2026-12-10T02:30:00.000Z',
@@ -4923,12 +4925,12 @@ test('Laporan Pendapatan Harian (Bagian 3 & 4): Biaya Pengeluaran soft-delete ta
       transferAccountName: '',
       items: [],
     },
-    // Shift SIANG (15:00 WIB): Transfer 150.000 (tunai 0) -> tidak masuk Shift PAGI & tidak masuk kas laci
+    // Shift 2 (17:00 WIB): Transfer 150.000 (tunai 0) -> tidak masuk Shift 1 & tidak masuk kas laci
     {
-      id: 's-siang-1',
+      id: 's-shift2-1',
       invoiceNumber: 'INV-S1',
       saleDate: targetDate,
-      createdAt: '2026-12-10T08:00:00.000Z',
+      createdAt: '2026-12-10T10:00:00.000Z',
       cashierId: 'kasir-1',
       cashierName: 'Nayla',
       cashierUsername: 'nayla',
@@ -4952,14 +4954,14 @@ test('Laporan Pendapatan Harian (Bagian 3 & 4): Biaya Pengeluaran soft-delete ta
     },
   ];
 
-  assert.equal(resolveSaleShiftCode(sales[0]), 'PAGI');
-  assert.equal(resolveSaleShiftCode(sales[1]), 'SIANG');
+  assert.equal(resolveSaleShiftCode(sales[0]), 'SHIFT_1');
+  assert.equal(resolveSaleShiftCode(sales[1]), 'SHIFT_2');
 
   // Saat Uang Tunai Aktual kosong (null) -> status BELUM_DIPERIKSA
   const reconUnchecked = buildDailyDrawerReconciliation({
     recapDate: targetDate,
     cashierId: 'kasir-1',
-    shiftCode: 'PAGI',
+    shiftCode: 'SHIFT_1',
     openingDrawerCash: 100_000,
     otherCashMutation: 0,
     actualDrawerCash: null,
@@ -4977,7 +4979,7 @@ test('Laporan Pendapatan Harian (Bagian 3 & 4): Biaya Pengeluaran soft-delete ta
   const reconKurang = buildDailyDrawerReconciliation({
     recapDate: targetDate,
     cashierId: 'kasir-1',
-    shiftCode: 'PAGI',
+    shiftCode: 'SHIFT_1',
     openingDrawerCash: 100_000,
     otherCashMutation: 0,
     actualDrawerCash: 130_000,
@@ -4993,7 +4995,7 @@ test('Laporan Pendapatan Harian (Bagian 3 & 4): Biaya Pengeluaran soft-delete ta
   const reconZero = buildDailyDrawerReconciliation({
     recapDate: targetDate,
     cashierId: 'kasir-1',
-    shiftCode: 'PAGI',
+    shiftCode: 'SHIFT_1',
     openingDrawerCash: 100_000,
     otherCashMutation: 0,
     actualDrawerCash: 0,
@@ -5922,7 +5924,260 @@ test('Integrasi Rumus Saldo Digital (Awal + Masuk - Terjual = Akhir) & bersih ta
   assert.equal(tab1Slice.includes('Penyesuaian {row.adjustmentAmount'), false);
 });
 
+test('Form Pembelian Barang Fisik memakai pencarian Kode Barang, box SKU terkunci, status stok sejajar di kanan, input garansi tanpa label ganda, supplier nama saja, Cash default, dan riwayat tanpa SKU', () => {
+  const pembelianCode = fs.readFileSync(
+    path.resolve(process.cwd(), 'src', 'pages', 'PembelianPage.tsx'),
+    'utf8'
+  );
 
+  // Judul modul & halaman memakai "Pembelian dan Penerimaan Barang Supplier"
+  assert.equal(pembelianCode.includes('Pembelian dan Penerimaan Barang Supplier'), true);
+  assert.equal(pembelianCode.includes('Pembelian Barang & Penerimaan Supplier'), false);
 
+  // Pencarian Kode Barang memakai searchPosProductsPaged dan listbox dropdown
+  assert.equal(pembelianCode.includes('searchPosProductsPaged'), true);
+  assert.equal(pembelianCode.includes('role="listbox"'), true);
+  assert.equal(pembelianCode.includes('handlePickSearchProduct'), true);
+
+  // Box SKU Barang Fisik terkunci (readOnly + disabled) dengan box status stok Gudang & Toko sejajar di sebelah kanan
+  assert.equal(pembelianCode.includes('aria-label={`Pilih SKU baris'), false);
+  assert.equal(pembelianCode.includes('aria-label={`SKU barang fisik baris'), true);
+  assert.equal(pembelianCode.includes('cursor-not-allowed rounded-lg border border-slate-200 bg-slate-50'), true);
+  assert.equal(pembelianCode.includes('flex items-center gap-2'), true);
+  assert.equal(pembelianCode.includes('aria-label={`Status stok gudang dan toko baris'), true);
+
+  // Kode Barang (SKU: ...) di bawah SKU Barang Fisik tidak dimunculkan; hanya stok Gudang & Toko di box tersendiri
+  assert.equal(pembelianCode.includes('SKU: {line.product.sku}'), false);
+  assert.equal(pembelianCode.includes('`Gudang: ${formatNumberId(stocks.stockGudang)} · Toko: ${formatNumberId('), true);
+
+  // Input tanggal Masa Aktif / Masa Garansi selalu aktif tanpa label ganda di atas kotak tanggal
+  assert.equal(pembelianCode.includes('Stok fisik umum'), false);
+  assert.equal(pembelianCode.includes('Masa Garansi Habis'), false);
+  assert.equal(pembelianCode.includes('Masa Aktif Habis *'), false);
+  assert.equal(pembelianCode.includes('aria-label={`Masa aktif atau masa garansi baris'), true);
+
+  // Dropdown Supplier hanya menampilkan nama tanpa kode ID
+  assert.equal(pembelianCode.includes('{sup.code} — {sup.name}'), false);
+  assert.equal(pembelianCode.includes('{sup.name}'), true);
+
+  // Metode Pembayaran default Cash (TUNAI_KAS) dengan opsi Cash lalu Kredit
+  assert.equal(pembelianCode.includes("useState<PurchasePaymentMethod>('TUNAI_KAS')"), true);
+  assert.equal(pembelianCode.includes('<option value="TUNAI_KAS">Cash</option>'), true);
+  assert.equal(pembelianCode.includes('<option value="KREDIT">Kredit</option>'), true);
+  assert.ok(
+    pembelianCode.indexOf('<option value="TUNAI_KAS">Cash</option>') <
+      pembelianCode.indexOf('<option value="KREDIT">Kredit</option>')
+  );
+
+  // Riwayat Faktur Pembelian menampilkan nama item tanpa kode SKU barang
+  assert.equal(pembelianCode.includes('{item.sku} — {item.itemName}'), false);
+  assert.equal(pembelianCode.includes('<span>{item.itemName}</span>'), true);
+});
+
+test('Edit Faktur Pembelian menyimpan tanggal Masa Garansi (warrantyUntil) langsung untuk barang kategori umum maupun aksesoris', () => {
+  const supplier1 = {
+    id: 'sup-1',
+    code: 'SUP-01',
+    name: 'Distributor Jaya',
+    phone: '081234',
+    address: 'Jakarta',
+    paymentTermDays: 7,
+    isActive: true,
+  };
+  const prodUmum = {
+    id: 'prod-umum',
+    sku: 'PRD-AXS-001',
+    barcode: '899001',
+    name: 'Perdana Axis 3gb',
+    productType: 'FISIK' as const,
+    categoryCode: 'KARTU',
+    categoryName: 'Kartu Sim',
+    brandName: 'Axis',
+    unitName: 'PCS',
+    supplierName: 'Distributor Jaya',
+    purchasePrice: 17_500,
+    sellingPrice: 22_000,
+    stockQty: 10,
+    stockGudang: 7,
+    stockToko: 3,
+    minimumStock: 2,
+    rackLocation: 'A1',
+    soldQty: 0,
+    soldRevenue: 0,
+    isActive: true,
+  };
+  const prodAks = {
+    id: 'prod-aks',
+    sku: 'AKS-CHG-001',
+    barcode: '899002',
+    name: 'Charger Robot 20W',
+    productType: 'FISIK' as const,
+    categoryCode: 'AKS',
+    categoryName: 'Aksesoris',
+    brandName: 'Robot',
+    unitName: 'PCS',
+    supplierName: 'Distributor Jaya',
+    purchasePrice: 35_000,
+    sellingPrice: 55_000,
+    stockQty: 5,
+    stockGudang: 5,
+    stockToko: 0,
+    minimumStock: 1,
+    rackLocation: 'B1',
+    warrantyMonths: 6,
+    soldQty: 0,
+    soldRevenue: 0,
+    isActive: true,
+  };
+  const existingPo = {
+    id: 'po-w1',
+    invoiceNumber: 'PO-20261213-0001',
+    supplierInvoiceNo: 'INV-10',
+    purchaseDate: '2026-12-13',
+    supplierId: 'sup-1',
+    supplierName: 'Distributor Jaya',
+    targetLocation: 'GUDANG' as const,
+    paymentMethod: 'KREDIT' as const,
+    cashAccountId: null,
+    cashAccountName: 'Kredit (Utang Supplier / AP)',
+    paymentStatus: 'BELUM_LUNAS' as const,
+    subtotal: 175_000,
+    otherCost: 0,
+    grandTotal: 175_000,
+    paidAmount: 0,
+    remainingDebt: 175_000,
+    notes: '',
+    createdBy: 'Master',
+    createdAt: '2026-12-13T01:00:00.000Z',
+    items: [
+      {
+        id: 'po-w1-item-1',
+        productId: 'prod-umum',
+        sku: 'PRD-AXS-001',
+        itemName: 'Perdana Axis 3gb',
+        categoryCode: 'KARTU',
+        qty: 10,
+        unitCost: 17_500,
+        lineTotal: 175_000,
+      },
+    ],
+  };
+
+  const edited = updatePurchaseRecord({
+    purchaseId: 'po-w1',
+    supplierId: 'sup-1',
+    supplierInvoiceNo: 'INV-10',
+    purchaseDate: '2026-12-13',
+    targetLocation: 'GUDANG',
+    paymentMethod: 'KREDIT',
+    cashAccountId: null,
+    otherCost: 0,
+    notes: 'Set tanggal garansi habis manual',
+    items: [
+      {
+        productId: 'prod-umum',
+        qty: 10,
+        unitCost: 17_500,
+        warrantyUntil: '2027-06-30',
+      },
+      {
+        productId: 'prod-aks',
+        qty: 2,
+        unitCost: 35_000,
+        warrantyUntil: '2027-12-31',
+      },
+    ],
+    purchases: [existingPo],
+    suppliers: [supplier1],
+    products: [prodUmum, prodAks],
+    cashAccounts: [
+      { id: 'kas-1', code: 'KAS-01', name: 'Kas Laci', type: 'TUNAI', balance: 1_000_000 },
+    ],
+    journalEntries: [
+      {
+        id: 'je-po-w1',
+        entryDate: '2026-12-13',
+        referenceType: 'PURCHASE',
+        referenceId: 'po-w1',
+        referenceNumber: 'PO-20261213-0001',
+        description: 'Pembelian awal',
+        totalDebit: 175_000,
+        totalCredit: 175_000,
+        lines: [],
+        createdBy: 'Master',
+        createdAt: '2026-12-13T01:00:00.000Z',
+      },
+    ],
+  });
+
+  assert.equal(edited.ok, true);
+  assert.equal(edited.data?.updatedPurchase.items[0].warrantyUntil, '2027-06-30');
+  assert.equal(edited.data?.updatedPurchase.items[1].warrantyUntil, '2027-12-31');
+});
+
+test('RekapHarianPage Tab 2 rapi tanpa keterangan di bawah Nama Barang, Jumlah Terjual merah saat > 0, dan 2 Shift Operasional (08:00-16:00 & 16:01-22:00 WIB)', () => {
+  // 1. Verifikasi batas menit shift WIB: 08:00 - 16:00 WIB = SHIFT_1, 16:01 - 22:00 WIB = SHIFT_2
+  assert.equal(resolveSaleShiftCode({ createdAt: '2026-12-13T01:00:00.000Z' }), 'SHIFT_1'); // 08:00 WIB
+  assert.equal(resolveSaleShiftCode({ createdAt: '2026-12-13T08:59:00.000Z' }), 'SHIFT_1'); // 15:59 WIB
+  assert.equal(resolveSaleShiftCode({ createdAt: '2026-12-13T09:00:00.000Z' }), 'SHIFT_1'); // 16:00 WIB
+  assert.equal(resolveSaleShiftCode({ createdAt: '2026-12-13T09:01:00.000Z' }), 'SHIFT_2'); // 16:01 WIB
+  assert.equal(resolveSaleShiftCode({ createdAt: '2026-12-13T15:00:00.000Z' }), 'SHIFT_2'); // 22:00 WIB
+
+  // Normalisasi kode shift lama & label baru
+  assert.equal(normalizeShiftCode('PAGI'), 'SHIFT_1');
+  assert.equal(normalizeShiftCode('SIANG'), 'SHIFT_2');
+  assert.equal(normalizeShiftCode('MALAM'), 'SHIFT_2');
+  assert.equal(formatShiftLabel('SHIFT_1'), 'Shift 1 (08:00 - 16:00 WIB)');
+  assert.equal(formatShiftLabel('SHIFT_2'), 'Shift 2 (16:01 - 22:00 WIB)');
+  assert.equal(formatShiftLabel('ALL'), 'Semua Shift');
+
+  // 2. Verifikasi UI RekapHarianPage
+  const pageCode = fs.readFileSync(
+    path.resolve(process.cwd(), 'src', 'pages', 'RekapHarianPage.tsx'),
+    'utf8'
+  );
+
+  // Dropdown Shift Operasional hanya 2 shift (08:00-16:00 WIB dan 16:01-22:00 WIB)
+  assert.equal(pageCode.includes('Shift Pagi'), false);
+  assert.equal(pageCode.includes('Shift Siang'), false);
+  assert.equal(pageCode.includes('Shift Malam'), false);
+  assert.equal(pageCode.includes('<option value="SHIFT_1">Shift 1 (08:00 - 16:00 WIB)</option>'), true);
+  assert.equal(pageCode.includes('<option value="SHIFT_2">Shift 2 (16:01 - 22:00 WIB)</option>'), true);
+
+  // Panel Laporan Barang tidak menampilkan keterangan di bawah Nama Barang & mewarnai Jumlah Barang Terjual merah saat soldQty > 0
+  const tab2Slice = pageCode.slice(
+    pageCode.indexOf('id="panel-laporan-barang"'),
+    pageCode.indexOf('BAGIAN 3 & 4:')
+  );
+  assert.equal(tab2Slice.includes('{row.sku}'), false);
+  assert.equal(tab2Slice.includes('{row.barcode'), false);
+  assert.equal(tab2Slice.includes('row.adjustmentNote'), false);
+  assert.equal(tab2Slice.includes('Dicek {row.checkedByName}'), false);
+  assert.equal(tab2Slice.includes('row.soldQty > 0'), true);
+  assert.equal(tab2Slice.includes('text-red-600'), true);
+});
+
+test('MasterPage memakai judul Master Data, tab Daftar Barang, dan kolom Kategori tanpa Supplier pada MasterProductsTab', () => {
+  const masterPageCode = fs.readFileSync(
+    path.resolve(process.cwd(), 'src', 'pages', 'MasterPage.tsx'),
+    'utf8'
+  );
+  assert.equal(masterPageCode.includes('Master Data Terintegrasi'), false);
+  assert.equal(masterPageCode.includes('Master Data'), true);
+  assert.equal(masterPageCode.includes("label: 'Barang & SKU'"), false);
+  assert.equal(masterPageCode.includes("label: 'Daftar Barang'"), true);
+
+  const productsTabCode = fs.readFileSync(
+    path.resolve(process.cwd(), 'src', 'components', 'master', 'MasterProductsTab.tsx'),
+    'utf8'
+  );
+  assert.equal(productsTabCode.includes('Kategori / Supplier'), false);
+  assert.equal(productsTabCode.includes('<th className="px-4 py-3 font-semibold">Kategori</th>'), true);
+  const tableStart = productsTabCode.indexOf('<th className="px-4 py-3 font-semibold">SKU</th>');
+  const tableEnd = productsTabCode.indexOf('</table>', tableStart);
+  const tableSlice = productsTabCode.slice(tableStart, tableEnd);
+  assert.equal(tableSlice.includes('item.supplierName'), false);
+  assert.equal(tableSlice.includes('item.categoryName'), true);
+});
 
 
