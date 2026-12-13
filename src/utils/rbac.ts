@@ -389,3 +389,7 @@ export function canBackdatePosSale(role: EmuraRole): boolean {
 export function canSelectManualPurchaseDate(role: EmuraRole): boolean {
   return role === 'OWNER' || role === 'ADMIN' || role === 'MASTER';
 }
+
+export function canAssignCashierInPos(role: EmuraRole): boolean {
+  return role === 'MASTER' || role === 'OWNER';
+}

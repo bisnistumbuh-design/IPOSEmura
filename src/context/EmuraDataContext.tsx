@@ -108,6 +108,7 @@ import {
 } from '../utils/purchaseAndAccounting';
 import {
   canApproveStockOpname,
+  canAssignCashierInPos,
   canBackdatePosSale,
   canCancelProcessedStockOpname,
   canDeletePosTransactions,
@@ -296,6 +297,7 @@ export interface PosSaleInput {
   qrisAccountId?: string | null;
   transferAccountId: string | null;
   saleDate?: string;
+  cashierId?: string | null;
   rewardRedemptionId?: string | null;
   promoCode?: string | null;
   idempotencyKey: string;
@@ -1558,15 +1560,18 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
         const activeSales = salesRes.data.filter((s) => s.payment_status !== 'VOID');
         const txList: SalesTransactionRecord[] = activeSales.map((s) => {
           const items = itemsBySaleId.get(s.id) ?? [];
-          const cashierProf = userMap.get(s.created_by);
+          const cashierId = (s as Record<string, unknown>).cashier_id
+            ? String((s as Record<string, unknown>).cashier_id)
+            : s.created_by;
+          const cashierProf = userMap.get(cashierId) ?? userMap.get(s.created_by);
           const cust = s.customer_id ? custMap.get(s.customer_id) : undefined;
           return {
             id: s.id,
             invoiceNumber: s.invoice_number,
             saleDate: s.sale_date ? String(s.sale_date) : toJakartaYmd(s.created_at),
             createdAt: s.created_at,
-            cashierId: s.created_by,
-            cashierName: s.cashier_name ?? cashierProf?.fullName ?? (s.created_by === user.id ? user.fullName : 'Kasir'),
+            cashierId,
+            cashierName: s.cashier_name ?? cashierProf?.fullName ?? (cashierId === user.id ? user.fullName : 'Kasir'),
             cashierUsername: cashierProf?.username ?? 'kasir',
             cashierRole: cashierProf?.role ?? 'KASIR',
             customerId: s.customer_id ?? null,
@@ -4435,6 +4440,15 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
       ? new Date(`${requestedSaleDate}T12:00:00+07:00`)
       : new Date();
 
+    const targetCashier =
+      canAssignCashierInPos(user.role) && input.cashierId
+        ? appUsers.find((u) => u.id === input.cashierId) ?? user
+        : user;
+    const effectiveCashierId = targetCashier.id;
+    const effectiveCashierName = targetCashier.fullName;
+    const effectiveCashierUsername = targetCashier.username;
+    const effectiveCashierRole = targetCashier.role;
+
     const activeDepositAccounts = depositAccounts.filter((d) => d.isActive !== false);
     const depositModalNeededById = new Map<string, number>();
 
@@ -4752,10 +4766,10 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
         invoiceNumber,
         saleDate: requestedSaleDate,
         createdAt: effectiveCreatedAtIso,
-        cashierId: user.id,
-        cashierName: user.fullName,
-        cashierUsername: user.username,
-        cashierRole: user.role,
+        cashierId: effectiveCashierId,
+        cashierName: effectiveCashierName,
+        cashierUsername: effectiveCashierUsername,
+        cashierRole: effectiveCashierRole,
         customerId: customer?.id ?? null,
         customerCode: customer?.code ?? 'UMUM',
         customerName: customer?.name ?? 'UMUM / CASH',
@@ -4801,8 +4815,8 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
           hasDigitalItem: saleItems.some((i) => i.productType === 'SALDO_DIGITAL'),
           digitalAmount,
           physicalAmount,
-          cashierId: user.id,
-          cashierName: user.fullName,
+          cashierId: effectiveCashierId,
+          cashierName: effectiveCashierName,
         },
         ...prev,
       ]);
@@ -5049,6 +5063,17 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
         ? String((rpcData as Record<string, unknown>).invoice_number)
         : `INV-${Date.now()}`;
 
+    if (effectiveCashierId !== user.id && rpcData && typeof rpcData === 'object' && 'sale_id' in rpcData) {
+      try {
+        await supabaseClient.from('sales').update({
+          cashier_name: effectiveCashierName,
+          cashier_id: effectiveCashierId,
+        }).eq('id', (rpcData as Record<string, unknown>).sale_id);
+      } catch (updateErr) {
+        console.warn('Gagal sinkronisasi nama kasir ke database Supabase:', updateErr);
+      }
+    }
+
     await refreshAll();
     const saleItems = buildSaleLineSnapshots('srv');
 
@@ -5065,10 +5090,10 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
         createdAt: isBackdatedSale
           ? new Date(`${requestedSaleDate}T12:00:00+07:00`).toISOString()
           : new Date().toISOString(),
-        cashierId: user.id,
-        cashierName: user.fullName,
-        cashierUsername: user.username,
-        cashierRole: user.role,
+        cashierId: effectiveCashierId,
+        cashierName: effectiveCashierName,
+        cashierUsername: effectiveCashierUsername,
+        cashierRole: effectiveCashierRole,
         customerId: customer?.id ?? null,
         customerCode: customer?.code ?? 'UMUM',
         customerName: customer?.name ?? 'UMUM / CASH',

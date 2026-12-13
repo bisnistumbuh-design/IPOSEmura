@@ -40,6 +40,7 @@ import {
 } from '../src/utils/backupSerializer';
 import {
   canApproveStockOpname,
+  canAssignCashierInPos,
   canBackdatePosSale,
   canCancelProcessedStockOpname,
   canDeletePosTransactions,
@@ -6179,5 +6180,145 @@ test('MasterPage memakai judul Master Data, tab Daftar Barang, dan kolom Kategor
   assert.equal(tableSlice.includes('item.supplierName'), false);
   assert.equal(tableSlice.includes('item.categoryName'), true);
 });
+
+test('Kasir Penjualan (POS): Nama Kasir untuk Master & Owner terintegrasi ke Laporan Kasir, dan tampilan barang fisik rapi dengan Stok Toko di kanan nama tanpa deskripsi di bawah', () => {
+  // 1. RBAC penugasan kasir di POS: hanya MASTER dan OWNER yang diizinkan
+  assert.equal(canAssignCashierInPos('MASTER'), true);
+  assert.equal(canAssignCashierInPos('OWNER'), true);
+  assert.equal(canAssignCashierInPos('ADMIN'), false);
+  assert.equal(canAssignCashierInPos('KEUANGAN'), false);
+  assert.equal(canAssignCashierInPos('KASIR'), false);
+  assert.equal(canAssignCashierInPos('GUDANG'), false);
+
+  // 2. Integrasi ke Laporan Kasir: Transaksi yang di-entry Master/Owner atas nama Kasir tertentu
+  // tercatat langsung di bawah kasir tersebut dan muncul pada filter transaksi kasir
+  const assignedTx: SalesTransactionRecord = {
+    id: 'tx-pos-kasir-assign-001',
+    invoiceNumber: 'INV-20261213-099',
+    customerId: null,
+    customerCode: 'UMUM',
+    customerName: 'Pelanggan Umum',
+    customerLevel: 'BARU',
+    paymentStatus: 'LUNAS',
+    subtotal: 50_000,
+    discountTotal: 0,
+    grandTotal: 50_000,
+    cogsTotal: 41_000,
+    cashAllocated: 50_000,
+    qrisAllocated: 0,
+    transferAllocated: 0,
+    receivableAmount: 0,
+    changeDue: 0,
+    cashAccountId: 'acc-kas-utama',
+    qrisAccountId: null,
+    transferAccountId: null,
+    transferAccountName: '-',
+    promoCode: null,
+    items: [
+      {
+        id: 'line-001',
+        productId: 'PRD-TSEL-001',
+        sku: 'VCR-TSEL-003',
+        itemName: 'Voucher Telkomsel 7gb/1hr',
+        productType: 'FISIK',
+        qty: 5,
+        purchasePrice: 8_200,
+        unitPrice: 10_000,
+        lineTotal: 50_000,
+      },
+    ],
+    cashierId: 'user-kasir-siti',
+    cashierName: 'Siti Kasir',
+    cashierUsername: 'siti_kasir',
+    cashierRole: 'KASIR',
+    createdAt: '2026-12-13T10:00:00.000Z',
+  };
+
+  const reportKasirSiti = filterCashierTransactions({
+    transactions: [assignedTx],
+    range: {
+      period: 'harian',
+      daysCount: 1,
+      startDate: '2026-12-13',
+      endDate: '2026-12-13',
+      displayLabel: '13 Des 2026',
+      isValid: true,
+    },
+    requestedCashierId: 'user-kasir-siti',
+    itemTypeFilter: 'ALL',
+    currentUser: {
+      id: 'user-kasir-siti',
+      fullName: 'Siti Kasir',
+      username: 'siti_kasir',
+      email: 'siti@emura.id',
+      role: 'KASIR',
+      storeName: 'Toko Utama',
+      tenantName: 'PT Emura',
+    },
+  });
+
+  assert.equal(reportKasirSiti.invoices.length, 1);
+  assert.equal(reportKasirSiti.summary.invoiceCount, 1);
+  assert.equal(reportKasirSiti.summary.totalOmzet, 50_000);
+  assert.equal(reportKasirSiti.summary.cashTotal, 50_000);
+  assert.equal(reportKasirSiti.summary.physicalQty, 5);
+
+  // Jika kasir lain yang melihat laporannya sendiri, transaksi ini tidak muncul
+  const reportKasirBudi = filterCashierTransactions({
+    transactions: [assignedTx],
+    range: {
+      period: 'harian',
+      daysCount: 1,
+      startDate: '2026-12-13',
+      endDate: '2026-12-13',
+      displayLabel: '13 Des 2026',
+      isValid: true,
+    },
+    requestedCashierId: 'user-kasir-budi',
+    itemTypeFilter: 'ALL',
+    currentUser: {
+      id: 'user-kasir-budi',
+      fullName: 'Budi Kasir',
+      username: 'budi_kasir',
+      email: 'budi@emura.id',
+      role: 'KASIR',
+      storeName: 'Toko Utama',
+      tenantName: 'PT Emura',
+    },
+  });
+  assert.equal(reportKasirBudi.invoices.length, 0);
+  assert.equal(reportKasirBudi.summary.totalOmzet, 0);
+
+  // 3. Verifikasi UI PosPage: Pilihan Nama Kasir di Header & Sidebar
+  const posPageCode = fs.readFileSync(
+    path.resolve(process.cwd(), 'src', 'pages', 'PosPage.tsx'),
+    'utf8'
+  );
+  assert.equal(posPageCode.includes('pos-header-cashier-select'), true);
+  assert.equal(posPageCode.includes('pos-sidebar-cashier-select'), true);
+  assert.equal(posPageCode.includes('canAssignCashierInPos'), true);
+
+  // 4. Verifikasi UI PosPage: Tampilan Barang Fisik terpilih hanya memunculkan Nama Barang
+  // dan Stok Toko di sebelah kanan sebagai keterangan, tanpa baris deskripsi SKU/barcode di bawahnya
+  const fisikSelectedBlock = posPageCode.slice(
+    posPageCode.indexOf("row.mode === 'FISIK' ? ("),
+    posPageCode.indexOf('{/* Kolom Qty */}')
+  );
+  assert.equal(fisikSelectedBlock.includes('selectedProd.name'), true);
+  assert.equal(fisikSelectedBlock.includes('Stok Toko:'), true);
+  // Baris keterangan di bawah nama sudah dihapus (tidak ada sku/barcode di bawah)
+  assert.equal(fisikSelectedBlock.includes('{selectedProd.sku}'), false);
+  assert.equal(fisikSelectedBlock.includes('{selectedProd.barcode'), false);
+
+  // 5. Verifikasi migrasi SQL 0024
+  const sql0024 = fs.readFileSync(
+    path.resolve(process.cwd(), 'supabase', 'migrations', '0024_pos_cashier_assignment.sql'),
+    'utf8'
+  );
+  assert.equal(sql0024.includes('cashier_id UUID REFERENCES auth.users(id)'), true);
+  assert.equal(sql0024.includes('sales_select_policy'), true);
+  assert.equal(sql0024.includes('OR cashier_id = auth.uid()'), true);
+});
+
 
 

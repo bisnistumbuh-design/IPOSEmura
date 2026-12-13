@@ -9,6 +9,7 @@ import {
   Tag,
   Ticket,
   Trash2,
+  UserCheck,
   Wallet,
   X,
 } from 'lucide-react';
@@ -44,6 +45,7 @@ import {
   resolveProductStocks,
 } from '../utils/purchaseAndAccounting';
 import {
+  canAssignCashierInPos,
   canBackdatePosSale,
   canDeletePosTransactions,
   canManageCustomersAndDiscounts,
@@ -108,6 +110,7 @@ function createEmptyPosRow(mode: ProductType = 'FISIK', defaultDepositId = ''): 
 export function PosPage() {
   const { user } = useAuth();
   const {
+    appUsers,
     products,
     depositAccounts,
     customers,
@@ -139,6 +142,43 @@ export function PosPage() {
 
   const todayYmd = getJakartaDateParts().ymd;
   const allowBackdate = user ? canBackdatePosSale(user.role) : false;
+  const allowAssignCashier = user ? canAssignCashierInPos(user.role) : false;
+
+  const [selectedCashierId, setSelectedCashierId] = useState<string>(() => user?.id ?? '');
+
+  useEffect(() => {
+    if (user?.id && !selectedCashierId) {
+      setSelectedCashierId(user.id);
+    }
+  }, [user?.id, selectedCashierId]);
+
+  const cashierOptions = useMemo(() => {
+    const map = new Map<string, { id: string; fullName: string; role: string; label: string }>();
+    for (const acc of appUsers) {
+      if (acc.role === 'GUDANG') continue;
+      map.set(acc.id, {
+        id: acc.id,
+        fullName: acc.fullName,
+        role: acc.role,
+        label: `${acc.fullName} (${acc.role})`,
+      });
+    }
+    if (user && !map.has(user.id)) {
+      map.set(user.id, {
+        id: user.id,
+        fullName: user.fullName,
+        role: user.role,
+        label: `${user.fullName} (${user.role})`,
+      });
+    }
+    return Array.from(map.values()).sort((a, b) => a.label.localeCompare(b.label));
+  }, [appUsers, user]);
+
+  const effectiveCashierName = useMemo(() => {
+    if (!allowAssignCashier) return user?.fullName ?? '';
+    const match = cashierOptions.find((c) => c.id === selectedCashierId);
+    return match ? match.fullName : (user?.fullName ?? '');
+  }, [allowAssignCashier, cashierOptions, selectedCashierId, user?.fullName]);
 
   const [entryDate, setEntryDate] = useState<string>(() => getJakartaDateParts().ymd);
   const effectiveEntryDate = allowBackdate ? entryDate : todayYmd;
@@ -1068,6 +1108,7 @@ export function PosPage() {
     setFeedback(null);
     try {
       const res = await submitPosSale({
+        cashierId: allowAssignCashier ? (selectedCashierId || user?.id || null) : (user?.id || null),
         customerId: selectedCustomer ? selectedCustomer.id : null,
         items: resolvedCart.map((line) => ({
           productId: line.isDirectDeposit ? DIRECT_DEPOSIT_PRODUCT_ID : line.product.id,
@@ -1125,15 +1166,42 @@ export function PosPage() {
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 pb-4">
         <div>
           <h1 className="text-2xl font-bold tracking-tight text-slate-900">Kasir Penjualan (POS)</h1>
-          <p className="mt-0.5 text-xs text-slate-500">
-            Kasir: <strong className="text-slate-800">{user.fullName}</strong> ·{' '}
+          <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-slate-500">
+            <span>
+              Kasir:{' '}
+              <strong className="text-slate-800">
+                {allowAssignCashier ? effectiveCashierName : user.fullName}
+              </strong>
+            </span>
+            <span>·</span>
             <span className="font-mono tabular-nums">{cartSummary.lineCount} item aktif</span>
             {effectiveEntryDate !== todayYmd && (
-              <span className="ml-2 inline-flex items-center rounded bg-amber-100 px-2 py-0.5 font-mono text-[11px] font-semibold text-amber-900">
+              <span className="inline-flex items-center rounded bg-amber-100 px-2 py-0.5 font-mono text-[11px] font-semibold text-amber-900">
                 Tanggal Entry: {effectiveEntryDate}
               </span>
             )}
-          </p>
+            {allowAssignCashier && (
+              <div className="ml-1 inline-flex items-center gap-1.5 rounded-lg border border-emerald-300 bg-emerald-50 px-2.5 py-1 text-slate-900">
+                <UserCheck className="h-3.5 w-3.5 text-emerald-700" aria-hidden="true" />
+                <label htmlFor="pos-header-cashier-select" className="text-[11px] font-bold text-emerald-950">
+                  Nama Kasir:
+                </label>
+                <select
+                  id="pos-header-cashier-select"
+                  data-testid="pos-header-cashier-select"
+                  value={selectedCashierId}
+                  onChange={(e) => setSelectedCashierId(e.target.value)}
+                  className="rounded border border-emerald-300 bg-white px-2 py-0.5 text-xs font-semibold text-slate-900 focus:border-emerald-600 focus:outline-none"
+                >
+                  {cashierOptions.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+          </div>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           {canDeleteByDate && canAccessModule('laporan') && (
@@ -1425,16 +1493,14 @@ export function PosPage() {
                       {row.mode === 'FISIK' ? (
                         selectedProd ? (
                           <div className="flex items-center justify-between gap-3 rounded-lg border border-emerald-200 bg-emerald-50/40 px-3 py-2">
-                            <div className="min-w-0">
-                              <div className="truncate font-semibold text-slate-900">
+                            <div className="min-w-0 flex flex-wrap items-center gap-2">
+                              <span className="font-semibold text-slate-900">
                                 {selectedProd.name}
-                              </div>
-                              <div className="mt-0.5 font-mono text-[11px] text-slate-600">
-                                {selectedProd.sku}
-                                {selectedProd.barcode ? ` · ${selectedProd.barcode}` : ''} · Stok Toko:{' '}
-                                {formatNumberId(resolveProductStocks(selectedProd).stockToko)}{' '}
-                                {selectedProd.unitName} · {formatRupiah(selectedProd.sellingPrice)}
-                              </div>
+                              </span>
+                              <span className="inline-flex items-center rounded-md border border-emerald-200 bg-white px-2 py-0.5 font-mono text-xs font-medium text-emerald-800 shadow-xs">
+                                Stok Toko: {formatNumberId(resolveProductStocks(selectedProd).stockToko)}{' '}
+                                {selectedProd.unitName}
+                              </span>
                             </div>
                             <button
                               type="button"
@@ -2014,6 +2080,45 @@ export function PosPage() {
               </span>
             </div>
           </div>
+
+          {allowAssignCashier && (
+            <div className="rounded-lg border border-emerald-200 bg-emerald-50/70 p-3 space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <label
+                  htmlFor="pos-sidebar-cashier-select"
+                  className="flex items-center gap-1.5 text-xs font-semibold text-emerald-950"
+                >
+                  <UserCheck className="h-3.5 w-3.5 text-emerald-700" aria-hidden="true" />
+                  <span>Nama Kasir Penjualan</span>
+                </label>
+                {selectedCashierId !== user.id && (
+                  <button
+                    type="button"
+                    onClick={() => setSelectedCashierId(user.id)}
+                    className="text-[11px] font-bold text-emerald-700 hover:underline"
+                  >
+                    Saya Sendiri
+                  </button>
+                )}
+              </div>
+              <select
+                id="pos-sidebar-cashier-select"
+                data-testid="pos-sidebar-cashier-select"
+                value={selectedCashierId}
+                onChange={(e) => setSelectedCashierId(e.target.value)}
+                className="h-9 w-full rounded-lg border border-emerald-300 bg-white px-3 text-xs font-semibold text-slate-900 focus:border-emerald-600 focus:outline-none"
+              >
+                {cashierOptions.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.label}
+                  </option>
+                ))}
+              </select>
+              <p className="text-[10px] text-emerald-800">
+                Pilih kasir yang bertugas agar penjualan tercatat langsung ke Laporan Kasir kasir bersangkutan.
+              </p>
+            </div>
+          )}
 
           {allowBackdate && (
             <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3 space-y-1.5">
