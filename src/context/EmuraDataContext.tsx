@@ -118,6 +118,7 @@ import {
   canManageFinanceAccounts,
   canProcessStockOpname,
   canResetMasterData,
+  canSelectManualPurchaseDate,
   resolveEffectiveModuleAccess,
   resolveEffectiveSensitiveFinance,
 } from '../utils/rbac';
@@ -134,6 +135,7 @@ import {
 } from '../utils/stockWorkflow';
 import {
   cancelPurchaseApPaymentRecord,
+  deleteDepositTopupRecord,
   deleteDepositTransferRecord,
   deleteExpenseRecord,
   deleteInternalCashTransfer,
@@ -142,6 +144,7 @@ import {
   resolveSaleTransactionYmd,
   rollbackAllTransactionsForReset,
   rollbackPosSalesBatch,
+  updateDepositTopupRecord,
   updateDepositTransferRecord,
   updateExpenseRecord,
   updateInternalCashTransfer,
@@ -363,6 +366,7 @@ export interface DepositTopupInput {
   cashAccountId: string;
   nominal: number;
   adminFee: number;
+  topupDate?: string;
   notes?: string;
 }
 
@@ -636,6 +640,8 @@ interface EmuraDataContextValue {
     paymentDate?: string
   ) => Promise<MutationResult>;
   submitDepositTopup: (input: DepositTopupInput) => Promise<MutationResult>;
+  updateDepositTopup: (topupId: string, input: DepositTopupInput) => Promise<MutationResult>;
+  deleteDepositTopup: (topupId: string) => Promise<MutationResult>;
   submitDepositTransfer: (input: DepositTransferInput) => Promise<MutationResult>;
   updateDepositTransfer: (
     transferId: string,
@@ -736,7 +742,7 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
   const [isLoading, setIsLoading] = useState(false);
   const [syncNotice, setSyncNotice] = useState<string | null>(null);
   const [schemaVersion, setSchemaVersion] = useState<string | null>(() =>
-    isDemoMode ? '0022' : null
+    isDemoMode ? '0023' : null
   );
   const [isResetV2Ready, setIsResetV2Ready] = useState<boolean>(() => isDemoMode);
   const productMetaRef = React.useRef<{
@@ -991,7 +997,7 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
     if (!user) return;
     if (isDemoMode || !isSupabaseConfigured || !supabaseClient) {
       setSyncNotice(null);
-      setSchemaVersion('0022');
+      setSchemaVersion('0023');
       setIsResetV2Ready(true);
       return;
     }
@@ -1133,6 +1139,10 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
         detectedVersionNum >= 21 || Boolean(schemaData?.daily_operational_report_ready);
       const detected0022Ready =
         detectedVersionNum >= 22 || Boolean(schemaData?.mutasi_opname_separated_ready);
+      const detected0023Ready =
+        detectedVersionNum >= 23 ||
+        (Boolean(schemaData?.purchase_reset_fixes_ready) &&
+          Boolean(schemaData?.deposit_topup_edit_delete_ready));
       setSchemaVersion(detectedSchemaVersion);
       setIsResetV2Ready(detectedResetV2Ready);
 
@@ -1478,26 +1488,29 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
         !detected0019Ready ||
         !detected0020Ready ||
         !detected0021Ready ||
-        !detected0022Ready
+        !detected0022Ready ||
+        !detected0023Ready
       ) {
         setSyncNotice(
           recapRes.error
-            ? 'Fitur Rekap Pendapatan Harian & Laporan Kekurangan Kasir belum dimigrasi di Supabase. Jalankan SQL Migrasi 0022 di Pengaturan.'
+            ? 'Fitur Rekap Pendapatan Harian & Laporan Kekurangan Kasir belum dimigrasi di Supabase. Jalankan SQL Migrasi 0023 di Pengaturan.'
             : adjRes.error
-              ? 'Fitur Penyesuaian Stok (Stok Opname) belum dimigrasi di Supabase. Jalankan SQL Migrasi 0022 di Pengaturan.'
+              ? 'Fitur Penyesuaian Stok (Stok Opname) belum dimigrasi di Supabase. Jalankan SQL Migrasi 0023 di Pengaturan.'
               : kindRes.error || promoRes.error
                 ? 'Sebagian fitur terbaru (Jenis Produk Custom & Kode Diskon Promo) belum dimigrasi. Jalankan SQL Migrasi 0010_custom_jenis_deposit_pos_and_promo_codes.sql di Pengaturan.'
                 : !detectedResetV2Ready
-                  ? 'Pengaman HAPUS TRANSAKSI v2 & Koreksi Saldo Deposit belum dimigrasi di Supabase. Jalankan SQL Migrasi 0022 di Pengaturan → SQL Migrasi.'
+                  ? 'Pengaman HAPUS TRANSAKSI v2 & Koreksi Saldo Deposit belum dimigrasi di Supabase. Jalankan SQL Migrasi 0023 di Pengaturan → SQL Migrasi.'
                   : depTransferRes.error || !detected0019Ready
-                    ? 'Perbaikan Setoran Modal & Transfer Antar Saldo Digital belum dimigrasi di Supabase. Jalankan SQL Migrasi 0022 di Pengaturan → SQL Migrasi.'
+                    ? 'Perbaikan Setoran Modal & Transfer Antar Saldo Digital belum dimigrasi di Supabase. Jalankan SQL Migrasi 0023 di Pengaturan → SQL Migrasi.'
                     : !detected0020Ready
-                      ? 'Fitur Edit & Hapus Mutasi Internal, Biaya & Modal, serta Utang Supplier belum dimigrasi di Supabase. Jalankan SQL Migrasi 0022 di Pengaturan → SQL Migrasi.'
+                      ? 'Fitur Edit & Hapus Mutasi Internal, Biaya & Modal, serta Utang Supplier belum dimigrasi di Supabase. Jalankan SQL Migrasi 0023 di Pengaturan → SQL Migrasi.'
                       : depChecksRes.error || stockChecksRes.error || cashExpRes.error || !detected0021Ready
-                        ? 'Fitur Laporan Pendapatan Harian (Cek Saldo Digital, Stok Aktual & Biaya Laci Shift) belum dimigrasi di Supabase. Jalankan SQL Migrasi 0022 di Pengaturan → SQL Migrasi.'
+                        ? 'Fitur Laporan Pendapatan Harian (Cek Saldo Digital, Stok Aktual & Biaya Laci Shift) belum dimigrasi di Supabase. Jalankan SQL Migrasi 0023 di Pengaturan → SQL Migrasi.'
                         : !detected0022Ready
-                          ? 'Pemisahan Menu Mutasi Stok & Stok Opname (Workflow Draft, Approval & Batal Aman) belum dimigrasi di Supabase. Jalankan SQL Migrasi 0022_separate_mutasi_stok_and_opname_workflow.sql di Pengaturan → SQL Migrasi.'
-                          : 'Sebagian tabel/RPC terbaru belum dimigrasi di Supabase. Jalankan migrasi SQL terbaru melalui tab SQL Migrasi di Pengaturan.'
+                          ? 'Pemisahan Menu Mutasi Stok & Stok Opname (Workflow Draft, Approval & Batal Aman) belum dimigrasi di Supabase. Jalankan SQL Migrasi 0023 di Pengaturan → SQL Migrasi.'
+                          : !detected0023Ready
+                            ? 'Perbaikan Pembelian Kredit, HAPUS TRANSAKSI, serta Tanggal Manual + Edit & Hapus Top Up Saldo Deposit belum dimigrasi di Supabase. Jalankan SQL Migrasi 0023_purchase_and_reset_fixes.sql di Pengaturan → SQL Migrasi.'
+                            : 'Sebagian tabel/RPC terbaru belum dimigrasi di Supabase. Jalankan migrasi SQL terbaru melalui tab SQL Migrasi di Pengaturan.'
         );
       }
 
@@ -1930,6 +1943,7 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
           topupRes.data.map((tp) => ({
             id: tp.id,
             topupNumber: tp.topup_number,
+            topupDate: tp.topup_date ? String(tp.topup_date) : toJakartaYmd(String(tp.created_at)),
             depositAccountId: tp.deposit_account_id,
             depositAccountName: depNameMap.get(tp.deposit_account_id) ?? 'Akun Deposit',
             cashAccountId: tp.cash_account_id,
@@ -2157,7 +2171,7 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
     if (isDemoMode) {
       setAppUsers((prev) => (prev.length > 0 ? prev : DEMO_APP_USERS));
       setSyncNotice(null);
-      setSchemaVersion('0022');
+      setSchemaVersion('0023');
       setIsResetV2Ready(true);
       return;
     }
@@ -5193,9 +5207,14 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
       }
     }
 
+    const todayJkt = toJakartaYmd(new Date().toISOString());
+    const effectivePurchaseDate = canSelectManualPurchaseDate(user.role)
+      ? input.purchaseDate
+      : todayJkt;
+
     if (isDemoMode || !supabaseClient) {
       const now = new Date();
-      const compactDate = input.purchaseDate.replace(/-/g, '');
+      const compactDate = effectivePurchaseDate.replace(/-/g, '');
       const seq = String(purchases.length + 1).padStart(4, '0');
       const invoiceNumber = `PO-${compactDate}-${seq}`;
       const purchaseId = makeId('pur');
@@ -5219,7 +5238,7 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
         id: purchaseId,
         invoiceNumber,
         supplierInvoiceNo: input.supplierInvoiceNo?.trim() || '-',
-        purchaseDate: input.purchaseDate,
+        purchaseDate: effectivePurchaseDate,
         supplierId: supplier.id,
         supplierName: supplier.name,
         targetLocation,
@@ -5288,7 +5307,7 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
       setJournalEntries((prev) => [
         {
           id: makeId('je'),
-          entryDate: input.purchaseDate,
+          entryDate: effectivePurchaseDate,
           referenceType: 'PURCHASE',
           referenceId: purchaseId,
           referenceNumber: invoiceNumber,
@@ -5318,7 +5337,7 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
     const { data: rpcData, error: rpcErr } = await supabaseClient.rpc('emura_post_purchase', {
       p_supplier_id: supplier.id,
       p_supplier_invoice_no: input.supplierInvoiceNo?.trim() || null,
-      p_purchase_date: input.purchaseDate,
+      p_purchase_date: effectivePurchaseDate,
       p_payment_method: input.paymentMethod,
       p_cash_account_id: selectedCash?.id ?? null,
       p_other_cost: summary.otherCost,
@@ -5337,7 +5356,7 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
     if (rpcErr) {
       return {
         ok: false,
-        message: `Gagal menyimpan pembelian ke database: ${rpcErr.message}. Pastikan migrasi 0008 sudah dijalankan di Supabase.`,
+        message: `Gagal menyimpan pembelian ke database: ${rpcErr.message}. Pastikan migrasi 0023 sudah dijalankan di Supabase.`,
       };
     }
 
@@ -5365,12 +5384,17 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
       };
     }
 
+    const existingPur = purchases.find((p) => p.id === purchaseId);
+    const effectivePurchaseDate = canSelectManualPurchaseDate(user.role)
+      ? input.purchaseDate
+      : existingPur?.purchaseDate || input.purchaseDate;
+
     if (isDemoMode || !supabaseClient) {
       const outcome = updatePurchaseRecord({
         purchaseId,
         supplierId: input.supplierId,
         supplierInvoiceNo: input.supplierInvoiceNo,
-        purchaseDate: input.purchaseDate,
+        purchaseDate: effectivePurchaseDate,
         targetLocation: input.targetLocation,
         paymentMethod: input.paymentMethod,
         cashAccountId: input.cashAccountId,
@@ -5407,7 +5431,7 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
       p_purchase_id: purchaseId,
       p_supplier_id: input.supplierId,
       p_supplier_invoice_no: input.supplierInvoiceNo?.trim() || null,
-      p_purchase_date: input.purchaseDate,
+      p_purchase_date: effectivePurchaseDate,
       p_payment_method: input.paymentMethod,
       p_cash_account_id: input.paymentMethod === 'TUNAI_KAS' ? input.cashAccountId : null,
       p_other_cost: Math.max(0, Number(input.otherCost) || 0),
@@ -7175,9 +7199,14 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
     };
   };
 
-  // --- TOP UP SALDO DEPOSIT (UAT-06) ---
+  // --- TOP UP SALDO DEPOSIT (UAT-06 + TANGGAL MANUAL + EDIT & HAPUS TERINTEGRASI) ---
   const submitDepositTopup = async (input: DepositTopupInput): Promise<MutationResult> => {
-    if (!user || (!canAccessModule('pembelian') && !canAccessModule('akuntansi'))) {
+    if (
+      !user ||
+      (!canAccessModule('saldo_digital') &&
+        !canAccessModule('pembelian') &&
+        !canAccessModule('akuntansi'))
+    ) {
       return { ok: false, message: 'Akun Anda tidak memiliki izin melakukan Top Up Deposit.' };
     }
 
@@ -7197,11 +7226,19 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
       };
     }
 
+    const todayYmd = toJakartaYmd(new Date().toISOString());
+    const requestedYmd =
+      input.topupDate && /^\d{4}-\d{2}-\d{2}$/.test(input.topupDate)
+        ? input.topupDate
+        : todayYmd;
+    const effectiveTopupDate = canSelectManualPurchaseDate(user.role)
+      ? requestedYmd
+      : todayYmd;
+
     if (isDemoMode || !supabaseClient) {
       const nowIso = new Date().toISOString();
-      const todayYmd = nowIso.slice(0, 10);
       const topupId = makeId('top');
-      const topupNumber = `DEP-${todayYmd.replace(/-/g, '')}-${String(depositTopups.length + 1).padStart(3, '0')}`;
+      const topupNumber = `DEP-${effectiveTopupDate.replace(/-/g, '')}-${String(depositTopups.length + 1).padStart(3, '0')}`;
 
       setDepositAccounts((prev) =>
         prev.map((d) =>
@@ -7219,6 +7256,7 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
         {
           id: topupId,
           topupNumber,
+          topupDate: effectiveTopupDate,
           depositAccountId: depAcc.id,
           depositAccountName: resolvedDepName,
           cashAccountId: cashAcc.id,
@@ -7243,7 +7281,7 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
             cashAccountId: cashAcc.id,
             cashAccountName: cashAcc.name,
             amount: adminFee,
-            entryDate: todayYmd,
+            entryDate: effectiveTopupDate,
             createdBy: user.fullName,
             createdAt: nowIso,
           },
@@ -7262,7 +7300,7 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
       setJournalEntries((prev) => [
         {
           id: makeId('je'),
-          entryDate: todayYmd,
+          entryDate: effectiveTopupDate,
           referenceType: 'DEPOSIT_TOPUP',
           referenceId: topupId,
           referenceNumber: topupNumber,
@@ -7277,9 +7315,9 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
       ]);
 
       appendLocalAudit(
-        'Pembelian',
+        'Saldo Digital',
         'TOPUP_DEPOSIT',
-        `${topupNumber} · ${resolvedDepName} +Rp${nominal.toLocaleString('id-ID')}`
+        `${topupNumber} (${effectiveTopupDate}) · ${resolvedDepName} +Rp${nominal.toLocaleString('id-ID')}`
       );
       return {
         ok: true,
@@ -7294,17 +7332,169 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
       p_nominal: nominal,
       p_admin_fee: adminFee,
       p_notes: input.notes?.trim() || null,
+      p_entry_date: effectiveTopupDate,
     });
     if (error) {
       return {
         ok: false,
-        message: `Gagal memproses top up deposit: ${error.message}. Pastikan migrasi 0007 sudah dijalankan.`,
+        message: `Gagal memproses top up deposit: ${error.message}. Pastikan SQL Migrasi 0023 sudah dijalankan.`,
       };
     }
     await refreshAll();
     return {
       ok: true,
       message: `Top up ${resolvedDepName} sebesar Rp${nominal.toLocaleString('id-ID')} berhasil disimpan.`,
+    };
+  };
+
+  const updateDepositTopup = async (
+    topupId: string,
+    input: DepositTopupInput
+  ): Promise<MutationResult> => {
+    if (
+      !user ||
+      (!canAccessModule('saldo_digital') &&
+        !canAccessModule('pembelian') &&
+        !canAccessModule('akuntansi'))
+    ) {
+      return {
+        ok: false,
+        message: 'Akun Anda tidak memiliki izin mengedit top up saldo deposit.',
+      };
+    }
+
+    const existing = depositTopups.find((tp) => tp.id === topupId);
+    const fallbackDate =
+      existing?.topupDate ||
+      (existing ? toJakartaYmd(existing.createdAt) : toJakartaYmd(new Date().toISOString()));
+    const requestedDate =
+      input.topupDate && /^\d{4}-\d{2}-\d{2}$/.test(input.topupDate)
+        ? input.topupDate
+        : fallbackDate;
+    const effectiveTopupDate = canSelectManualPurchaseDate(user.role)
+      ? requestedDate
+      : fallbackDate;
+
+    if (isDemoMode || !supabaseClient) {
+      const outcome = updateDepositTopupRecord({
+        topupId,
+        depositAccountId: input.depositAccountId,
+        cashAccountId: input.cashAccountId,
+        nominal: input.nominal,
+        adminFee: input.adminFee,
+        topupDate: effectiveTopupDate,
+        notes: input.notes,
+        depositTopups,
+        depositAccounts,
+        cashAccounts,
+        expenses,
+        journalEntries,
+      });
+      if (!outcome.ok || !outcome.data) {
+        return { ok: false, message: outcome.message };
+      }
+
+      setDepositTopups(outcome.data.depositTopups);
+      setDepositAccounts(outcome.data.depositAccounts);
+      setCashAccounts(outcome.data.cashAccounts);
+      setExpenses(outcome.data.expenses);
+      setJournalEntries(outcome.data.journalEntries);
+      appendLocalAudit(
+        'Saldo Digital',
+        'UPDATE_DEPOSIT_TOPUP',
+        `Edit top up ${outcome.data.updatedTopup.topupNumber} (${outcome.data.updatedTopup.depositAccountName}) Rp${outcome.data.updatedTopup.nominal.toLocaleString('id-ID')}`
+      );
+      return { ok: true, message: outcome.message };
+    }
+
+    const { error } = await supabaseClient.rpc('emura_update_deposit_topup', {
+      p_topup_id: topupId,
+      p_deposit_account_id: input.depositAccountId,
+      p_cash_account_id: input.cashAccountId,
+      p_nominal: roundCurrency(Math.max(0, Number(input.nominal) || 0)),
+      p_admin_fee: roundCurrency(Math.max(0, Number(input.adminFee) || 0)),
+      p_notes: input.notes?.trim() || null,
+      p_entry_date: effectiveTopupDate,
+    });
+    if (error) {
+      const missingRpc =
+        error.message.includes('emura_update_deposit_topup') ||
+        error.message.includes('PGRST202') ||
+        error.message.includes('Could not find the function');
+      return {
+        ok: false,
+        message: missingRpc
+          ? 'Fitur Edit Top Up Saldo Deposit membutuhkan SQL Migrasi 0023. Jalankan SQL Migrasi 0023 di Pengaturan → SQL Migrasi.'
+          : `Gagal memperbarui top up saldo deposit: ${error.message}`,
+      };
+    }
+
+    await refreshAll();
+    return {
+      ok: true,
+      message: 'Riwayat top up saldo deposit berhasil diperbarui & seluruh saldo/biaya/GL disinkronkan.',
+    };
+  };
+
+  const deleteDepositTopup = async (topupId: string): Promise<MutationResult> => {
+    if (
+      !user ||
+      (!canAccessModule('saldo_digital') &&
+        !canAccessModule('pembelian') &&
+        !canAccessModule('akuntansi'))
+    ) {
+      return {
+        ok: false,
+        message: 'Akun Anda tidak memiliki izin menghapus top up saldo deposit.',
+      };
+    }
+
+    if (isDemoMode || !supabaseClient) {
+      const outcome = deleteDepositTopupRecord({
+        topupId,
+        depositTopups,
+        depositAccounts,
+        cashAccounts,
+        expenses,
+        journalEntries,
+      });
+      if (!outcome.ok || !outcome.data) {
+        return { ok: false, message: outcome.message };
+      }
+
+      setDepositTopups(outcome.data.depositTopups);
+      setDepositAccounts(outcome.data.depositAccounts);
+      setCashAccounts(outcome.data.cashAccounts);
+      setExpenses(outcome.data.expenses);
+      setJournalEntries(outcome.data.journalEntries);
+      appendLocalAudit(
+        'Saldo Digital',
+        'DELETE_DEPOSIT_TOPUP',
+        `Hapus top up ${outcome.data.deletedTopup.topupNumber} (${outcome.data.deletedTopup.depositAccountName})`
+      );
+      return { ok: true, message: outcome.message };
+    }
+
+    const { error } = await supabaseClient.rpc('emura_delete_deposit_topup', {
+      p_topup_id: topupId,
+    });
+    if (error) {
+      const missingRpc =
+        error.message.includes('emura_delete_deposit_topup') ||
+        error.message.includes('PGRST202') ||
+        error.message.includes('Could not find the function');
+      return {
+        ok: false,
+        message: missingRpc
+          ? 'Fitur Hapus Top Up Saldo Deposit membutuhkan SQL Migrasi 0023. Jalankan SQL Migrasi 0023 di Pengaturan → SQL Migrasi.'
+          : `Gagal menghapus top up saldo deposit: ${error.message}`,
+      };
+    }
+
+    await refreshAll();
+    return {
+      ok: true,
+      message: 'Top up saldo deposit dihapus & seluruh saldo deposit, rekening KAS, biaya admin bank, serta GL dipulihkan.',
     };
   };
 
@@ -9370,6 +9560,8 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
       cancelPurchaseApPayment,
       updatePurchaseApPayment,
       submitDepositTopup,
+      updateDepositTopup,
+      deleteDepositTopup,
       submitDepositTransfer,
       updateDepositTransfer,
       deleteDepositTransfer,

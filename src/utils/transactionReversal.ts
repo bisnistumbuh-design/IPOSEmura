@@ -25,6 +25,7 @@ import type {
 import { getJakartaDateParts, roundCurrency } from './posCalculator';
 import {
   buildApPaymentJournalLines,
+  buildDepositTopupJournalLines,
   buildDepositTransferJournalLines,
   buildExpenseOrCapitalJournalLines,
   buildInternalTransferJournalLines,
@@ -1773,6 +1774,308 @@ export function updatePurchaseRecord(params: {
       purchases: params.purchases.map((p) => (p.id === target.id ? updatedPurchase : p)),
       products: nextProducts,
       cashAccounts: nextCashAccounts,
+      journalEntries: nextJournals,
+    },
+  };
+}
+
+// --- 6. EDIT & HAPUS TOP UP SALDO DEPOSIT (TERMASUK ADMIN BANK & GL) ---
+
+export function deleteDepositTopupRecord(params: {
+  topupId: string;
+  depositTopups: DepositTopupRecord[];
+  depositAccounts: DepositAccount[];
+  cashAccounts: CashAccount[];
+  expenses: ExpenseRecord[];
+  journalEntries: JournalEntryRecord[];
+}): ReversalOutcome<{
+  deletedTopup: DepositTopupRecord;
+  depositTopups: DepositTopupRecord[];
+  depositAccounts: DepositAccount[];
+  cashAccounts: CashAccount[];
+  expenses: ExpenseRecord[];
+  journalEntries: JournalEntryRecord[];
+}> {
+  const target = params.depositTopups.find((tp) => tp.id === params.topupId);
+  if (!target) {
+    return { ok: false, message: 'Data top up saldo deposit tidak ditemukan.' };
+  }
+
+  const nominal = roundCurrency(Math.max(0, Number(target.nominal) || 0));
+  const adminFee = roundCurrency(Math.max(0, Number(target.adminFee) || 0));
+  const totalKasOut = roundCurrency(
+    Math.max(0, Number(target.totalKasOut) || nominal + adminFee)
+  );
+
+  const depAcc = params.depositAccounts.find((d) => d.id === target.depositAccountId);
+  if (depAcc && roundCurrency(depAcc.balance) < nominal) {
+    return {
+      ok: false,
+      message: `Saldo ${resolveDepositBalanceName(depAcc)} (Rp${depAcc.balance.toLocaleString(
+        'id-ID'
+      )}) lebih kecil dari nominal top up Rp${nominal.toLocaleString(
+        'id-ID'
+      )} yang akan dibatalkan.`,
+    };
+  }
+
+  const nextDepositAccounts = params.depositAccounts.map((dep) =>
+    dep.id === target.depositAccountId
+      ? { ...dep, balance: roundCurrency(Math.max(0, dep.balance - nominal)) }
+      : dep
+  );
+
+  const nextCashAccounts = params.cashAccounts.map((kas) =>
+    kas.id === target.cashAccountId
+      ? { ...kas, balance: roundCurrency(kas.balance + totalKasOut) }
+      : kas
+  );
+
+  const syntheticAdminCode = `ADM-${target.topupNumber}`;
+  const nextExpenses = params.expenses.filter((ex) => ex.expenseCode !== syntheticAdminCode);
+
+  const nextJournals = params.journalEntries.filter(
+    (j) => !(j.referenceType === 'DEPOSIT_TOPUP' && j.referenceId === target.id)
+  );
+
+  return {
+    ok: true,
+    message: `Top up ${target.topupNumber} dihapus & seluruh saldo deposit, rekening KAS, biaya admin bank, serta GL dipulihkan.`,
+    data: {
+      deletedTopup: target,
+      depositTopups: params.depositTopups.filter((tp) => tp.id !== target.id),
+      depositAccounts: nextDepositAccounts,
+      cashAccounts: nextCashAccounts,
+      expenses: nextExpenses,
+      journalEntries: nextJournals,
+    },
+  };
+}
+
+export function updateDepositTopupRecord(params: {
+  topupId: string;
+  depositAccountId: string;
+  cashAccountId: string;
+  nominal: number;
+  adminFee: number;
+  topupDate?: string;
+  notes?: string;
+  depositTopups: DepositTopupRecord[];
+  depositAccounts: DepositAccount[];
+  cashAccounts: CashAccount[];
+  expenses: ExpenseRecord[];
+  journalEntries: JournalEntryRecord[];
+}): ReversalOutcome<{
+  updatedTopup: DepositTopupRecord;
+  depositTopups: DepositTopupRecord[];
+  depositAccounts: DepositAccount[];
+  cashAccounts: CashAccount[];
+  expenses: ExpenseRecord[];
+  journalEntries: JournalEntryRecord[];
+}> {
+  const target = params.depositTopups.find((tp) => tp.id === params.topupId);
+  if (!target) {
+    return { ok: false, message: 'Data top up saldo deposit tidak ditemukan.' };
+  }
+
+  const newDep = params.depositAccounts.find((d) => d.id === params.depositAccountId);
+  const newCash = params.cashAccounts.find((c) => c.id === params.cashAccountId);
+  if (!newDep || !newCash) {
+    return {
+      ok: false,
+      message: 'Pilih akun deposit tujuan dan rekening KAS sumber yang valid.',
+    };
+  }
+
+  const newNominal = roundCurrency(Math.max(0, Number(params.nominal) || 0));
+  const newAdmin = roundCurrency(Math.max(0, Number(params.adminFee) || 0));
+  const newTotalKasOut = roundCurrency(newNominal + newAdmin);
+  if (newNominal <= 0) {
+    return { ok: false, message: 'Nominal pokok saldo deposit harus lebih dari Rp0.' };
+  }
+
+  const oldNominal = roundCurrency(Math.max(0, Number(target.nominal) || 0));
+  const oldAdmin = roundCurrency(Math.max(0, Number(target.adminFee) || 0));
+  const oldTotalKasOut = roundCurrency(
+    Math.max(0, Number(target.totalKasOut) || oldNominal + oldAdmin)
+  );
+
+  const depDeltas = new Map<string, number>();
+  const addDepDelta = (id: string, delta: number) => {
+    if (Math.abs(delta) < 0.005) return;
+    depDeltas.set(id, roundCurrency((depDeltas.get(id) ?? 0) + delta));
+  };
+  addDepDelta(target.depositAccountId, -oldNominal);
+  addDepDelta(newDep.id, newNominal);
+
+  for (const dep of params.depositAccounts) {
+    const delta = depDeltas.get(dep.id) ?? 0;
+    if (roundCurrency(dep.balance + delta) < 0) {
+      return {
+        ok: false,
+        message: `Saldo ${resolveDepositBalanceName(dep)} (Rp${dep.balance.toLocaleString(
+          'id-ID'
+        )}) tidak mencukupi untuk pembaruan top up ini.`,
+      };
+    }
+  }
+
+  const cashDeltas = new Map<string, number>();
+  const addCashDelta = (id: string, delta: number) => {
+    if (Math.abs(delta) < 0.005) return;
+    cashDeltas.set(id, roundCurrency((cashDeltas.get(id) ?? 0) + delta));
+  };
+  addCashDelta(target.cashAccountId, oldTotalKasOut);
+  addCashDelta(newCash.id, -newTotalKasOut);
+
+  for (const kas of params.cashAccounts) {
+    const delta = cashDeltas.get(kas.id) ?? 0;
+    if (roundCurrency(kas.balance + delta) < 0) {
+      return {
+        ok: false,
+        message: `Saldo ${kas.name} (Rp${kas.balance.toLocaleString(
+          'id-ID'
+        )}) tidak mencukupi untuk pembayaran top up + admin Rp${newTotalKasOut.toLocaleString(
+          'id-ID'
+        )}.`,
+      };
+    }
+  }
+
+  const nextDepositAccounts = params.depositAccounts.map((dep) => {
+    const delta = depDeltas.get(dep.id) ?? 0;
+    return Math.abs(delta) >= 0.005
+      ? { ...dep, balance: roundCurrency(dep.balance + delta) }
+      : dep;
+  });
+
+  const nextCashAccounts = params.cashAccounts.map((kas) => {
+    const delta = cashDeltas.get(kas.id) ?? 0;
+    return Math.abs(delta) >= 0.005
+      ? { ...kas, balance: roundCurrency(kas.balance + delta) }
+      : kas;
+  });
+
+  const resolvedDepName = resolveDepositBalanceName(newDep);
+  const fallbackYmd =
+    target.topupDate && /^\d{4}-\d{2}-\d{2}$/.test(target.topupDate)
+      ? target.topupDate
+      : getJakartaDateParts(new Date(target.createdAt)).ymd;
+  const nextTopupDate =
+    params.topupDate && /^\d{4}-\d{2}-\d{2}$/.test(params.topupDate)
+      ? params.topupDate
+      : fallbackYmd;
+  const cleanNotes = params.notes?.trim() ?? '';
+
+  const updatedTopup: DepositTopupRecord = {
+    ...target,
+    topupDate: nextTopupDate,
+    depositAccountId: newDep.id,
+    depositAccountName: resolvedDepName,
+    cashAccountId: newCash.id,
+    cashAccountName: newCash.name,
+    nominal: newNominal,
+    adminFee: newAdmin,
+    totalKasOut: newTotalKasOut,
+    notes: cleanNotes,
+  };
+
+  const syntheticAdminCode = `ADM-${target.topupNumber}`;
+  const adminDescription = `Biaya Admin Top Up ${resolvedDepName} (${target.topupNumber})`;
+  const hasExistingAdminExpense = params.expenses.some(
+    (ex) => ex.expenseCode === syntheticAdminCode
+  );
+  let nextExpenses: ExpenseRecord[];
+  if (newAdmin > 0) {
+    if (hasExistingAdminExpense) {
+      nextExpenses = params.expenses.map((ex) =>
+        ex.expenseCode === syntheticAdminCode
+          ? {
+              ...ex,
+              description: adminDescription,
+              cashAccountId: newCash.id,
+              cashAccountName: newCash.name,
+              amount: newAdmin,
+              entryDate: nextTopupDate,
+            }
+          : ex
+      );
+    } else {
+      nextExpenses = [
+        {
+          id: `exp-adm-${target.id}`,
+          expenseCode: syntheticAdminCode,
+          entryType: 'ADMIN_BANK',
+          description: adminDescription,
+          cashAccountId: newCash.id,
+          cashAccountName: newCash.name,
+          amount: newAdmin,
+          entryDate: nextTopupDate,
+          createdBy: target.createdBy,
+          createdAt: target.createdAt,
+        },
+        ...params.expenses,
+      ];
+    }
+  } else {
+    nextExpenses = params.expenses.filter((ex) => ex.expenseCode !== syntheticAdminCode);
+  }
+
+  const gl = buildDepositTopupJournalLines({
+    idPrefix: target.id,
+    depositLabel: resolvedDepName,
+    nominal: newNominal,
+    adminFee: newAdmin,
+    cashAccount: newCash,
+  });
+  const journalDescription = `Top Up Deposit ${resolvedDepName} Rp${newNominal.toLocaleString(
+    'id-ID'
+  )} + Admin Rp${newAdmin.toLocaleString('id-ID')}${cleanNotes ? ` (${cleanNotes})` : ''}`;
+
+  const hasLinkedJournal = params.journalEntries.some(
+    (j) => j.referenceType === 'DEPOSIT_TOPUP' && j.referenceId === target.id
+  );
+  const nextJournals = hasLinkedJournal
+    ? params.journalEntries.map((j) =>
+        j.referenceType === 'DEPOSIT_TOPUP' && j.referenceId === target.id
+          ? {
+              ...j,
+              entryDate: nextTopupDate,
+              description: journalDescription,
+              totalDebit: gl.totalDebit,
+              totalCredit: gl.totalCredit,
+              lines: gl.lines,
+            }
+          : j
+      )
+    : [
+        {
+          id: `je-topup-${target.id}`,
+          entryDate: nextTopupDate,
+          referenceType: 'DEPOSIT_TOPUP' as const,
+          referenceId: target.id,
+          referenceNumber: target.topupNumber,
+          description: journalDescription,
+          totalDebit: gl.totalDebit,
+          totalCredit: gl.totalCredit,
+          lines: gl.lines,
+          createdBy: target.createdBy,
+          createdAt: target.createdAt,
+        },
+        ...params.journalEntries,
+      ];
+
+  return {
+    ok: true,
+    message: `Top up ${target.topupNumber} berhasil diperbarui & seluruh saldo, biaya admin, serta GL disinkronkan.`,
+    data: {
+      updatedTopup,
+      depositTopups: params.depositTopups.map((tp) =>
+        tp.id === target.id ? updatedTopup : tp
+      ),
+      depositAccounts: nextDepositAccounts,
+      cashAccounts: nextCashAccounts,
+      expenses: nextExpenses,
       journalEntries: nextJournals,
     },
   };

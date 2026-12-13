@@ -188,10 +188,11 @@ export function RekapHarianPage() {
     user,
     canAccessModule,
     fetchDailyOperationalMovements,
-    salesTransactions.length,
-    purchases.length,
-    depositTopups.length,
-    depositTransfers.length,
+    salesTransactions,
+    purchases,
+    depositTopups,
+    depositTransfers,
+    depositBalanceAuditDeltas,
   ]);
 
   // Reset pagination & drafts cleanly on scope change (does NOT trigger on tab switch)
@@ -1055,23 +1056,9 @@ export function RekapHarianPage() {
                     const isSesuai = row.status === 'SESUAI';
 
                     return (
-                      <tr key={row.depositAccountId} className="align-top hover:bg-slate-50/60">
-                        <td className="px-4 py-3">
-                          <div className="font-semibold text-slate-900">{row.accountName}</div>
-                          <div className="font-mono text-[11px] text-slate-500">
-                            {row.code} · {row.provider}
-                            {row.transactionCount > 0 ? ` · ${row.transactionCount} trx` : ''}
-                          </div>
-                          {row.adjustmentNote && (
-                            <div className="mt-0.5 text-[11px] text-amber-700">
-                              {row.adjustmentNote}
-                            </div>
-                          )}
-                          {row.checkedByName && row.actualBalance !== null && (
-                            <div className="mt-0.5 text-[10px] text-slate-400">
-                              Dicek {row.checkedByName}
-                            </div>
-                          )}
+                      <tr key={row.depositAccountId} className="align-middle hover:bg-slate-50/60">
+                        <td className="px-4 py-3 font-semibold text-slate-900">
+                          {row.accountName}
                         </td>
                         <td className="px-3 py-3 text-right font-mono text-slate-700 tabular-nums whitespace-nowrap">
                           {formatRupiah(row.openingBalance)}
@@ -1081,12 +1068,6 @@ export function RekapHarianPage() {
                         </td>
                         <td className="px-3 py-3 text-right font-mono font-semibold text-slate-900 tabular-nums whitespace-nowrap">
                           {formatRupiah(row.soldAmount)}
-                          {row.adjustmentAmount !== 0 && (
-                            <div className="text-[10px] font-normal text-slate-500">
-                              Penyesuaian {row.adjustmentAmount > 0 ? '+' : ''}
-                              {formatRupiah(row.adjustmentAmount)}
-                            </div>
-                          )}
                         </td>
                         <td className="px-3 py-3 text-right font-mono font-bold text-[#0B5B43] tabular-nums whitespace-nowrap">
                           {formatRupiah(row.closingBalance)}
@@ -1482,455 +1463,414 @@ export function RekapHarianPage() {
         </section>
       )}
 
-      {/* BAGIAN 3: Biaya Pengeluaran */}
-      <section
-        aria-labelledby="section-expenses-heading"
-        className="rounded-xl border border-slate-200 bg-white overflow-hidden"
-      >
-        <div className="border-b border-slate-200 px-5 py-4 flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <h2 id="section-expenses-heading" className="text-base font-bold text-slate-900">
+      {/* BAGIAN 3 & 4: Biaya Pengeluaran (Kiri 50%) & Jumlah Uang di Laci (Kanan 50%) */}
+      <div className="grid grid-cols-1 items-stretch gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)]">
+        {/* BAGIAN 3: Biaya Pengeluaran (Kiri) */}
+        <section
+          aria-labelledby="section-expenses-heading"
+          className="flex min-w-0 flex-col overflow-hidden rounded-xl border border-slate-200 bg-white"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-4 py-3">
+            <h2 id="section-expenses-heading" className="text-sm font-bold text-slate-900">
               3. Biaya Pengeluaran
             </h2>
-            <p className="mt-0.5 text-xs text-slate-500">
-              Catat biaya operasional tunai harian kasir (uang laci). Otomatis tersinkronisasi tanpa hitung ganda dengan modul Akuntansi.
-            </p>
-          </div>
-          {expensesReport.cancelledRows.length > 0 && (
-            <button
-              type="button"
-              onClick={() => setShowCancelledExp((v) => !v)}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-600 hover:bg-slate-50"
-            >
-              <History className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>
-                {showCancelledExp ? 'Tutup' : 'Riwayat Dibatalkan'} ({expensesReport.cancelledRows.length})
-              </span>
-            </button>
-          )}
-        </div>
-
-        <div className="p-5 space-y-4">
-          <form
-            onSubmit={handleAddExpense}
-            className="grid grid-cols-1 gap-3 sm:grid-cols-12 sm:items-end"
-          >
-            <div className="sm:col-span-6">
-              <label
-                htmlFor="daily-exp-desc"
-                className="mb-1 block text-xs font-semibold text-slate-600"
-              >
-                Keterangan Pengeluaran
-              </label>
-              <input
-                id="daily-exp-desc"
-                type="text"
-                disabled={isLockedForCurrentUser || expSubmitting}
-                value={expDesc}
-                onChange={(e) => setExpDesc(e.target.value)}
-                placeholder="Misal: Beli kertas struk thermal, plastik kemasan, atau air galon"
-                className="h-10 w-full rounded-lg border border-slate-200 bg-white px-3 text-xs text-slate-800 focus:border-[#0B5B43] focus:outline-none disabled:bg-slate-100"
-              />
-            </div>
-
-            <div className="sm:col-span-3">
-              <label
-                htmlFor="daily-exp-amount"
-                className="mb-1 block text-xs font-semibold text-slate-600"
-              >
-                Nominal Pengeluaran (Rp)
-              </label>
-              <input
-                id="daily-exp-amount"
-                type="number"
-                min={1}
-                step="100"
-                disabled={isLockedForCurrentUser || expSubmitting}
-                value={expAmount}
-                onChange={(e) => setExpAmount(e.target.value)}
-                placeholder="0"
-                className="h-10 w-full rounded-lg border border-slate-200 bg-white px-3 text-right font-mono text-xs font-semibold text-slate-900 tabular-nums focus:border-[#0B5B43] focus:outline-none disabled:bg-slate-100"
-              />
-            </div>
-
-            <div className="sm:col-span-3">
+            {expensesReport.cancelledRows.length > 0 && (
               <button
-                type="submit"
-                disabled={isLockedForCurrentUser || expSubmitting}
-                className="inline-flex h-10 w-full items-center justify-center gap-1.5 rounded-lg bg-[#0B5B43] px-4 text-xs font-bold text-white hover:bg-[#084432] disabled:opacity-50"
+                type="button"
+                onClick={() => setShowCancelledExp((v) => !v)}
+                className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-semibold text-slate-600 hover:bg-slate-50"
               >
-                <Plus className="h-4 w-4" aria-hidden="true" />
-                <span>{expSubmitting ? 'Menambahkan...' : 'Tambah Biaya Pengeluaran'}</span>
+                <History className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>
+                  {showCancelledExp ? 'Tutup' : 'Dibatalkan'} ({expensesReport.cancelledRows.length})
+                </span>
               </button>
-            </div>
-          </form>
+            )}
+          </div>
 
-          {expNotice && (
-            <div
-              role="status"
-              className={`rounded-lg border px-3 py-2 text-xs font-medium ${
-                expNotice.ok
-                  ? 'border-emerald-200 bg-emerald-50 text-emerald-900'
-                  : 'border-rose-200 bg-rose-50 text-rose-800'
-              }`}
-            >
-              {expNotice.text}
-            </div>
-          )}
+          <div className="flex flex-1 flex-col justify-between gap-3.5 p-4">
+            <div className="space-y-3.5">
+              <form onSubmit={handleAddExpense} className="space-y-2.5">
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-12">
+                  <div className="sm:col-span-7">
+                    <label
+                      htmlFor="daily-exp-desc"
+                      className="mb-1 block text-xs font-semibold text-slate-600"
+                    >
+                      Keterangan Pengeluaran
+                    </label>
+                    <input
+                      id="daily-exp-desc"
+                      type="text"
+                      disabled={isLockedForCurrentUser || expSubmitting}
+                      value={expDesc}
+                      onChange={(e) => setExpDesc(e.target.value)}
+                      placeholder="Misal: Kertas struk, plastik, air galon"
+                      className="h-9 w-full rounded-lg border border-slate-200 bg-white px-3 text-xs text-slate-800 focus:border-[#0B5B43] focus:outline-none disabled:bg-slate-100"
+                    />
+                  </div>
 
-          <div className="overflow-x-auto rounded-lg border border-slate-200">
-            <table className="w-full text-left text-xs">
-              <thead className="border-b border-slate-200 bg-slate-50 text-slate-600">
-                <tr>
-                  <th className="w-12 px-4 py-2.5 font-semibold">No.</th>
-                  <th className="px-4 py-2.5 font-semibold">Keterangan</th>
-                  <th className="px-4 py-2.5 text-right font-semibold">Nominal</th>
-                  <th className="w-40 px-4 py-2.5 text-right font-semibold">Aksi Hapus</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100">
-                {expensesReport.activeRows.length === 0 ? (
-                  <tr>
-                    <td colSpan={4} className="px-4 py-6 text-center text-slate-500">
-                      Belum ada biaya pengeluaran tercatat pada tanggal &amp; filter ini.
-                    </td>
-                  </tr>
-                ) : (
-                  expensesReport.activeRows.map((row, idx) => {
-                    const isConfirming = expConfirmCancelId === row.id;
-                    const isCancelling = expCancellingId === row.id;
-                    return (
-                      <tr key={row.id}>
-                        <td className="px-4 py-2.5 font-mono text-slate-500 tabular-nums">
-                          {idx + 1}
-                        </td>
-                        <td className="px-4 py-2.5">
-                          <div className="font-semibold text-slate-900">{row.description}</div>
-                          <div className="text-[11px] text-slate-500">
-                            {row.source === 'AKUNTANSI' ? 'Dari Modul Akuntansi' : 'Kas Laci Harian'} ·{' '}
-                            {formatShiftLabel(row.shiftCode)} · oleh {row.createdByName}
-                          </div>
-                        </td>
-                        <td className="px-4 py-2.5 text-right font-mono font-semibold text-slate-900 tabular-nums whitespace-nowrap">
-                          {formatRupiah(row.amount)}
-                        </td>
-                        <td className="px-4 py-2.5 text-right whitespace-nowrap">
-                          {!row.canCancel ? (
-                            <span className="text-[11px] text-slate-400">Hapus via Akuntansi</span>
-                          ) : isConfirming ? (
-                            <div className="inline-flex items-center gap-1.5">
-                              <button
-                                type="button"
-                                disabled={isCancelling || isLockedForCurrentUser}
-                                onClick={() => void handleConfirmCancelExpense(row.id)}
-                                className="rounded bg-red-600 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-red-700 disabled:opacity-50"
-                              >
-                                {isCancelling ? '...' : 'Ya, Hapus'}
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => setExpConfirmCancelId(null)}
-                                className="rounded border border-slate-200 bg-white px-2 py-1 text-[11px] font-semibold text-slate-600 hover:bg-slate-50"
-                              >
-                                Batal
-                              </button>
-                            </div>
-                          ) : (
-                            <button
-                              type="button"
-                              disabled={isLockedForCurrentUser}
-                              onClick={() => setExpConfirmCancelId(row.id)}
-                              className="inline-flex items-center gap-1 rounded-md border border-rose-200 px-2.5 py-1 text-[11px] font-semibold text-rose-700 hover:bg-rose-50 disabled:opacity-40"
-                            >
-                              <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                              <span>Hapus</span>
-                            </button>
-                          )}
+                  <div className="sm:col-span-5">
+                    <label
+                      htmlFor="daily-exp-amount"
+                      className="mb-1 block text-xs font-semibold text-slate-600"
+                    >
+                      Nominal (Rp)
+                    </label>
+                    <input
+                      id="daily-exp-amount"
+                      type="number"
+                      min={1}
+                      step="100"
+                      disabled={isLockedForCurrentUser || expSubmitting}
+                      value={expAmount}
+                      onChange={(e) => setExpAmount(e.target.value)}
+                      placeholder="0"
+                      className="h-9 w-full rounded-lg border border-slate-200 bg-white px-3 text-right font-mono text-xs font-semibold text-slate-900 tabular-nums focus:border-[#0B5B43] focus:outline-none disabled:bg-slate-100"
+                    />
+                  </div>
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={isLockedForCurrentUser || expSubmitting}
+                  className="inline-flex h-9 w-full items-center justify-center gap-1.5 whitespace-nowrap rounded-lg bg-[#0B5B43] px-4 text-xs font-bold text-white hover:bg-[#084432] disabled:opacity-50"
+                >
+                  <Plus className="h-4 w-4" aria-hidden="true" />
+                  <span>{expSubmitting ? 'Menambahkan...' : 'Tambah Biaya Pengeluaran'}</span>
+                </button>
+              </form>
+
+              {expNotice && (
+                <div
+                  role="status"
+                  className={`rounded-lg border px-3 py-2 text-xs font-medium ${
+                    expNotice.ok
+                      ? 'border-emerald-200 bg-emerald-50 text-emerald-900'
+                      : 'border-rose-200 bg-rose-50 text-rose-800'
+                  }`}
+                >
+                  {expNotice.text}
+                </div>
+              )}
+
+              <div className="overflow-x-auto rounded-lg border border-slate-200">
+                <table className="w-full text-left text-xs">
+                  <thead className="border-b border-slate-200 bg-slate-50 text-slate-600">
+                    <tr>
+                      <th className="w-10 px-3 py-2 font-semibold">No.</th>
+                      <th className="px-3 py-2 font-semibold">Keterangan</th>
+                      <th className="px-3 py-2 text-right font-semibold">Nominal</th>
+                      <th className="w-28 px-3 py-2 text-right font-semibold">Aksi</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {expensesReport.activeRows.length === 0 ? (
+                      <tr>
+                        <td colSpan={4} className="px-3 py-5 text-center text-slate-500">
+                          Belum ada biaya pengeluaran.
                         </td>
                       </tr>
-                    );
-                  })
-                )}
-              </tbody>
-            </table>
-          </div>
-
-          {showCancelledExp && expensesReport.cancelledRows.length > 0 && (
-            <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 space-y-2">
-              <div className="text-xs font-bold text-slate-700">
-                Riwayat Biaya Dibatalkan (Soft Delete Beraudit)
+                    ) : (
+                      expensesReport.activeRows.map((row, idx) => {
+                        const isConfirming = expConfirmCancelId === row.id;
+                        const isCancelling = expCancellingId === row.id;
+                        return (
+                          <tr key={row.id}>
+                            <td className="px-3 py-2 font-mono text-slate-500 tabular-nums">
+                              {idx + 1}
+                            </td>
+                            <td className="px-3 py-2">
+                              <div className="font-semibold text-slate-900">{row.description}</div>
+                              <div className="text-[11px] text-slate-500">
+                                {row.source === 'AKUNTANSI' ? 'Akuntansi' : 'Kas Laci'} ·{' '}
+                                {formatShiftLabel(row.shiftCode)} · {row.createdByName}
+                              </div>
+                            </td>
+                            <td className="px-3 py-2 text-right font-mono font-semibold text-slate-900 tabular-nums whitespace-nowrap">
+                              {formatRupiah(row.amount)}
+                            </td>
+                            <td className="px-3 py-2 text-right whitespace-nowrap">
+                              {!row.canCancel ? (
+                                <span className="text-[11px] text-slate-400">Via Akuntansi</span>
+                              ) : isConfirming ? (
+                                <div className="inline-flex items-center gap-1">
+                                  <button
+                                    type="button"
+                                    disabled={isCancelling || isLockedForCurrentUser}
+                                    onClick={() => void handleConfirmCancelExpense(row.id)}
+                                    className="rounded bg-red-600 px-2 py-1 text-[11px] font-bold text-white hover:bg-red-700 disabled:opacity-50"
+                                  >
+                                    {isCancelling ? '...' : 'Ya, Hapus'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setExpConfirmCancelId(null)}
+                                    className="rounded border border-slate-200 bg-white px-2 py-1 text-[11px] font-semibold text-slate-600 hover:bg-slate-50"
+                                  >
+                                    Batal
+                                  </button>
+                                </div>
+                              ) : (
+                                <button
+                                  type="button"
+                                  disabled={isLockedForCurrentUser}
+                                  onClick={() => setExpConfirmCancelId(row.id)}
+                                  className="inline-flex items-center gap-1 rounded-md border border-rose-200 px-2 py-1 text-[11px] font-semibold text-rose-700 hover:bg-rose-50 disabled:opacity-40"
+                                >
+                                  <Trash2 className="h-3 w-3" aria-hidden="true" />
+                                  <span>Hapus</span>
+                                </button>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })
+                    )}
+                  </tbody>
+                </table>
               </div>
-              <ul className="space-y-1 text-xs text-slate-600">
-                {expensesReport.cancelledRows.map((c) => (
-                  <li key={c.id} className="flex flex-wrap justify-between gap-2">
-                    <span>
-                      <span className="line-through">{c.description}</span> · Dibatalkan oleh{' '}
-                      {c.deletedByName ?? 'Pengguna'} ({c.deleteReason ?? 'Dibatalkan'})
-                    </span>
-                    <span className="font-mono tabular-nums">{formatRupiah(c.amount)}</span>
-                  </li>
-                ))}
-              </ul>
-            </div>
-          )}
 
-          <div className="flex items-center justify-between rounded-lg border border-slate-200 bg-slate-50 px-4 py-3 text-sm">
-            <span className="font-bold text-slate-800">Total Biaya Pengeluaran:</span>
-            <span className="font-mono text-base font-bold text-slate-900 tabular-nums">
-              {formatRupiah(expensesReport.totalCashExpenses)}
+              {showCancelledExp && expensesReport.cancelledRows.length > 0 && (
+                <div className="space-y-1.5 rounded-lg border border-slate-200 bg-slate-50 p-3">
+                  <div className="text-xs font-bold text-slate-700">Riwayat Biaya Dibatalkan</div>
+                  <ul className="space-y-1 text-xs text-slate-600">
+                    {expensesReport.cancelledRows.map((c) => (
+                      <li key={c.id} className="flex flex-wrap justify-between gap-2">
+                        <span>
+                          <span className="line-through">{c.description}</span> ·{' '}
+                          {c.deletedByName ?? 'Pengguna'}
+                        </span>
+                        <span className="font-mono tabular-nums">{formatRupiah(c.amount)}</span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+            </div>
+
+            <div className="flex items-center justify-between rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-sm">
+              <span className="font-bold text-slate-800">Total Biaya Pengeluaran:</span>
+              <span className="font-mono text-base font-bold text-slate-900 tabular-nums">
+                {formatRupiah(expensesReport.totalCashExpenses)}
+              </span>
+            </div>
+          </div>
+        </section>
+
+        {/* BAGIAN 4: Jumlah Uang di Laci (Kanan) */}
+        <form
+          onSubmit={handleSaveOperationalRecap}
+          className="flex min-w-0 flex-col overflow-hidden rounded-xl border border-slate-200 bg-white"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-4 py-3">
+            <div className="flex items-center gap-2">
+              <Calculator className="h-4 w-4 text-[#0B5B43]" aria-hidden="true" />
+              <h2 className="text-sm font-bold text-slate-900">4. Jumlah Uang di Laci</h2>
+            </div>
+            <span className="whitespace-nowrap text-xs font-medium text-slate-500">
+              {formatShiftLabel(selectedShift)} · {recapDate}
             </span>
           </div>
-        </div>
-      </section>
 
-      {/* BAGIAN 4: Jumlah Uang di Laci */}
-      <form
-        onSubmit={handleSaveOperationalRecap}
-        className="rounded-xl border border-slate-200 bg-white overflow-hidden"
-      >
-        <div className="border-b border-slate-200 px-6 py-4 flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5">
-            <Calculator className="h-5 w-5 text-[#0B5B43]" aria-hidden="true" />
-            <div>
-              <h2 className="text-base font-bold text-slate-900">4. Jumlah Uang di Laci</h2>
-              <p className="text-xs text-slate-500">
-                Hanya menghitung transaksi tunai (penjualan QRIS, Transfer, &amp; Piutang tidak masuk ke laci kasir).
-              </p>
-            </div>
-          </div>
-          <span className="text-xs font-medium text-slate-500">
-            {formatShiftLabel(selectedShift)} · {recapDate}
-          </span>
-        </div>
-
-        <div className="p-6 space-y-5">
-          {recapFeedback && (
-            <div
-              role="status"
-              className={`rounded-xl border px-4 py-3 text-xs font-medium ${
-                recapFeedback.ok
-                  ? 'border-emerald-200 bg-emerald-50 text-emerald-900'
-                  : 'border-rose-200 bg-rose-50 text-rose-800'
-              }`}
-            >
-              {recapFeedback.text}
-            </div>
-          )}
-
-          <div className="divide-y divide-slate-200 rounded-xl border border-slate-200">
-            {/* Saldo Awal Kas Laci */}
-            <div className="flex flex-col gap-2 px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
-              <div>
-                <label
-                  htmlFor="opening-drawer-cash-input"
-                  className="text-xs font-semibold text-slate-700"
+          <div className="flex flex-1 flex-col justify-between gap-3.5 p-4">
+            <div className="space-y-3">
+              {recapFeedback && (
+                <div
+                  role="status"
+                  className={`rounded-lg border px-3 py-2 text-xs font-medium ${
+                    recapFeedback.ok
+                      ? 'border-emerald-200 bg-emerald-50 text-emerald-900'
+                      : 'border-rose-200 bg-rose-50 text-rose-800'
+                  }`}
                 >
-                  Saldo Awal Kas Laci
-                </label>
-                <p className="text-[11px] text-slate-500">
-                  Modal uang kembalian awal di laci pada permulaan shift.
-                </p>
-              </div>
-              <div className="w-full sm:w-56">
-                <input
-                  id="opening-drawer-cash-input"
-                  type="number"
-                  min={0}
-                  step="100"
-                  disabled={isLockedForCurrentUser}
-                  value={openingDrawerInput}
-                  onChange={(e) => setOpeningDrawerInput(e.target.value)}
-                  className="h-9 w-full rounded-lg border border-slate-300 bg-white px-3 text-right font-mono text-xs font-bold text-slate-900 tabular-nums focus:border-[#0B5B43] focus:outline-none disabled:bg-slate-100"
-                />
-              </div>
-            </div>
-
-            {/* Total Penjualan Tunai */}
-            <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 text-xs">
-              <div>
-                <div className="font-medium text-slate-700">+ Total Penjualan Tunai</div>
-                <div className="text-[11px] text-slate-500">
-                  Non-tunai terpisah dari laci: QRIS {formatRupiah(drawerRecon.qrisSalesTotal)} ·
-                  Transfer {formatRupiah(drawerRecon.transferSalesTotal)} · Piutang{' '}
-                  {formatRupiah(drawerRecon.receivableSalesTotal)}
+                  {recapFeedback.text}
                 </div>
-              </div>
-              <span className="font-mono text-sm font-semibold text-emerald-700 tabular-nums">
-                + {formatRupiah(drawerRecon.cashSalesTotal)}
-              </span>
-            </div>
+              )}
 
-            {/* Total Pengeluaran Tunai */}
-            <div className="flex items-center justify-between px-4 py-3 text-xs">
-              <span className="font-medium text-slate-700">
-                &minus; Total Pengeluaran Tunai (Bagian 3)
-              </span>
-              <span className="font-mono text-sm font-semibold text-rose-700 tabular-nums">
-                &minus; {formatRupiah(drawerRecon.cashExpensesTotal)}
-              </span>
-            </div>
-
-            {/* Mutasi Kas Tunai Lainnya */}
-            <div className="flex flex-col gap-2 px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
-              <div>
-                <label
-                  htmlFor="other-cash-mutation-input"
-                  className="text-xs font-medium text-slate-700"
-                >
-                  &plusmn; Mutasi Kas Tunai Lainnya (Opsional)
-                </label>
-                <p className="text-[11px] text-slate-500">
-                  Isi positif (+) jika ada tambahan kas tunai laci, atau negatif (&minus;) jika ada setor kas di tengah shift.
-                </p>
-              </div>
-              <div className="w-full sm:w-56">
-                <input
-                  id="other-cash-mutation-input"
-                  type="number"
-                  step="100"
-                  disabled={isLockedForCurrentUser}
-                  value={otherMutationInput}
-                  onChange={(e) => setOtherMutationInput(e.target.value)}
-                  className="h-9 w-full rounded-lg border border-slate-300 bg-white px-3 text-right font-mono text-xs font-semibold text-slate-900 tabular-nums focus:border-[#0B5B43] focus:outline-none disabled:bg-slate-100"
-                />
-              </div>
-            </div>
-
-            {/* Uang Tunai Seharusnya */}
-            <div className="flex items-center justify-between bg-slate-50 px-4 py-3.5 text-sm">
-              <span className="font-bold text-slate-900">Uang Tunai Seharusnya</span>
-              <span className="font-mono text-base font-bold text-[#0B5B43] tabular-nums">
-                {formatRupiah(drawerRecon.expectedDrawerCash)}
-              </span>
-            </div>
-
-            {/* Uang Tunai Aktual di Laci */}
-            <div className="flex flex-col gap-3 bg-white px-4 py-4 sm:flex-row sm:items-center sm:justify-between">
-              <div>
-                <label
-                  htmlFor="drawer-cash-input"
-                  className="block text-sm font-bold text-slate-900"
-                >
-                  Uang Tunai Aktual di Laci
-                </label>
-                <p className="mt-0.5 text-xs text-slate-500">
-                  Kosong berarti Belum Diperiksa. Isi nominal hasil hitung fisik uang kertas &amp; koin (isi 0 jika laci kosong).
-                </p>
-              </div>
-              <div className="w-full sm:w-72">
-                <div className="relative">
-                  <span className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-xs font-bold text-slate-500">
-                    Rp
-                  </span>
+              <div className="divide-y divide-slate-200 rounded-lg border border-slate-200">
+                {/* Saldo Awal Kas Laci */}
+                <div className="flex items-center justify-between gap-3 px-3.5 py-2.5">
+                  <label
+                    htmlFor="opening-drawer-cash-input"
+                    className="text-xs font-semibold text-slate-700"
+                  >
+                    Saldo Awal Kas Laci
+                  </label>
                   <input
-                    id="drawer-cash-input"
+                    id="opening-drawer-cash-input"
                     type="number"
                     min={0}
                     step="100"
                     disabled={isLockedForCurrentUser}
-                    value={actualDrawerInput}
-                    placeholder="Belum Diperiksa"
-                    onChange={(e) => {
-                      setActualDrawerInput(e.target.value);
-                      setRecapFeedback(null);
-                    }}
-                    className="h-11 w-full rounded-lg border border-slate-300 bg-white pl-9 pr-3 text-right font-mono text-base font-bold text-slate-900 tabular-nums placeholder:font-sans placeholder:text-xs placeholder:font-normal placeholder:text-slate-400 focus:border-[#0B5B43] focus:outline-none disabled:bg-slate-100"
+                    value={openingDrawerInput}
+                    onChange={(e) => setOpeningDrawerInput(e.target.value)}
+                    className="h-8 w-40 shrink-0 rounded-lg border border-slate-300 bg-white px-2.5 text-right font-mono text-xs font-bold text-slate-900 tabular-nums focus:border-[#0B5B43] focus:outline-none disabled:bg-slate-100 sm:w-44"
                   />
                 </div>
-                {!parsedActualDrawer.valid && (
-                  <p className="mt-1 flex items-center gap-1 text-[11px] font-medium text-rose-700">
-                    <AlertTriangle className="h-3 w-3" aria-hidden="true" />
-                    <span>{parsedActualDrawer.error}</span>
-                  </p>
-                )}
-              </div>
-            </div>
 
-            {/* Selisih Kas = Uang Aktual - Uang Tunai Seharusnya */}
-            <div
-              data-testid="variance-status-row"
-              className={`flex flex-wrap items-center justify-between gap-3 px-4 py-4 transition-colors ${
-                drawerRecon.status === 'KURANG'
-                  ? 'bg-red-600 text-white'
-                  : drawerRecon.status === 'LEBIH' || drawerRecon.status === 'SESUAI'
-                    ? 'bg-emerald-50 text-emerald-950'
-                    : 'bg-slate-100 text-slate-700'
-              }`}
-            >
-              <div>
-                <div className="text-sm font-bold">
-                  Selisih Kas:{' '}
-                  <span className="font-mono uppercase">
-                    {drawerRecon.status === 'BELUM_DIPERIKSA'
-                      ? 'Belum Diperiksa'
-                      : drawerRecon.status === 'SESUAI'
-                        ? 'Sesuai'
-                        : drawerRecon.status === 'LEBIH'
-                          ? 'Lebih'
-                          : 'Kurang'}
+                {/* Total Penjualan Tunai */}
+                <div className="flex items-center justify-between gap-2 px-3.5 py-2.5 text-xs">
+                  <div className="min-w-0">
+                    <div className="font-medium text-slate-700">+ Total Penjualan Tunai</div>
+                    <div className="truncate text-[11px] text-slate-500">
+                      QRIS {formatRupiah(drawerRecon.qrisSalesTotal)} · Transfer{' '}
+                      {formatRupiah(drawerRecon.transferSalesTotal)} · Piutang{' '}
+                      {formatRupiah(drawerRecon.receivableSalesTotal)}
+                    </div>
+                  </div>
+                  <span className="shrink-0 font-mono text-sm font-semibold text-emerald-700 tabular-nums">
+                    + {formatRupiah(drawerRecon.cashSalesTotal)}
                   </span>
                 </div>
-                <p
-                  className={`mt-0.5 text-xs ${
-                    drawerRecon.status === 'KURANG' ? 'text-white/90' : 'text-slate-600'
+
+                {/* Total Pengeluaran Tunai */}
+                <div className="flex items-center justify-between gap-2 px-3.5 py-2.5 text-xs">
+                  <span className="font-medium text-slate-700">
+                    &minus; Total Pengeluaran Tunai (Bagian 3)
+                  </span>
+                  <span className="shrink-0 font-mono text-sm font-semibold text-rose-700 tabular-nums">
+                    &minus; {formatRupiah(drawerRecon.cashExpensesTotal)}
+                  </span>
+                </div>
+
+                {/* Mutasi Kas Tunai Lainnya */}
+                <div className="flex items-center justify-between gap-3 px-3.5 py-2.5">
+                  <label
+                    htmlFor="other-cash-mutation-input"
+                    className="text-xs font-medium text-slate-700"
+                  >
+                    &plusmn; Mutasi Kas Tunai Lainnya
+                  </label>
+                  <input
+                    id="other-cash-mutation-input"
+                    type="number"
+                    step="100"
+                    disabled={isLockedForCurrentUser}
+                    value={otherMutationInput}
+                    onChange={(e) => setOtherMutationInput(e.target.value)}
+                    className="h-8 w-40 shrink-0 rounded-lg border border-slate-300 bg-white px-2.5 text-right font-mono text-xs font-semibold text-slate-900 tabular-nums focus:border-[#0B5B43] focus:outline-none disabled:bg-slate-100 sm:w-44"
+                  />
+                </div>
+
+                {/* Uang Tunai Seharusnya */}
+                <div className="flex items-center justify-between bg-slate-50 px-3.5 py-2.5 text-xs sm:text-sm">
+                  <span className="font-bold text-slate-900">Uang Tunai Seharusnya</span>
+                  <span className="font-mono text-sm font-bold text-[#0B5B43] tabular-nums sm:text-base">
+                    {formatRupiah(drawerRecon.expectedDrawerCash)}
+                  </span>
+                </div>
+
+                {/* Uang Tunai Aktual di Laci */}
+                <div className="flex items-center justify-between gap-3 bg-white px-3.5 py-2.5">
+                  <label
+                    htmlFor="drawer-cash-input"
+                    className="text-xs font-bold text-slate-900 sm:text-sm"
+                  >
+                    Uang Tunai Aktual di Laci
+                  </label>
+                  <div className="w-40 shrink-0 sm:w-44">
+                    <div className="relative">
+                      <span className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-xs font-bold text-slate-500">
+                        Rp
+                      </span>
+                      <input
+                        id="drawer-cash-input"
+                        type="number"
+                        min={0}
+                        step="100"
+                        disabled={isLockedForCurrentUser}
+                        value={actualDrawerInput}
+                        placeholder="Belum Diperiksa"
+                        onChange={(e) => {
+                          setActualDrawerInput(e.target.value);
+                          setRecapFeedback(null);
+                        }}
+                        className="h-9 w-full rounded-lg border border-slate-300 bg-white pl-8 pr-2.5 text-right font-mono text-sm font-bold text-slate-900 tabular-nums placeholder:font-sans placeholder:text-xs placeholder:font-normal placeholder:text-slate-400 focus:border-[#0B5B43] focus:outline-none disabled:bg-slate-100"
+                      />
+                    </div>
+                    {!parsedActualDrawer.valid && (
+                      <p className="mt-1 flex items-center gap-1 text-[11px] font-medium text-rose-700">
+                        <AlertTriangle className="h-3 w-3 shrink-0" aria-hidden="true" />
+                        <span>{parsedActualDrawer.error}</span>
+                      </p>
+                    )}
+                  </div>
+                </div>
+
+                {/* Selisih Kas = Uang Aktual - Uang Tunai Seharusnya */}
+                <div
+                  data-testid="variance-status-row"
+                  className={`flex items-center justify-between gap-2 px-3.5 py-2.5 transition-colors ${
+                    drawerRecon.status === 'KURANG'
+                      ? 'bg-red-600 text-white'
+                      : drawerRecon.status === 'LEBIH' || drawerRecon.status === 'SESUAI'
+                        ? 'bg-emerald-50 text-emerald-950'
+                        : 'bg-slate-100 text-slate-700'
                   }`}
                 >
-                  Rumus: Uang Tunai Aktual &minus; Uang Tunai Seharusnya.
-                </p>
-              </div>
-              <div className="text-right font-mono text-lg font-bold tabular-nums">
-                {drawerRecon.status === 'BELUM_DIPERIKSA' || drawerRecon.drawerVariance === null
-                  ? 'Belum Diperiksa'
-                  : drawerRecon.status === 'SESUAI'
-                    ? 'Rp 0 (Sesuai)'
-                    : drawerRecon.status === 'LEBIH'
-                      ? `+${formatRupiah(drawerRecon.drawerVariance)}`
-                      : `-${formatRupiah(Math.abs(drawerRecon.drawerVariance))}`}
+                  <span className="text-xs font-bold sm:text-sm">
+                    Selisih Kas:{' '}
+                    <span className="font-mono uppercase">
+                      {drawerRecon.status === 'BELUM_DIPERIKSA'
+                        ? 'Belum Diperiksa'
+                        : drawerRecon.status === 'SESUAI'
+                          ? 'Sesuai'
+                          : drawerRecon.status === 'LEBIH'
+                            ? 'Lebih'
+                            : 'Kurang'}
+                    </span>
+                  </span>
+                  <span className="font-mono text-sm font-bold tabular-nums sm:text-base">
+                    {drawerRecon.status === 'BELUM_DIPERIKSA' || drawerRecon.drawerVariance === null
+                      ? 'Belum Diperiksa'
+                      : drawerRecon.status === 'SESUAI'
+                        ? 'Rp 0 (Sesuai)'
+                        : drawerRecon.status === 'LEBIH'
+                          ? `+${formatRupiah(drawerRecon.drawerVariance)}`
+                          : `-${formatRupiah(Math.abs(drawerRecon.drawerVariance))}`}
+                  </span>
+                </div>
               </div>
             </div>
-          </div>
 
-          <div className="flex flex-col gap-3 sm:flex-row sm:items-end">
-            <div className="flex-1">
-              <label
-                htmlFor="recap-notes-input"
-                className="mb-1 block text-xs font-semibold text-slate-600"
-              >
-                Catatan / Keterangan Shift (Opsional)
-              </label>
+            <div className="space-y-2.5">
               <input
                 id="recap-notes-input"
                 type="text"
+                aria-label="Catatan atau Keterangan Shift (Opsional)"
                 disabled={isLockedForCurrentUser}
                 value={notes}
                 onChange={(e) => setNotes(e.target.value)}
-                placeholder="Misal: Pecahan uang laci atau catatan serah terima shift"
-                className="h-10 w-full rounded-lg border border-slate-200 bg-white px-3 text-xs text-slate-800 focus:border-[#0B5B43] focus:outline-none disabled:bg-slate-100"
+                placeholder="Catatan shift (opsional), misal: pecahan uang laci"
+                className="h-9 w-full rounded-lg border border-slate-200 bg-white px-3 text-xs text-slate-800 focus:border-[#0B5B43] focus:outline-none disabled:bg-slate-100"
               />
+
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label className="inline-flex h-9 cursor-pointer items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 text-xs font-semibold text-slate-700">
+                  <input
+                    type="checkbox"
+                    disabled={isLockedForCurrentUser}
+                    checked={closeShiftFlag}
+                    onChange={(e) => setCloseShiftFlag(e.target.checked)}
+                    className="h-4 w-4 accent-[#0B5B43]"
+                  />
+                  <span className="whitespace-nowrap">Tutup &amp; Kunci Shift (CLOSED)</span>
+                </label>
+
+                <button
+                  type="submit"
+                  disabled={isLockedForCurrentUser || savingRecap}
+                  className="inline-flex h-9 shrink-0 items-center justify-center gap-2 whitespace-nowrap rounded-lg bg-[#0B5B43] px-5 text-xs font-bold text-white hover:bg-[#084432] disabled:opacity-50"
+                >
+                  <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
+                  <span>{savingRecap ? 'Menyimpan...' : 'Simpan Rekap'}</span>
+                </button>
+              </div>
             </div>
-
-            <label className="inline-flex h-10 items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 text-xs font-semibold text-slate-700 cursor-pointer">
-              <input
-                type="checkbox"
-                disabled={isLockedForCurrentUser}
-                checked={closeShiftFlag}
-                onChange={(e) => setCloseShiftFlag(e.target.checked)}
-                className="h-4 w-4 accent-[#0B5B43]"
-              />
-              <span>Tutup &amp; Kunci Shift (CLOSED)</span>
-            </label>
-
-            <button
-              type="submit"
-              disabled={isLockedForCurrentUser || savingRecap}
-              className="inline-flex h-10 shrink-0 items-center justify-center gap-2 rounded-lg bg-[#0B5B43] px-5 text-xs font-bold text-white hover:bg-[#084432] disabled:opacity-50"
-            >
-              <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
-              <span>{savingRecap ? 'Menyimpan...' : 'Simpan Rekap'}</span>
-            </button>
           </div>
-        </div>
-      </form>
+        </form>
+      </div>
 
       {/* Riwayat Rekap Operasional Tersimpan */}
       <section className="rounded-xl border border-slate-200 bg-white">

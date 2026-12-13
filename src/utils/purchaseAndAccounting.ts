@@ -1084,7 +1084,7 @@ export function buildCashLedgerReport(params: {
   for (const topup of params.depositTopups) {
     entries.push({
       id: `cl-topup-${topup.id}`,
-      entryDate: topup.createdAt.slice(0, 10),
+      entryDate: topup.topupDate || topup.createdAt.slice(0, 10),
       referenceNumber: topup.topupNumber,
       sourceType: 'TOPUP_DEPOSIT',
       cashAccountId: topup.cashAccountId,

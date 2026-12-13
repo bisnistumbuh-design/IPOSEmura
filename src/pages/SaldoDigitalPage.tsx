@@ -11,7 +11,7 @@ import { Link, useSearchParams } from 'react-router-dom';
 import { AccessDeniedView } from '../components/AccessDeniedView';
 import { useAuth } from '../context/AuthContext';
 import { useEmuraData } from '../context/EmuraDataContext';
-import type { DepositTransferRecord } from '../types/emura';
+import type { DepositTopupRecord, DepositTransferRecord } from '../types/emura';
 import { formatJakartaDateTime, formatNumberId, formatRupiah } from '../utils/formatters';
 import {
   buildDepositTopupJournalLines,
@@ -19,7 +19,7 @@ import {
   formatDepositDropdownLabel,
   resolveDepositBalanceName,
 } from '../utils/purchaseAndAccounting';
-import { canViewFullCashAccounts } from '../utils/rbac';
+import { canSelectManualPurchaseDate, canViewFullCashAccounts } from '../utils/rbac';
 
 function getTodayLocalYmd(): string {
   const now = new Date();
@@ -38,6 +38,8 @@ export function SaldoDigitalPage() {
     canAccessModule,
     canViewSensitiveFinance,
     submitDepositTopup,
+    updateDepositTopup,
+    deleteDepositTopup,
     submitDepositTransfer,
     updateDepositTransfer,
     deleteDepositTransfer,
@@ -51,10 +53,13 @@ export function SaldoDigitalPage() {
   const [submitting, setSubmitting] = useState(false);
 
   // Top Up Saldo Deposit
+  const [editingTopupId, setEditingTopupId] = useState<string | null>(null);
+  const [confirmDeleteTopupId, setConfirmDeleteTopupId] = useState<string | null>(null);
   const [depositAccountId, setDepositAccountId] = useState('');
   const [topupCashId, setTopupCashId] = useState('');
   const [nominalDeposit, setNominalDeposit] = useState('500000');
   const [biayaBank, setBiayaBank] = useState('2500');
+  const [topupDate, setTopupDate] = useState(() => getTodayLocalYmd());
   const [topupNotes, setTopupNotes] = useState('');
 
   // Transfer Antar Saldo Digital
@@ -162,22 +167,62 @@ export function SaldoDigitalPage() {
   }
 
   const showCashBalances = canViewFullCashAccounts(user.role) || canViewSensitiveFinance();
+  const canSelectDate = canSelectManualPurchaseDate(user.role);
+
+  const resetTopupForm = () => {
+    setEditingTopupId(null);
+    setNominalDeposit('500000');
+    setBiayaBank('2500');
+    setTopupDate(getTodayLocalYmd());
+    setTopupNotes('');
+  };
+
+  const handleStartEditTopup = (tp: DepositTopupRecord) => {
+    setFeedback(null);
+    setConfirmDeleteTopupId(null);
+    setEditingTopupId(tp.id);
+    setDepositAccountId(tp.depositAccountId);
+    setTopupCashId(tp.cashAccountId);
+    setNominalDeposit(String(tp.nominal));
+    setBiayaBank(String(tp.adminFee || 0));
+    setTopupDate(tp.topupDate || tp.createdAt.slice(0, 10));
+    setTopupNotes(tp.notes ?? '');
+    if (typeof window !== 'undefined') {
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+  };
 
   const handleTopupSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setFeedback(null);
     setSubmitting(true);
-    const res = await submitDepositTopup({
+    const payload = {
       depositAccountId,
       cashAccountId: topupCashId,
       nominal: Number(nominalDeposit) || 0,
       adminFee: Number(biayaBank) || 0,
+      topupDate,
       notes: topupNotes,
-    });
+    };
+    const res = editingTopupId
+      ? await updateDepositTopup(editingTopupId, payload)
+      : await submitDepositTopup(payload);
     setSubmitting(false);
     setFeedback({ ok: res.ok, text: res.message });
     if (res.ok) {
-      setTopupNotes('');
+      resetTopupForm();
+    }
+  };
+
+  const handleDeleteTopup = async (topupId: string) => {
+    setFeedback(null);
+    setSubmitting(true);
+    const res = await deleteDepositTopup(topupId);
+    setSubmitting(false);
+    setConfirmDeleteTopupId(null);
+    setFeedback({ ok: res.ok, text: res.message });
+    if (res.ok && editingTopupId === topupId) {
+      resetTopupForm();
     }
   };
 
@@ -363,13 +408,29 @@ export function SaldoDigitalPage() {
               onSubmit={handleTopupSubmit}
               className="rounded-xl border border-slate-200 bg-white p-6 space-y-4 lg:col-span-7"
             >
-              <div>
-                <h2 className="text-base font-bold text-slate-900">
-                  Formulir Pembelian / Top Up Saldo Digital
-                </h2>
-                <p className="mt-0.5 text-xs text-slate-500">
-                  Pembelian kategori Saldo Digital hanya menambah saldo Akun Deposit (tanpa stok barang), dan biaya admin bank otomatis dicatat ke pembukuan.
-                </p>
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <div>
+                  <h2 className="text-base font-bold text-slate-900">
+                    {editingTopupId
+                      ? 'Edit Pembelian / Top Up Saldo Digital'
+                      : 'Formulir Pembelian / Top Up Saldo Digital'}
+                  </h2>
+                  <p className="mt-0.5 text-xs text-slate-500">
+                    {editingTopupId
+                      ? 'Mengedit riwayat top up akan menyesuaikan ulang saldo Akun Deposit, rekening KAS, Biaya Admin Bank, dan Jurnal GL secara otomatis.'
+                      : 'Pembelian kategori Saldo Digital hanya menambah saldo Akun Deposit (tanpa stok barang), dan biaya admin bank otomatis dicatat ke pembukuan.'}
+                  </p>
+                </div>
+                {editingTopupId && (
+                  <button
+                    type="button"
+                    onClick={resetTopupForm}
+                    className="inline-flex h-8 items-center gap-1 rounded-lg border border-amber-300 bg-amber-50 px-2.5 text-xs font-semibold text-amber-900 hover:bg-amber-100 whitespace-nowrap shrink-0"
+                  >
+                    <X className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Batal Edit</span>
+                  </button>
+                )}
               </div>
               <div className="grid gap-4 sm:grid-cols-2 text-xs">
                 <div>
@@ -445,7 +506,27 @@ export function SaldoDigitalPage() {
                   />
                 </div>
 
-                <div className="sm:col-span-2">
+                <div>
+                  <label htmlFor="dep-date" className="block font-semibold text-slate-700">
+                    Tanggal Pembelian / Top Up *
+                  </label>
+                  <input
+                    id="dep-date"
+                    type="date"
+                    required
+                    disabled={!canSelectDate}
+                    value={topupDate}
+                    onChange={(e) => setTopupDate(e.target.value)}
+                    className="mt-1.5 h-10 w-full rounded-lg border border-slate-200 px-3 font-mono text-xs disabled:bg-slate-100 disabled:text-slate-500"
+                  />
+                  {!canSelectDate && (
+                    <span className="mt-0.5 block text-[10px] text-slate-400">
+                      Hanya Master, Owner, dan Admin yang dapat mengubah tanggal pembelian.
+                    </span>
+                  )}
+                </div>
+
+                <div>
                   <label htmlFor="dep-notes" className="block font-semibold text-slate-700">
                     Catatan Pembelian Saldo (Opsional)
                   </label>
@@ -460,7 +541,7 @@ export function SaldoDigitalPage() {
                 </div>
               </div>
 
-              <div className="pt-2">
+              <div className="flex flex-wrap items-center gap-2 pt-2">
                 <button
                   type="submit"
                   disabled={
@@ -469,8 +550,24 @@ export function SaldoDigitalPage() {
                   className="inline-flex h-10 items-center gap-2 rounded-lg bg-[#0B5B43] px-5 text-xs font-bold text-white hover:bg-[#084432] disabled:opacity-50 whitespace-nowrap shrink-0"
                 >
                   <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
-                  <span>{submitting ? 'Memproses...' : 'Simpan Pembelian Saldo Digital'}</span>
+                  <span>
+                    {submitting
+                      ? 'Memproses...'
+                      : editingTopupId
+                        ? 'Simpan Perubahan Top Up'
+                        : 'Simpan Pembelian Saldo Digital'}
+                  </span>
                 </button>
+                {editingTopupId && (
+                  <button
+                    type="button"
+                    onClick={resetTopupForm}
+                    className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-4 text-xs font-semibold text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0"
+                  >
+                    <X className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Batal Edit</span>
+                  </button>
+                )}
               </div>
             </form>
 
@@ -540,40 +637,84 @@ export function SaldoDigitalPage() {
               <table className="w-full text-left text-xs">
                 <thead className="border-b border-slate-200 bg-slate-50 text-slate-600">
                   <tr>
-                    <th className="px-4 py-3 font-semibold">No. Referensi</th>
+                    <th className="px-4 py-3 font-semibold">No. Referensi &amp; Tanggal</th>
                     <th className="px-4 py-3 font-semibold">Akun Deposit</th>
                     <th className="px-4 py-3 font-semibold">Rekening KAS</th>
                     <th className="px-4 py-3 font-semibold text-right">Nominal Pokok</th>
                     <th className="px-4 py-3 font-semibold text-right">Biaya Admin</th>
                     <th className="px-4 py-3 font-semibold text-right">Total KAS Keluar</th>
+                    <th className="px-4 py-3 font-semibold">Catatan</th>
+                    <th className="px-4 py-3 font-semibold text-right">Aksi</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
                   {depositTopups.length === 0 ? (
                     <tr>
-                      <td colSpan={6} className="px-4 py-8 text-center text-slate-500">
+                      <td colSpan={8} className="px-4 py-8 text-center text-slate-500">
                         Belum ada transaksi top up saldo deposit.
                       </td>
                     </tr>
                   ) : (
                     depositTopups.map((tp) => (
                       <tr key={tp.id}>
-                        <td className="px-4 py-2.5 font-mono font-semibold text-slate-900">
+                        <td className="px-4 py-2.5 font-mono font-semibold text-slate-900 whitespace-nowrap">
                           {tp.topupNumber}
                           <div className="text-[11px] font-normal text-slate-400">
+                            {(tp.topupDate || tp.createdAt.slice(0, 10))} ·{' '}
                             {formatJakartaDateTime(tp.createdAt)}
                           </div>
                         </td>
                         <td className="px-4 py-2.5 text-slate-800">{tp.depositAccountName}</td>
                         <td className="px-4 py-2.5 text-slate-700">{tp.cashAccountName}</td>
-                        <td className="px-4 py-2.5 text-right font-mono font-bold text-[#0B5B43] tabular-nums">
+                        <td className="px-4 py-2.5 text-right font-mono font-bold text-[#0B5B43] tabular-nums whitespace-nowrap">
                           {formatRupiah(tp.nominal)}
                         </td>
-                        <td className="px-4 py-2.5 text-right font-mono text-amber-700 tabular-nums">
+                        <td className="px-4 py-2.5 text-right font-mono text-amber-700 tabular-nums whitespace-nowrap">
                           {formatRupiah(tp.adminFee)}
                         </td>
-                        <td className="px-4 py-2.5 text-right font-mono font-bold text-slate-900 tabular-nums">
+                        <td className="px-4 py-2.5 text-right font-mono font-bold text-slate-900 tabular-nums whitespace-nowrap">
                           {formatRupiah(tp.totalKasOut)}
+                        </td>
+                        <td className="px-4 py-2.5 text-slate-600">{tp.notes || '-'}</td>
+                        <td className="px-4 py-2.5 text-right whitespace-nowrap">
+                          {confirmDeleteTopupId === tp.id ? (
+                            <div className="inline-flex items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteTopup(tp.id)}
+                                disabled={submitting}
+                                className="rounded bg-rose-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-rose-700 whitespace-nowrap"
+                              >
+                                Ya, Hapus
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteTopupId(null)}
+                                className="rounded border border-slate-200 px-2 py-1 text-[11px] font-semibold text-slate-600 whitespace-nowrap"
+                              >
+                                Batal
+                              </button>
+                            </div>
+                          ) : (
+                            <div className="inline-flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => handleStartEditTopup(tp)}
+                                className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+                              >
+                                <Pencil className="h-3 w-3" aria-hidden="true" />
+                                <span>Edit</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteTopupId(tp.id)}
+                                className="inline-flex items-center gap-1 rounded border border-rose-200 bg-rose-50 px-2 py-1 text-[11px] font-semibold text-rose-700 hover:bg-rose-100 whitespace-nowrap"
+                              >
+                                <Trash2 className="h-3 w-3" aria-hidden="true" />
+                                <span>Hapus</span>
+                              </button>
+                            </div>
+                          )}
                         </td>
                       </tr>
                     ))
@@ -689,15 +830,22 @@ export function SaldoDigitalPage() {
 
                 <div>
                   <label htmlFor="dtrf-date" className="block font-semibold text-slate-700">
-                    Tanggal Transfer
+                    Tanggal Transfer *
                   </label>
                   <input
                     id="dtrf-date"
                     type="date"
+                    required
+                    disabled={!['MASTER', 'OWNER', 'ADMIN'].includes(user.role)}
                     value={depTransferDate}
                     onChange={(e) => setDepTransferDate(e.target.value)}
-                    className="mt-1.5 h-10 w-full rounded-lg border border-slate-200 px-3 font-mono text-xs"
+                    className="mt-1.5 h-10 w-full rounded-lg border border-slate-200 px-3 font-mono text-xs disabled:bg-slate-100 disabled:text-slate-500"
                   />
+                  {!['MASTER', 'OWNER', 'ADMIN'].includes(user.role) && (
+                    <span className="mt-0.5 block text-[10px] text-slate-400">
+                      Hanya Master, Owner, dan Admin yang dapat mengubah tanggal transfer.
+                    </span>
+                  )}
                 </div>
 
                 <div>

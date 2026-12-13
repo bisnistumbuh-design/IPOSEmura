@@ -448,7 +448,7 @@ export function buildDailyDigitalDepositReportRows(params: {
   const localTopupOn = new Map<string, number>();
   const localTopupAfter = new Map<string, number>();
   for (const tp of depositTopups) {
-    const ymd = toJakartaYmd(tp.createdAt);
+    const ymd = toJakartaYmd(tp.topupDate || tp.createdAt);
     const nominal = roundCurrency(Math.max(0, Number(tp.nominal || 0)));
     if (nominal <= 0) continue;
     if (ymd === targetDate) {
@@ -460,18 +460,20 @@ export function buildDailyDigitalDepositReportRows(params: {
 
   const localTrfInOn = new Map<string, number>();
   const localTrfInAfter = new Map<string, number>();
-  const localAdjOn = new Map<string, number>();
-  const localAdjAfter = new Map<string, number>();
+  const localPosAdjOn = new Map<string, number>();
+  const localPosAdjAfter = new Map<string, number>();
+  const localNegAdjOn = new Map<string, number>();
+  const localNegAdjAfter = new Map<string, number>();
   for (const trf of depositTransfers) {
     const ymd = toJakartaYmd(trf.transferDate || trf.createdAt);
     const amtIn = roundCurrency(Math.max(0, Number(trf.amount || 0)));
     const amtOut = roundCurrency(amtIn + Math.max(0, Number(trf.adminFee || 0)));
     if (ymd === targetDate) {
       localTrfInOn.set(trf.toDepositAccountId, roundCurrency((localTrfInOn.get(trf.toDepositAccountId) ?? 0) + amtIn));
-      localAdjOn.set(trf.fromDepositAccountId, roundCurrency((localAdjOn.get(trf.fromDepositAccountId) ?? 0) - amtOut));
+      localNegAdjOn.set(trf.fromDepositAccountId, roundCurrency((localNegAdjOn.get(trf.fromDepositAccountId) ?? 0) - amtOut));
     } else if (ymd > targetDate) {
       localTrfInAfter.set(trf.toDepositAccountId, roundCurrency((localTrfInAfter.get(trf.toDepositAccountId) ?? 0) + amtIn));
-      localAdjAfter.set(trf.fromDepositAccountId, roundCurrency((localAdjAfter.get(trf.fromDepositAccountId) ?? 0) - amtOut));
+      localNegAdjAfter.set(trf.fromDepositAccountId, roundCurrency((localNegAdjAfter.get(trf.fromDepositAccountId) ?? 0) - amtOut));
     }
   }
 
@@ -480,9 +482,17 @@ export function buildDailyDigitalDepositReportRows(params: {
     const delta = roundCurrency(Number(adj.delta || 0));
     if (Math.abs(delta) < 0.005) continue;
     if (ymd === targetDate) {
-      localAdjOn.set(adj.depositAccountId, roundCurrency((localAdjOn.get(adj.depositAccountId) ?? 0) + delta));
+      if (delta > 0) {
+        localPosAdjOn.set(adj.depositAccountId, roundCurrency((localPosAdjOn.get(adj.depositAccountId) ?? 0) + delta));
+      } else {
+        localNegAdjOn.set(adj.depositAccountId, roundCurrency((localNegAdjOn.get(adj.depositAccountId) ?? 0) + delta));
+      }
     } else if (ymd > targetDate) {
-      localAdjAfter.set(adj.depositAccountId, roundCurrency((localAdjAfter.get(adj.depositAccountId) ?? 0) + delta));
+      if (delta > 0) {
+        localPosAdjAfter.set(adj.depositAccountId, roundCurrency((localPosAdjAfter.get(adj.depositAccountId) ?? 0) + delta));
+      } else {
+        localNegAdjAfter.set(adj.depositAccountId, roundCurrency((localNegAdjAfter.get(adj.depositAccountId) ?? 0) + delta));
+      }
     }
   }
 
@@ -566,7 +576,10 @@ export function buildDailyDigitalDepositReportRows(params: {
       localTopupOn.has(d.id) ||
       localTopupAfter.has(d.id) ||
       localTrfInOn.has(d.id) ||
-      localAdjOn.has(d.id) ||
+      localPosAdjOn.has(d.id) ||
+      localPosAdjAfter.has(d.id) ||
+      localNegAdjOn.has(d.id) ||
+      localNegAdjAfter.has(d.id) ||
       checkMap.has(d.id) ||
       (srv
         ? srv.inOnDate > 0 ||
@@ -607,10 +620,18 @@ export function buildDailyDigitalDepositReportRows(params: {
       const srv = serverDepMap.get(acc.id);
       const inOnDate = srv
         ? roundCurrency(srv.inOnDate)
-        : roundCurrency((localTopupOn.get(acc.id) ?? 0) + (localTrfInOn.get(acc.id) ?? 0));
+        : roundCurrency(
+            (localTopupOn.get(acc.id) ?? 0) +
+              (localTrfInOn.get(acc.id) ?? 0) +
+              (localPosAdjOn.get(acc.id) ?? 0)
+          );
       const inAfterDate = srv
         ? roundCurrency(srv.inAfterDate)
-        : roundCurrency((localTopupAfter.get(acc.id) ?? 0) + (localTrfInAfter.get(acc.id) ?? 0));
+        : roundCurrency(
+            (localTopupAfter.get(acc.id) ?? 0) +
+              (localTrfInAfter.get(acc.id) ?? 0) +
+              (localPosAdjAfter.get(acc.id) ?? 0)
+          );
       const soldOnAll = srv
         ? roundCurrency(srv.soldOnDateAll)
         : roundCurrency(localSoldOnAll.get(acc.id) ?? 0);
@@ -619,14 +640,13 @@ export function buildDailyDigitalDepositReportRows(params: {
         : roundCurrency(localSoldAfterAll.get(acc.id) ?? 0);
       const adjOnDay = srv
         ? roundCurrency(srv.adjOnDate)
-        : roundCurrency(localAdjOn.get(acc.id) ?? 0);
+        : roundCurrency(localNegAdjOn.get(acc.id) ?? 0);
       const adjAfterDay = srv
         ? roundCurrency(srv.adjAfterDate)
-        : roundCurrency(localAdjAfter.get(acc.id) ?? 0);
+        : roundCurrency(localNegAdjAfter.get(acc.id) ?? 0);
 
       const afterNetDelta = roundCurrency(inAfterDate - soldAfterAll + adjAfterDay);
-      const closingBalanceAll = roundCurrency(acc.currentBalance - afterNetDelta);
-      const openingBalance = roundCurrency(closingBalanceAll - inOnDate + soldOnAll - adjOnDay);
+      const closingBalance = roundCurrency(acc.currentBalance - afterNetDelta);
 
       const agg = filteredSalesAgg.get(acc.id);
       const isFullScope = cashierScope === 'ALL' && shiftCode === 'ALL';
@@ -635,17 +655,12 @@ export function buildDailyDigitalDepositReportRows(params: {
           ? roundCurrency(Math.max(agg?.soldCost ?? 0, soldOnAll))
           : roundCurrency(agg?.soldCost ?? 0);
 
-      const otherScopeSold =
-        isFullScope ? 0 : roundCurrency(Math.max(0, soldOnAll - soldAmount));
-      const adjustmentAmount = roundCurrency(adjOnDay - otherScopeSold);
-      const closingBalance = roundCurrency(openingBalance + inOnDate - soldAmount + adjustmentAmount);
-
-      let adjustmentNote: string | undefined;
-      if (otherScopeSold > 0.009) {
-        adjustmentNote = `Termasuk penjualan shift/kasir lain di tanggal sama (-Rp ${otherScopeSold.toLocaleString('id-ID')})`;
-      } else if (Math.abs(adjOnDay) > 0.009) {
-        adjustmentNote = adjOnDay < 0 ? 'Transfer keluar / koreksi saldo' : 'Penyesuaian / koreksi saldo masuk';
-      }
+      // Pastikan seluruh penambahan saldo positif masuk ke Saldo Masuk, dan transfer keluar / koreksi kurang / shift lain
+      // disesuaikan ke Saldo Awal sehingga Saldo Akhir selalu = Saldo Awal + Saldo Masuk - Saldo Terjual
+      const inAmount = roundCurrency(inOnDate + Math.max(0, adjOnDay));
+      const openingBalance = roundCurrency(closingBalance - inAmount + soldAmount);
+      const adjustmentAmount = 0;
+      const adjustmentNote: string | undefined = undefined;
 
       const saved = checkMap.get(acc.id);
       const actualBalance =
@@ -680,7 +695,7 @@ export function buildDailyDigitalDepositReportRows(params: {
         rawAccountName: acc.rawAccountName,
         isActive: acc.isActive,
         openingBalance,
-        inAmount: inOnDate,
+        inAmount,
         soldAmount,
         salesRevenue,
         estimatedMargin,

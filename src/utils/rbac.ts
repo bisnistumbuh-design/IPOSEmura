@@ -385,3 +385,7 @@ export function canDeleteSalesFromList(role: EmuraRole): boolean {
 export function canBackdatePosSale(role: EmuraRole): boolean {
   return role === 'OWNER' || role === 'ADMIN' || role === 'MASTER';
 }
+
+export function canSelectManualPurchaseDate(role: EmuraRole): boolean {
+  return role === 'OWNER' || role === 'ADMIN' || role === 'MASTER';
+}

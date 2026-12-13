@@ -31,6 +31,7 @@ import {
   downloadMigration0020Sql,
   downloadMigration0021Sql,
   downloadMigration0022Sql,
+  downloadMigration0023Sql,
   SQL_MIGRATION_0008_CONTENT,
   SQL_MIGRATION_0008_FILENAME,
   SQL_MIGRATION_0009_CONTENT,
@@ -61,6 +62,8 @@ import {
   SQL_MIGRATION_0021_FILENAME,
   SQL_MIGRATION_0022_CONTENT,
   SQL_MIGRATION_0022_FILENAME,
+  SQL_MIGRATION_0023_CONTENT,
+  SQL_MIGRATION_0023_FILENAME,
 } from '../data/sqlMigrations';
 import type { EmuraBackupPayload, EmuraRole, ModuleId } from '../types/emura';
 import { downloadBackupJsonFile, parseAndValidateBackupJson } from '../utils/backupSerializer';
@@ -128,6 +131,7 @@ export function PengaturanPage({ initialTab = 'akses' }: { initialTab?: Pengatur
 
   // SQL Copy feedback
   const [selectedMigration, setSelectedMigration] = useState<
+    | '0023'
     | '0022'
     | '0021'
     | '0020'
@@ -143,7 +147,7 @@ export function PengaturanPage({ initialTab = 'akses' }: { initialTab?: Pengatur
     | '0010'
     | '0009'
     | '0008'
-  >('0022');
+  >('0023');
   const [sqlCopied, setSqlCopied] = useState(false);
 
   if (!user || !canAccessModule('pengaturan')) {
@@ -237,7 +241,9 @@ export function PengaturanPage({ initialTab = 'akses' }: { initialTab?: Pengatur
   };
 
   const activeSqlFilename =
-    selectedMigration === '0022'
+    selectedMigration === '0023'
+      ? SQL_MIGRATION_0023_FILENAME
+      : selectedMigration === '0022'
       ? SQL_MIGRATION_0022_FILENAME
       : selectedMigration === '0021'
       ? SQL_MIGRATION_0021_FILENAME
@@ -267,7 +273,9 @@ export function PengaturanPage({ initialTab = 'akses' }: { initialTab?: Pengatur
       ? SQL_MIGRATION_0009_FILENAME
       : SQL_MIGRATION_0008_FILENAME;
   const activeSqlContent =
-    selectedMigration === '0022'
+    selectedMigration === '0023'
+      ? SQL_MIGRATION_0023_CONTENT
+      : selectedMigration === '0022'
       ? SQL_MIGRATION_0022_CONTENT
       : selectedMigration === '0021'
       ? SQL_MIGRATION_0021_CONTENT
@@ -298,7 +306,8 @@ export function PengaturanPage({ initialTab = 'akses' }: { initialTab?: Pengatur
       : SQL_MIGRATION_0008_CONTENT;
 
   const handleDownloadActiveSql = () => {
-    if (selectedMigration === '0022') downloadMigration0022Sql();
+    if (selectedMigration === '0023') downloadMigration0023Sql();
+    else if (selectedMigration === '0022') downloadMigration0022Sql();
     else if (selectedMigration === '0021') downloadMigration0021Sql();
     else if (selectedMigration === '0020') downloadMigration0020Sql();
     else if (selectedMigration === '0019') downloadMigration0019Sql();
@@ -341,7 +350,7 @@ export function PengaturanPage({ initialTab = 'akses' }: { initialTab?: Pengatur
             Pengaturan, Hak Akses &amp; Backup Data
           </h1>
           <p className="mt-1 text-sm text-slate-600">
-            Atur ceklist hak akses per akun, backup/restore file JSON lokal (hemat storage Supabase), reset data, dan unduh migrasi SQL terbaru (0022).
+            Atur ceklist hak akses per akun, backup/restore file JSON lokal (hemat storage Supabase), reset data, dan unduh migrasi SQL terbaru (0023).
           </p>
         </div>
 
@@ -582,8 +591,10 @@ export function PengaturanPage({ initialTab = 'akses' }: { initialTab?: Pengatur
                   Migrasi Supabase: {activeSqlFilename}
                 </h2>
                 <p className="mt-0.5 text-xs text-slate-600">
-                  {selectedMigration === '0022'
-                    ? 'Terbaru (0022): Pemisahan Menu Mutasi Stok (Gudang -> Toko), Stok Opname (Gudang & Toko), dan Saldo Digital; siklus Draft/Proses/Approval/Batal aman non-destruktif; proteksi konflik stok sistem; serta integrasi penuh Reset & Pergerakan Harian.'
+                  {selectedMigration === '0023'
+                    ? 'Terbaru (0023): Perbaikan error v_cash pada Pembelian Kredit & column s.cash_account_id pada HAPUS TRANSAKSI, penegakan tanggal pembelian manual khusus MASTER/OWNER/ADMIN, serta dukungan Tanggal Pembelian Manual + Edit & Hapus terintegrasi pada Top Up Saldo Deposit.'
+                    : selectedMigration === '0022'
+                    ? 'Migrasi 0022: Pemisahan Menu Mutasi Stok (Gudang -> Toko), Stok Opname (Gudang & Toko), dan Saldo Digital; siklus Draft/Proses/Approval/Batal aman non-destruktif; proteksi konflik stok sistem; serta integrasi penuh Reset & Pergerakan Harian.'
                     : selectedMigration === '0021'
                     ? 'Migrasi 0021: Laporan Pendapatan Harian Operasional (Pemeriksaan Saldo Digital Aktual, Stok Barang Fisik Aktual, Biaya Pengeluaran dengan Soft-Delete & Kunci Shift, Perhitungan Uang Laci, serta RPC Agregasi Pergerakan aman RBAC & >1.000 produk).'
                     : selectedMigration === '0020'
@@ -620,6 +631,20 @@ export function PengaturanPage({ initialTab = 'akses' }: { initialTab?: Pengatur
                 <button
                   type="button"
                   onClick={() => {
+                    setSelectedMigration('0023');
+                    setSqlCopied(false);
+                  }}
+                  className={`rounded-md px-2.5 py-1 ${
+                    selectedMigration === '0023'
+                      ? 'bg-[#0B5B43] text-white'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  0023 (Terbaru)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
                     setSelectedMigration('0022');
                     setSqlCopied(false);
                   }}
@@ -629,7 +654,7 @@ export function PengaturanPage({ initialTab = 'akses' }: { initialTab?: Pengatur
                       : 'text-slate-600 hover:text-slate-900'
                   }`}
                 >
-                  0022 (Terbaru)
+                  0022
                 </button>
                 <button
                   type="button"

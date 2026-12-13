@@ -491,6 +491,7 @@ export interface ExpenseRecord {
 export interface DepositTopupRecord {
   id: string;
   topupNumber: string;
+  topupDate?: string;
   depositAccountId: string;
   depositAccountName: string;
   cashAccountId: string;

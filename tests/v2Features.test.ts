@@ -46,6 +46,7 @@ import {
   canDeleteSalesFromList,
   canManageStockTransfer,
   canProcessStockOpname,
+  canSelectManualPurchaseDate,
   canViewCashierShortageReport,
   resolveEffectiveModuleAccess,
   resolveEffectiveSensitiveFinance,
@@ -67,6 +68,7 @@ import {
 } from '../src/utils/stockWorkflow';
 import {
   cancelPurchaseApPaymentRecord,
+  deleteDepositTopupRecord,
   deleteDepositTransferRecord,
   deleteExpenseRecord,
   deleteInternalCashTransfer,
@@ -74,6 +76,7 @@ import {
   isSyntheticTopupExpense,
   rollbackAllTransactionsForReset,
   rollbackPosSalesBatch,
+  updateDepositTopupRecord,
   updateDepositTransferRecord,
   updateExpenseRecord,
   updateInternalCashTransfer,
@@ -4449,10 +4452,14 @@ test('Laporan Pendapatan Harian (Bagian 1): seluruh akun saldo digital tampil (t
   const rowSea = reportAll.allRows.find((r) => r.depositAccountId === 'dep-seabank');
   const rowShopee = reportAll.allRows.find((r) => r.depositAccountId === 'dep-shopee');
   assert.ok(rowSea && rowShopee);
-  assert.equal(rowSea.adjustmentAmount, -151_000);
-  assert.equal(rowSea.openingBalance, 401_000);
+  assert.equal(rowSea.adjustmentAmount, 0);
+  assert.equal(rowSea.openingBalance, 250_000);
+  assert.equal(rowSea.inAmount, 0);
+  assert.equal(rowSea.soldAmount, 0);
+  assert.equal(rowSea.closingBalance, 250_000);
   assert.equal(rowShopee.inAmount, 150_000);
   assert.equal(rowShopee.openingBalance, 150_000);
+  assert.equal(rowShopee.closingBalance, 300_000);
 
   // Filter Terjual / Tidak Terjual & Pencarian
   const onlySold = buildDailyDigitalDepositReportRows({
@@ -5456,5 +5463,466 @@ test('SQL Migrasi 0022 & Pemisahan Navigasi/Halaman Pembelian, Mutasi Stok, Stok
   assert.equal(pembelianCode.includes('submitStockAdjustment'), false);
   assert.equal(pembelianCode.includes('submitDepositTopup'), false);
 });
+
+test('RBAC tanggal pembelian manual hanya untuk MASTER, OWNER, dan ADMIN', () => {
+  assert.equal(canSelectManualPurchaseDate('MASTER'), true);
+  assert.equal(canSelectManualPurchaseDate('OWNER'), true);
+  assert.equal(canSelectManualPurchaseDate('ADMIN'), true);
+  assert.equal(canSelectManualPurchaseDate('KEUANGAN'), false);
+  assert.equal(canSelectManualPurchaseDate('KASIR'), false);
+  assert.equal(canSelectManualPurchaseDate('GUDANG'), false);
+});
+
+test('Edit & Hapus Top Up Saldo Deposit sinkron penuh dengan saldo deposit, kas, biaya admin bank, GL, dan laporan tanggal manual', () => {
+  const depositAccounts = [
+    {
+      id: 'dep-a',
+      code: 'DEP-A',
+      provider: 'TELKOMSEL',
+      accountName: 'Saldo DigiPos A',
+      balance: 2_500_000,
+    },
+    {
+      id: 'dep-b',
+      code: 'DEP-B',
+      provider: 'TRI',
+      accountName: 'Saldo Rita B',
+      balance: 1_000_000,
+    },
+  ];
+  const cashAccounts = [
+    {
+      id: 'kas-bca',
+      code: 'KAS-BCA',
+      name: 'Bank BCA',
+      type: 'BANK' as const,
+      balance: 4_000_000,
+    },
+    {
+      id: 'kas-bri',
+      code: 'KAS-BRI',
+      name: 'Bank BRI',
+      type: 'BANK' as const,
+      balance: 3_000_000,
+    },
+  ];
+
+  const initialTopup = {
+    id: 'tp-1',
+    topupNumber: 'DEP-20261210-0001',
+    topupDate: '2026-12-10',
+    depositAccountId: 'dep-a',
+    depositAccountName: 'Saldo DigiPos A',
+    cashAccountId: 'kas-bca',
+    cashAccountName: 'Bank BCA',
+    nominal: 1_000_000,
+    adminFee: 5_000,
+    totalKasOut: 1_005_000,
+    notes: 'Topup pagi',
+    createdBy: 'Master',
+    createdAt: '2026-12-12T03:00:00.000Z',
+  };
+
+  const initialExpenses = [
+    {
+      id: 'exp-adm-1',
+      expenseCode: 'ADM-DEP-20261210-0001',
+      entryType: 'ADMIN_BANK' as const,
+      description: 'Biaya Admin Top Up Saldo DigiPos A (DEP-20261210-0001)',
+      cashAccountId: 'kas-bca',
+      cashAccountName: 'Bank BCA',
+      amount: 5_000,
+      entryDate: '2026-12-10',
+      createdBy: 'Master',
+      createdAt: '2026-12-12T03:00:00.000Z',
+    },
+  ];
+
+  const initialGl = buildDepositTopupJournalLines({
+    idPrefix: 'tp-1',
+    depositLabel: 'Saldo DigiPos A',
+    nominal: 1_000_000,
+    adminFee: 5_000,
+    cashAccount: cashAccounts[0],
+  });
+  const initialJournals = [
+    {
+      id: 'je-tp-1',
+      entryDate: '2026-12-10',
+      referenceType: 'DEPOSIT_TOPUP' as const,
+      referenceId: 'tp-1',
+      referenceNumber: 'DEP-20261210-0001',
+      description: 'Top Up Deposit Saldo DigiPos A',
+      totalDebit: initialGl.totalDebit,
+      totalCredit: initialGl.totalCredit,
+      lines: initialGl.lines,
+      createdBy: 'Master',
+      createdAt: '2026-12-12T03:00:00.000Z',
+    },
+  ];
+
+  // Cek laporan harian & buku kas memakai topupDate ('2026-12-10'), bukan createdAt ('2026-12-12')
+  const ledgerBefore = buildCashLedgerReport({
+    sales: [],
+    purchases: [],
+    expenses: initialExpenses,
+    depositTopups: [initialTopup],
+    customerPayments: [],
+    journals: initialJournals,
+    cashAccounts,
+  });
+  assert.equal(ledgerBefore.find((e) => e.referenceNumber === 'DEP-20261210-0001')?.entryDate, '2026-12-10');
+
+  const dailyOnBackdate = buildDailyDigitalDepositReportRows({
+    recapDate: '2026-12-10',
+    depositAccounts,
+    products: [],
+    salesTransactions: [],
+    depositTopups: [initialTopup],
+  });
+  assert.equal(
+    dailyOnBackdate.allRows.find((r) => r.depositAccountId === 'dep-a')?.inAmount,
+    1_000_000
+  );
+
+  // Guard saldo KAS tidak cukup saat edit nominal melebihi saldo rekening kas baru
+  const failKas = updateDepositTopupRecord({
+    topupId: 'tp-1',
+    depositAccountId: 'dep-b',
+    cashAccountId: 'kas-bri',
+    nominal: 5_000_000,
+    adminFee: 0,
+    topupDate: '2026-12-11',
+    depositTopups: [initialTopup],
+    depositAccounts,
+    cashAccounts,
+    expenses: initialExpenses,
+    journalEntries: initialJournals,
+  });
+  assert.equal(failKas.ok, false);
+
+  // Guard saldo deposit tidak cukup saat mengurangi nominal lebih besar dari saldo tersisa
+  const failDep = updateDepositTopupRecord({
+    topupId: 'tp-1',
+    depositAccountId: 'dep-a',
+    cashAccountId: 'kas-bca',
+    nominal: 100_000,
+    adminFee: 0,
+    topupDate: '2026-12-11',
+    depositTopups: [initialTopup],
+    depositAccounts: [{ ...depositAccounts[0], balance: 400_000 }, depositAccounts[1]],
+    cashAccounts,
+    expenses: initialExpenses,
+    journalEntries: initialJournals,
+  });
+  assert.equal(failDep.ok, false);
+
+  // Edit sukses: pindah akun deposit A -> B, pindah kas BCA -> BRI, nominal 1jt -> 1.5jt, admin 5rb -> 2.5rb, tanggal 10 -> 11
+  const editRes = updateDepositTopupRecord({
+    topupId: 'tp-1',
+    depositAccountId: 'dep-b',
+    cashAccountId: 'kas-bri',
+    nominal: 1_500_000,
+    adminFee: 2_500,
+    topupDate: '2026-12-11',
+    notes: 'Revisi rekening & tanggal',
+    depositTopups: [initialTopup],
+    depositAccounts,
+    cashAccounts,
+    expenses: initialExpenses,
+    journalEntries: initialJournals,
+  });
+  assert.equal(editRes.ok, true);
+  if (!editRes.ok || !editRes.data) return;
+
+  assert.equal(editRes.data.updatedTopup.topupDate, '2026-12-11');
+  assert.equal(editRes.data.updatedTopup.depositAccountId, 'dep-b');
+  assert.equal(editRes.data.updatedTopup.cashAccountId, 'kas-bri');
+  assert.equal(editRes.data.updatedTopup.totalKasOut, 1_502_500);
+
+  // Saldo dep-a: 2.5jt - 1jt = 1.5jt; dep-b: 1jt + 1.5jt = 2.5jt
+  assert.equal(editRes.data.depositAccounts.find((d) => d.id === 'dep-a')?.balance, 1_500_000);
+  assert.equal(editRes.data.depositAccounts.find((d) => d.id === 'dep-b')?.balance, 2_500_000);
+  // Saldo kas-bca: 4jt + 1.005jt = 5.005jt; kas-bri: 3jt - 1.5025jt = 1.4975jt
+  assert.equal(editRes.data.cashAccounts.find((c) => c.id === 'kas-bca')?.balance, 5_005_000);
+  assert.equal(editRes.data.cashAccounts.find((c) => c.id === 'kas-bri')?.balance, 1_497_500);
+
+  // Biaya admin bank ikut tersinkron
+  assert.equal(editRes.data.expenses.length, 1);
+  assert.equal(editRes.data.expenses[0].amount, 2_500);
+  assert.equal(editRes.data.expenses[0].entryDate, '2026-12-11');
+  assert.equal(editRes.data.expenses[0].cashAccountId, 'kas-bri');
+
+  // Jurnal GL DEPOSIT_TOPUP ikut tersinkron
+  assert.equal(editRes.data.journalEntries.length, 1);
+  assert.equal(editRes.data.journalEntries[0].entryDate, '2026-12-11');
+  assert.equal(editRes.data.journalEntries[0].totalDebit, 1_502_500);
+  assert.equal(editRes.data.journalEntries[0].totalCredit, 1_502_500);
+
+  // Edit ulang adminFee jadi 0 -> biaya admin sintetis terhapus otomatis
+  const editZeroAdmin = updateDepositTopupRecord({
+    topupId: 'tp-1',
+    depositAccountId: 'dep-b',
+    cashAccountId: 'kas-bri',
+    nominal: 1_500_000,
+    adminFee: 0,
+    topupDate: '2026-12-11',
+    notes: 'Tanpa admin',
+    depositTopups: editRes.data.depositTopups,
+    depositAccounts: editRes.data.depositAccounts,
+    cashAccounts: editRes.data.cashAccounts,
+    expenses: editRes.data.expenses,
+    journalEntries: editRes.data.journalEntries,
+  });
+  assert.equal(editZeroAdmin.ok, true);
+  if (!editZeroAdmin.ok || !editZeroAdmin.data) return;
+  assert.equal(editZeroAdmin.data.expenses.length, 0);
+  assert.equal(editZeroAdmin.data.cashAccounts.find((c) => c.id === 'kas-bri')?.balance, 1_500_000);
+
+  // Hapus top up -> kembalikan saldo deposit B, kembalikan kas BRI, dan hapus GL
+  const delRes = deleteDepositTopupRecord({
+    topupId: 'tp-1',
+    depositTopups: editZeroAdmin.data.depositTopups,
+    depositAccounts: editZeroAdmin.data.depositAccounts,
+    cashAccounts: editZeroAdmin.data.cashAccounts,
+    expenses: editZeroAdmin.data.expenses,
+    journalEntries: editZeroAdmin.data.journalEntries,
+  });
+  assert.equal(delRes.ok, true);
+  if (!delRes.ok || !delRes.data) return;
+  assert.equal(delRes.data.depositTopups.length, 0);
+  assert.equal(delRes.data.depositAccounts.find((d) => d.id === 'dep-b')?.balance, 1_000_000);
+  assert.equal(delRes.data.cashAccounts.find((c) => c.id === 'kas-bri')?.balance, 3_000_000);
+  assert.equal(delRes.data.journalEntries.length, 0);
+});
+
+test('SQL Migrasi 0023 & integrasi UI Top Up Saldo Digital & Pengaturan', () => {
+  const sql0023 = fs.readFileSync(
+    path.resolve(process.cwd(), 'supabase', 'migrations', '0023_purchase_and_reset_fixes.sql'),
+    'utf8'
+  );
+  assert.equal(sql0023.includes("'version', '0023'"), true);
+  assert.equal(sql0023.includes("'purchase_reset_fixes_ready', TRUE"), true);
+  assert.equal(sql0023.includes("'deposit_topup_edit_delete_ready', TRUE"), true);
+  assert.equal(sql0023.includes('s.cash_account_id'), false);
+  assert.equal(sql0023.includes('v_default_tunai_id'), true);
+  assert.equal(sql0023.includes('v_cash_id'), true);
+  assert.equal(sql0023.includes('v_new_cash_id'), true);
+  assert.equal(sql0023.includes('ADD COLUMN IF NOT EXISTS topup_date DATE'), true);
+  assert.equal(sql0023.includes('emura_post_deposit_topup'), true);
+  assert.equal(sql0023.includes('emura_update_deposit_topup'), true);
+  assert.equal(sql0023.includes('emura_delete_deposit_topup'), true);
+
+  const sqlMigrationsCode = fs.readFileSync(
+    path.resolve(process.cwd(), 'src', 'data', 'sqlMigrations.ts'),
+    'utf8'
+  );
+  assert.equal(sqlMigrationsCode.includes('SQL_MIGRATION_0023_CONTENT'), true);
+
+  const pengaturanCode = fs.readFileSync(
+    path.resolve(process.cwd(), 'src', 'pages', 'PengaturanPage.tsx'),
+    'utf8'
+  );
+  assert.equal(pengaturanCode.includes("'0023'"), true);
+
+  const saldoDigitalCode = fs.readFileSync(
+    path.resolve(process.cwd(), 'src', 'pages', 'SaldoDigitalPage.tsx'),
+    'utf8'
+  );
+  assert.equal(saldoDigitalCode.includes('canSelectManualPurchaseDate'), true);
+  assert.equal(saldoDigitalCode.includes('updateDepositTopup'), true);
+  assert.equal(saldoDigitalCode.includes('deleteDepositTopup'), true);
+  assert.equal(saldoDigitalCode.includes('id="dep-date"'), true);
+});
+
+test('Tata letak ringkas Bagian 3 (kiri 50%) & Bagian 4 (kanan 50%) pada RekapHarianPage', () => {
+  const pageCode = fs.readFileSync(
+    path.resolve(process.cwd(), 'src', 'pages', 'RekapHarianPage.tsx'),
+    'utf8'
+  );
+
+  // Grid 50/50 untuk Bagian 3 (kiri) dan Bagian 4 (kanan) tanpa merusak sistem tab Bagian 1 & 2
+  const idx3 = pageCode.indexOf('3. Biaya Pengeluaran');
+  const idx4 = pageCode.indexOf('4. Jumlah Uang di Laci');
+  assert.equal(idx3 > 0 && idx4 > idx3, true);
+  assert.equal(pageCode.includes('lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)]'), true);
+
+  // Teks deskripsi panjang dihapus dari header & baris laci
+  assert.equal(pageCode.includes('Modal uang kembalian awal di laci pada permulaan shift.'), false);
+  assert.equal(pageCode.includes('Isi positif (+) jika ada tambahan kas tunai laci'), false);
+  assert.equal(pageCode.includes('Kosong berarti Belum Diperiksa. Isi nominal hasil hitung fisik'), false);
+  assert.equal(pageCode.includes('Rumus: Uang Tunai Aktual'), false);
+
+  // Form Bagian 3: Keterangan & Nominal sejajar (grid-cols-12) dan tombol Tambah penuh di bawahnya
+  assert.equal(pageCode.includes('id="daily-exp-desc"'), true);
+  assert.equal(pageCode.includes('id="daily-exp-amount"'), true);
+  assert.equal(pageCode.includes('Tambah Biaya Pengeluaran'), true);
+  assert.equal(pageCode.includes('id="opening-drawer-cash-input"'), true);
+  assert.equal(pageCode.includes('id="other-cash-mutation-input"'), true);
+  assert.equal(pageCode.includes('id="drawer-cash-input"'), true);
+  assert.equal(pageCode.includes('data-testid="variance-status-row"'), true);
+});
+
+test('Integrasi Rumus Saldo Digital (Awal + Masuk - Terjual = Akhir) & bersih tanpa keterangan di bawah Nama Saldo', () => {
+  const targetDate = '2026-12-13';
+  const deposits = [
+    {
+      ...DEMO_DEPOSIT_ACCOUNTS[0],
+      id: 'dep-digi',
+      code: 'DEP-DIGIPOS',
+      provider: 'DIGIPOS',
+      accountName: 'DIGIPOS',
+      balance: 2_000_000,
+      isActive: true,
+    },
+    {
+      ...DEMO_DEPOSIT_ACCOUNTS[0],
+      id: 'dep-xl',
+      code: 'DEP-XL',
+      provider: 'XL',
+      accountName: 'Dompul/RITA',
+      balance: 500_000,
+      isActive: true,
+    },
+  ];
+  const products = [
+    {
+      ...DEMO_PRODUCTS[0],
+      id: 'dig-p1',
+      sku: 'TSEL-100',
+      name: 'Pulsa 100K',
+      productType: 'SALDO_DIGITAL' as const,
+      depositAccountId: 'dep-digi',
+      purchasePrice: 98_000,
+      sellingPrice: 102_000,
+    },
+  ];
+  const topups = [
+    {
+      id: 'tp-digi-1',
+      topupNumber: 'DEP-01',
+      topupDate: targetDate,
+      depositAccountId: 'dep-digi',
+      depositAccountName: 'DIGIPOS',
+      cashAccountId: 'kas-1',
+      cashAccountName: 'BCA',
+      nominal: 500_000,
+      adminFee: 0,
+      totalKasOut: 500_000,
+      notes: '',
+      createdBy: 'Owner',
+      createdAt: '2026-12-13T02:00:00.000Z',
+    },
+  ];
+  const depositTransfers = [
+    {
+      id: 'trf-xl-1',
+      transferNumber: 'DTR-01',
+      transferDate: targetDate,
+      fromDepositAccountId: 'dep-xl',
+      fromDepositAccountName: 'Dompul/RITA',
+      toDepositAccountId: 'dep-digi',
+      toDepositAccountName: 'DIGIPOS',
+      amount: 100_000,
+      adminFee: 0,
+      totalFromOut: 100_000,
+      notes: '',
+      createdBy: 'Owner',
+      createdAt: '2026-12-13T03:00:00.000Z',
+    },
+  ];
+  const depositBalanceAdjustments = [
+    // Penambahan saldo manual +200.000 ke DIGIPOS dan koreksi kurang -25.000 pada Dompul/RITA
+    { depositAccountId: 'dep-digi', entryDate: targetDate, delta: 200_000 },
+    { depositAccountId: 'dep-xl', entryDate: targetDate, delta: -25_000 },
+  ];
+  const sales: SalesTransactionRecord[] = [
+    {
+      id: 'sale-1',
+      invoiceNumber: 'INV-01',
+      saleDate: targetDate,
+      createdAt: '2026-12-13T04:00:00.000Z',
+      cashierId: 'kasir-1',
+      cashierName: 'Kasir',
+      cashierUsername: 'kasir',
+      cashierRole: 'KASIR',
+      customerId: null,
+      customerCode: 'UMUM',
+      customerName: 'UMUM',
+      customerLevel: 'BARU',
+      paymentStatus: 'LUNAS',
+      subtotal: 102_000,
+      discountTotal: 0,
+      grandTotal: 102_000,
+      cogsTotal: 98_000,
+      cashAllocated: 102_000,
+      qrisAllocated: 0,
+      transferAllocated: 0,
+      receivableAmount: 0,
+      changeDue: 0,
+      transferAccountName: '',
+      items: [
+        {
+          id: 'si-1',
+          productId: 'dig-p1',
+          sku: 'TSEL-100',
+          itemName: 'Pulsa 100K',
+          productType: 'SALDO_DIGITAL',
+          depositAccountId: 'dep-digi',
+          purchasePrice: 98_000,
+          qty: 1,
+          unitPrice: 102_000,
+          lineTotal: 102_000,
+        },
+      ],
+    },
+  ];
+
+  const report = buildDailyDigitalDepositReportRows({
+    recapDate: targetDate,
+    depositAccounts: deposits,
+    products,
+    salesTransactions: sales,
+    depositTopups: topups,
+    depositTransfers,
+    depositBalanceAdjustments,
+  });
+
+  const digi = report.allRows.find((r) => r.depositAccountId === 'dep-digi');
+  const xl = report.allRows.find((r) => r.depositAccountId === 'dep-xl');
+  assert.ok(digi && xl);
+
+  // DIGIPOS: Top Up 500k + Transfer Masuk 100k + Penambahan Saldo 200k = 800k Saldo Masuk; Terjual 98k; Akhir 2.000k -> Awal 1.298k
+  assert.equal(digi.inAmount, 800_000);
+  assert.equal(digi.soldAmount, 98_000);
+  assert.equal(digi.closingBalance, 2_000_000);
+  assert.equal(digi.openingBalance, 1_298_000);
+  assert.equal(digi.openingBalance + digi.inAmount - digi.soldAmount, digi.closingBalance);
+
+  // Dompul/RITA: transfer keluar & koreksi kurang disesuaikan ke Saldo Awal agar Awal + Masuk - Terjual = Akhir
+  assert.equal(xl.inAmount, 0);
+  assert.equal(xl.soldAmount, 0);
+  assert.equal(xl.closingBalance, 500_000);
+  assert.equal(xl.openingBalance, 500_000);
+  assert.equal(xl.openingBalance + xl.inAmount - xl.soldAmount, xl.closingBalance);
+
+  // Cek UI RekapHarianPage Tab 1 tanpa keterangan di bawah Nama Saldo & tanpa Penyesuaian di Saldo Terjual
+  const pageCode = fs.readFileSync(
+    path.resolve(process.cwd(), 'src', 'pages', 'RekapHarianPage.tsx'),
+    'utf8'
+  );
+  const tab1Slice = pageCode.slice(
+    pageCode.indexOf('id="panel-laporan-saldo"'),
+    pageCode.indexOf('id="panel-laporan-barang"')
+  );
+  assert.equal(tab1Slice.includes('{row.code}'), false);
+  assert.equal(tab1Slice.includes('row.provider'), false);
+  assert.equal(tab1Slice.includes('row.adjustmentNote'), false);
+  assert.equal(tab1Slice.includes('Dicek {row.checkedByName}'), false);
+  assert.equal(tab1Slice.includes('Penyesuaian {row.adjustmentAmount'), false);
+});
+
+
+
 
 

@@ -36,6 +36,7 @@ import {
 interface PurchaseDraftLine {
   rowKey: string;
   productId: string;
+  codeQuery: string;
   qty: string;
   unitCost: string;
   expiryDate: string;
@@ -151,6 +152,7 @@ export function PembelianPage() {
         {
           rowKey: createDraftKey(),
           productId: first.id,
+          codeQuery: first.sku || '',
           qty: '10',
           unitCost: String(first.purchasePrice || 0),
           expiryDate: first.expiryDate ?? '',
@@ -287,6 +289,7 @@ export function PembelianPage() {
   const canCreatePurchase =
     currentUserOverride?.moduleAccess?.pembelian === true ||
     canPerformAction(user.role, 'pembelian', 'CREATE');
+  const canSelectDate = ['MASTER', 'OWNER', 'ADMIN'].includes(user.role);
   const canSettleDebt =
     canManageFinanceAccounts(user.role) ||
     canPerformAction(user.role, 'pembelian', 'APPROVE') ||
@@ -304,6 +307,7 @@ export function PembelianPage() {
       {
         rowKey: createDraftKey(),
         productId: candidate.id,
+        codeQuery: candidate.sku || '',
         qty: '1',
         unitCost: String(candidate.purchasePrice || 0),
         expiryDate: candidate.expiryDate ?? '',
@@ -320,6 +324,7 @@ export function PembelianPage() {
           ? {
               ...row,
               productId: nextProductId,
+              codeQuery: prod?.sku ?? row.codeQuery,
               unitCost: String(prod?.purchasePrice ?? 0),
               expiryDate: prod?.expiryDate ?? '',
               warrantyMonths: String(prod?.warrantyMonths ?? 0),
@@ -329,9 +334,35 @@ export function PembelianPage() {
     );
   };
 
+  const handleCodeInputChanged = (rowKey: string, val: string) => {
+    const q = val.trim().toLowerCase();
+    setDraftLines((prev) =>
+      prev.map((row) => {
+        if (row.rowKey !== rowKey) return row;
+        const matched = physicalProducts.find(
+          (p) =>
+            p.sku.toLowerCase() === q ||
+            p.barcode.toLowerCase() === q ||
+            p.name.toLowerCase().includes(q)
+        );
+        if (matched) {
+          return {
+            ...row,
+            codeQuery: val,
+            productId: matched.id,
+            unitCost: String(matched.purchasePrice || 0),
+            expiryDate: matched.expiryDate ?? '',
+            warrantyMonths: String(matched.warrantyMonths ?? 0),
+          };
+        }
+        return { ...row, codeQuery: val };
+      })
+    );
+  };
+
   const handleUpdateLineField = (
     rowKey: string,
-    field: keyof Omit<PurchaseDraftLine, 'rowKey' | 'productId'>,
+    field: keyof Omit<PurchaseDraftLine, 'rowKey' | 'productId' | 'codeQuery'>,
     value: string
   ) => {
     setDraftLines((prev) =>
@@ -359,6 +390,7 @@ export function PembelianPage() {
         {
           rowKey: createDraftKey(),
           productId: first.id,
+          codeQuery: first.sku || '',
           qty: '10',
           unitCost: String(first.purchasePrice || 0),
           expiryDate: first.expiryDate ?? '',
@@ -388,14 +420,18 @@ export function PembelianPage() {
     setOtherCostInput(String(pur.otherCost || 0));
     setNotes(pur.notes ?? '');
     setDraftLines(
-      pur.items.map((it) => ({
-        rowKey: createDraftKey(),
-        productId: it.productId,
-        qty: String(it.qty),
-        unitCost: String(it.unitCost),
-        expiryDate: it.expiryDate ?? '',
-        warrantyMonths: String(it.warrantyMonths ?? 0),
-      }))
+      pur.items.map((it) => {
+        const prod = productLookup.get(it.productId);
+        return {
+          rowKey: createDraftKey(),
+          productId: it.productId,
+          codeQuery: prod?.sku ?? it.sku ?? '',
+          qty: String(it.qty),
+          unitCost: String(it.unitCost),
+          expiryDate: it.expiryDate ?? '',
+          warrantyMonths: String(it.warrantyMonths ?? 0),
+        };
+      })
     );
     if (typeof window !== 'undefined') {
       window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -688,10 +724,16 @@ export function PembelianPage() {
               id="po-date"
               type="date"
               required
+              disabled={!canSelectDate}
               value={purchaseDate}
               onChange={(e) => setPurchaseDate(e.target.value)}
-              className="mt-1.5 h-10 w-full rounded-lg border border-slate-200 px-3 font-mono text-xs focus:border-[#0B5B43] focus:outline-none"
+              className="mt-1.5 h-10 w-full rounded-lg border border-slate-200 px-3 font-mono text-xs focus:border-[#0B5B43] focus:outline-none disabled:bg-slate-100 disabled:text-slate-500"
             />
+            {!canSelectDate && (
+              <span className="mt-0.5 block text-[10px] text-slate-400">
+                Hanya Master, Owner, dan Admin yang dapat mengubah tanggal pembelian.
+              </span>
+            )}
           </div>
 
           <div>
@@ -772,7 +814,8 @@ export function PembelianPage() {
           <table className="w-full text-left text-xs">
             <thead className="border-b border-slate-200 bg-slate-50 text-slate-600">
               <tr>
-                <th className="min-w-[210px] px-3 py-3 font-semibold">SKU Barang Fisik</th>
+                <th className="w-36 px-3 py-3 font-semibold">Kode Barang</th>
+                <th className="min-w-[240px] px-3 py-3 font-semibold">SKU Barang Fisik</th>
                 <th className="w-24 px-3 py-3 font-semibold text-right">Qty</th>
                 <th className="w-36 px-3 py-3 font-semibold text-right">Harga Beli (Rp)</th>
                 <th className="min-w-[220px] px-3 py-3 font-semibold">
@@ -785,7 +828,7 @@ export function PembelianPage() {
             <tbody className="divide-y divide-slate-100">
               {parsedLines.length === 0 ? (
                 <tr>
-                  <td colSpan={6} className="px-4 py-8 text-center text-slate-500">
+                  <td colSpan={7} className="px-4 py-8 text-center text-slate-500">
                     Belum ada barang fisik tersedia. Tambahkan SKU Perdana, Voucher Data, atau Aksesoris pada Master Data.
                   </td>
                 </tr>
@@ -795,22 +838,36 @@ export function PembelianPage() {
                   return (
                     <tr key={line.rowKey} className="align-top hover:bg-slate-50/50">
                       <td className="px-3 py-2.5">
+                        <input
+                          aria-label={`Kode barang baris ${idx + 1}`}
+                          type="text"
+                          value={line.codeQuery}
+                          onChange={(e) => handleCodeInputChanged(line.rowKey, e.target.value)}
+                          placeholder="Ketik kode / SKU"
+                          className="h-9 w-full rounded-lg border border-slate-200 bg-white px-2.5 font-mono text-xs focus:border-[#0B5B43] focus:outline-none"
+                        />
+                      </td>
+
+                      <td className="px-3 py-2.5">
                         <select
                           aria-label={`Pilih SKU baris ${idx + 1}`}
                           value={line.productId}
                           onChange={(e) => handleSelectLineProduct(line.rowKey, e.target.value)}
-                          className="h-9 w-full rounded-lg border border-slate-200 bg-white px-2.5 text-xs font-medium text-slate-900 focus:border-[#0B5B43] focus:outline-none"
+                          className="h-9 w-full rounded-lg border border-slate-200 bg-white px-2.5 text-xs font-semibold text-slate-900 focus:border-[#0B5B43] focus:outline-none"
                         >
                           {selectablePurchaseProducts.map((p) => (
                             <option key={p.id} value={p.id}>
-                              {p.sku} — {p.name} ({p.categoryName})
+                              {p.name}
                             </option>
                           ))}
                         </select>
                         {line.product && stocks && (
-                          <div className="mt-1 text-[11px] text-slate-500">
-                            Gudang: {formatNumberId(stocks.stockGudang)} · Toko:{' '}
-                            {formatNumberId(stocks.stockToko)} {line.product.unitName}
+                          <div className="mt-1 flex items-center justify-between text-[11px] text-slate-500">
+                            <span className="font-mono text-slate-400">SKU: {line.product.sku}</span>
+                            <span className="font-medium text-[#0B5B43]">
+                              Gudang: {formatNumberId(stocks.stockGudang)} · Toko:{' '}
+                              {formatNumberId(stocks.stockToko)} {line.product.unitName}
+                            </span>
                           </div>
                         )}
                       </td>

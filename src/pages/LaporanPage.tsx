@@ -194,7 +194,7 @@ export function LaporanPage() {
   const periodTopups = useMemo(() => {
     if (!resolvedRange.isValid) return depositTopups;
     return depositTopups.filter((tp) => {
-      const ymd = tp.createdAt.slice(0, 10);
+      const ymd = tp.topupDate || tp.createdAt.slice(0, 10);
       return ymd >= resolvedRange.startDate && ymd <= resolvedRange.endDate;
     });
   }, [depositTopups, resolvedRange]);
