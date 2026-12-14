@@ -14,6 +14,35 @@ import migration0020Raw from '../../supabase/migrations/0020_edit_delete_interna
 import migration0021Raw from '../../supabase/migrations/0021_daily_operational_report.sql?raw';
 import migration0022Raw from '../../supabase/migrations/0022_separate_mutasi_stok_and_opname_workflow.sql?raw';
 import migration0023Raw from '../../supabase/migrations/0023_purchase_and_reset_fixes.sql?raw';
+import migration0024Raw from '../../supabase/migrations/0024_pos_cashier_assignment.sql?raw';
+import migration0025Raw from '../../supabase/migrations/0025_pos_sale_update_rpc.sql?raw';
+
+export interface SqlMigrationDescriptor {
+  id: string;
+  versionNum: number;
+  filename: string;
+  description: string;
+  content: string;
+}
+
+export const BASELINE_EXECUTED_MIGRATION_IDS: readonly string[] = [
+  '0008',
+  '0009',
+  '0010',
+  '0011',
+  '0012',
+  '0013',
+  '0014',
+  '0015',
+  '0016',
+  '0017',
+  '0018',
+  '0019',
+  '0020',
+  '0021',
+  '0022',
+  '0023',
+];
 
 export const SQL_MIGRATION_0008_FILENAME = '0008_v2_gudang_toko_custom_expense_ar_backup_acl.sql';
 export const SQL_MIGRATION_0008_CONTENT = migration0008Raw;
@@ -71,6 +100,176 @@ export const SQL_MIGRATION_0023_FILENAME =
   '0023_purchase_and_reset_fixes.sql';
 export const SQL_MIGRATION_0023_CONTENT = migration0023Raw;
 
+export const SQL_MIGRATION_0024_FILENAME =
+  '0024_pos_cashier_assignment.sql';
+export const SQL_MIGRATION_0024_CONTENT = migration0024Raw;
+
+export const SQL_MIGRATION_0025_FILENAME =
+  '0025_pos_sale_update_rpc.sql';
+export const SQL_MIGRATION_0025_CONTENT = migration0025Raw;
+
+export const SQL_MIGRATION_REGISTRY: SqlMigrationDescriptor[] = [
+  {
+    id: '0025',
+    versionNum: 25,
+    filename: SQL_MIGRATION_0025_FILENAME,
+    description:
+      'Terbaru (0025): RPC Edit Lengkap Nota Penjualan POS (item Fisik & Saldo Digital, harga, diskon/promo/voucher, kasir, tanggal, pelanggan, metode & rekening pembayaran, serta sinkronisasi atomik stok, deposit, KAS, piutang, poin & GL) khusus Master & Owner.',
+    content: SQL_MIGRATION_0025_CONTENT,
+  },
+  {
+    id: '0024',
+    versionNum: 24,
+    filename: SQL_MIGRATION_0024_FILENAME,
+    description:
+      'Migrasi 0024: Penambahan kolom cashier_id pada tabel sales dan pembaruan policy RLS agar kasir yang ditugaskan oleh Master/Owner dapat melihat transaksinya di Laporan Kasir.',
+    content: SQL_MIGRATION_0024_CONTENT,
+  },
+  {
+    id: '0023',
+    versionNum: 23,
+    filename: SQL_MIGRATION_0023_FILENAME,
+    description:
+      'Migrasi 0023: Perbaikan Pembelian Kredit & HAPUS TRANSAKSI, penegakan tanggal pembelian manual khusus MASTER/OWNER/ADMIN, serta Tanggal Manual + Edit & Hapus Top Up Saldo Deposit.',
+    content: SQL_MIGRATION_0023_CONTENT,
+  },
+  {
+    id: '0022',
+    versionNum: 22,
+    filename: SQL_MIGRATION_0022_FILENAME,
+    description:
+      'Migrasi 0022: Pemisahan Menu Mutasi Stok (Gudang -> Toko), Stok Opname (Gudang & Toko), dan Saldo Digital; siklus Draft/Proses/Approval/Batal aman non-destruktif.',
+    content: SQL_MIGRATION_0022_CONTENT,
+  },
+  {
+    id: '0021',
+    versionNum: 21,
+    filename: SQL_MIGRATION_0021_FILENAME,
+    description:
+      'Migrasi 0021: Laporan Pendapatan Harian Operasional (Cek Saldo Digital, Stok Fisik Aktual, Biaya Pengeluaran Soft-Delete & Kunci Shift, dan Agregasi Pergerakan).',
+    content: SQL_MIGRATION_0021_CONTENT,
+  },
+  {
+    id: '0020',
+    versionNum: 20,
+    filename: SQL_MIGRATION_0020_FILENAME,
+    description:
+      'Migrasi 0020: Edit & Hapus terintegrasi untuk Mutasi Internal KAS, Transfer Saldo Digital, Biaya & Modal, serta Utang Supplier (AP) & Faktur Pembelian.',
+    content: SQL_MIGRATION_0020_CONTENT,
+  },
+  {
+    id: '0019',
+    versionNum: 19,
+    filename: SQL_MIGRATION_0019_FILENAME,
+    description:
+      'Migrasi 0019: Perbaikan v_cat pada Setoran Modal & Biaya serta fitur Transfer Antar Saldo Digital lengkap dengan Jurnal GL & Reset 2 Mode.',
+    content: SQL_MIGRATION_0019_CONTENT,
+  },
+  {
+    id: '0018',
+    versionNum: 18,
+    filename: SQL_MIGRATION_0018_FILENAME,
+    description:
+      'Migrasi 0018: Modul Daftar Penjualan (/penjualan) dengan otorisasi hapus nota POS terintegrasi penuh untuk Master, Owner & Admin.',
+    content: SQL_MIGRATION_0018_CONTENT,
+  },
+  {
+    id: '0017',
+    versionNum: 17,
+    filename: SQL_MIGRATION_0017_FILENAME,
+    description:
+      'Migrasi 0017: Penjaga versi skema & pemblokiran HAPUS TRANSAKSI versi lama, penguatan rollback Saldo Digital, serta RPC Koreksi Saldo Deposit beraudit.',
+    content: SQL_MIGRATION_0017_CONTENT,
+  },
+  {
+    id: '0016',
+    versionNum: 16,
+    filename: SQL_MIGRATION_0016_FILENAME,
+    description:
+      'Migrasi 0016: Tanggal entry POS mundur, integrasi rekening Transfer & QRIS di POS, serta perbaikan HAPUS TRANSAKSI ke saldo awal.',
+    content: SQL_MIGRATION_0016_CONTENT,
+  },
+  {
+    id: '0015',
+    versionNum: 15,
+    filename: SQL_MIGRATION_0015_FILENAME,
+    description:
+      'Migrasi 0015: Tabel Rekap Pendapatan Harian & Laporan Kekurangan Kasir serta penegakan akses modul.',
+    content: SQL_MIGRATION_0015_CONTENT,
+  },
+  {
+    id: '0014',
+    versionNum: 14,
+    filename: SQL_MIGRATION_0014_FILENAME,
+    description:
+      'Migrasi 0014: Fitur Penyesuaian Stok (Stok Opname) dengan pembaruan stok Gudang/Toko & Jurnal GL otomatis.',
+    content: SQL_MIGRATION_0014_CONTENT,
+  },
+  {
+    id: '0013',
+    versionNum: 13,
+    filename: SQL_MIGRATION_0013_FILENAME,
+    description:
+      'Migrasi 0013: Nama Saldo Deposit di POS, RBAC Mutasi Gudang -> Toko, dan Ketentuan Promo Umum vs Bersyarat.',
+    content: SQL_MIGRATION_0013_CONTENT,
+  },
+  {
+    id: '0012',
+    versionNum: 12,
+    filename: SQL_MIGRATION_0012_FILENAME,
+    description:
+      'Migrasi 0012: Audit lengkap Mutasi Barang Gudang -> Toko dan penegakan penjualan fisik dari Stok Toko.',
+    content: SQL_MIGRATION_0012_CONTENT,
+  },
+  {
+    id: '0011',
+    versionNum: 11,
+    filename: SQL_MIGRATION_0011_FILENAME,
+    description:
+      'Hotfix (0011): Memperbaiki error record v_customer pada transaksi Kasir POS Pelanggan UMUM.',
+    content: SQL_MIGRATION_0011_CONTENT,
+  },
+  {
+    id: '0010',
+    versionNum: 10,
+    filename: SQL_MIGRATION_0010_FILENAME,
+    description:
+      'Migrasi 0010: Jenis Produk custom bebas isi, penjualan Akun Deposit langsung di Kasir POS, serta Kode Diskon Promo.',
+    content: SQL_MIGRATION_0010_CONTENT,
+  },
+  {
+    id: '0009',
+    versionNum: 9,
+    filename: SQL_MIGRATION_0009_FILENAME,
+    description:
+      'Migrasi 0009: Kategori Produk Custom terpusat, Produk Saldo Digital terhubung ke Akun Deposit, serta nota campuran POS.',
+    content: SQL_MIGRATION_0009_CONTENT,
+  },
+  {
+    id: '0008',
+    versionNum: 8,
+    filename: SQL_MIGRATION_0008_FILENAME,
+    description:
+      'Migrasi V2 dasar (0008): Gudang/Toko, Mutasi Stok, Biaya Custom, Terima Piutang, Tukar Poin, Restore Backup JSON & Ceklist Hak Akses.',
+    content: SQL_MIGRATION_0008_CONTENT,
+  },
+];
+
+/**
+ * Mengembalikan hanya file migrasi SQL yang belum dijalankan di database.
+ * Setiap migrasi yang sudah dijalankan (termasuk 0008..0023 maupun versi berikutnya
+ * yang sudah terdeteksi aktif di Supabase) otomatis dihapus dari daftar agar tidak menumpuk.
+ */
+export function getPendingSqlMigrations(
+  executedMigrationIds: readonly string[]
+): SqlMigrationDescriptor[] {
+  const executedSet = new Set<string>([
+    ...BASELINE_EXECUTED_MIGRATION_IDS,
+    ...executedMigrationIds,
+  ]);
+  return SQL_MIGRATION_REGISTRY.filter((item) => !executedSet.has(item.id));
+}
+
 function triggerSqlDownload(filename: string, content: string): void {
   const blob = new Blob([content], { type: 'application/sql;charset=utf-8' });
   const url = URL.createObjectURL(blob);
@@ -82,6 +281,10 @@ function triggerSqlDownload(filename: string, content: string): void {
   a.click();
   document.body.removeChild(a);
   setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+export function downloadSqlMigration(filename: string, content: string): void {
+  triggerSqlDownload(filename, content);
 }
 
 export function downloadMigration0008Sql(): void {
@@ -146,4 +349,12 @@ export function downloadMigration0022Sql(): void {
 
 export function downloadMigration0023Sql(): void {
   triggerSqlDownload(SQL_MIGRATION_0023_FILENAME, SQL_MIGRATION_0023_CONTENT);
+}
+
+export function downloadMigration0024Sql(): void {
+  triggerSqlDownload(SQL_MIGRATION_0024_FILENAME, SQL_MIGRATION_0024_CONTENT);
+}
+
+export function downloadMigration0025Sql(): void {
+  triggerSqlDownload(SQL_MIGRATION_0025_FILENAME, SQL_MIGRATION_0025_CONTENT);
 }

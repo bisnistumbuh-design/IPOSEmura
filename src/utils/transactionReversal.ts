@@ -1,11 +1,16 @@
 import type {
+  AppUserRecord,
+  CartItem,
   CashAccount,
   CustomExpenseCategory,
+  CustomerDiscountRule,
   CustomerPaymentRecord,
   CustomerRecord,
   DepositAccount,
   DepositTopupRecord,
   DepositTransferRecord,
+  DiscountCodeRecord,
+  EmuraRole,
   ExpenseCategoryType,
   ExpenseRecord,
   JournalEntryRecord,
@@ -23,13 +28,22 @@ import type {
   StockTransferRecord,
   SupplierRecord,
 } from '../types/emura';
-import { getJakartaDateParts, roundCurrency } from './posCalculator';
+import {
+  calculateCartSummary,
+  calculateSplitPayment,
+  getJakartaDateParts,
+  resolveCustomerDiscount,
+  resolvePromoCodeDiscount,
+  roundCurrency,
+  type SplitPaymentResult,
+} from './posCalculator';
 import {
   buildApPaymentJournalLines,
   buildDepositTopupJournalLines,
   buildDepositTransferJournalLines,
   buildExpenseOrCapitalJournalLines,
   buildInternalTransferJournalLines,
+  buildPosSaleJournalLines,
   buildPurchaseJournalLines,
   calculatePurchaseSummary,
   computeWarrantyUntil,
@@ -38,7 +52,9 @@ import {
   resolveDepositBalanceName,
   resolveProductLifecycleType,
   resolveProductStocks,
+  validatePhysicalStoreStockAvailability,
 } from './purchaseAndAccounting';
+import { canEditSalesFromList } from './rbac';
 
 export function resolveSaleTransactionYmd(
   sale: Pick<SalesTransactionRecord, 'createdAt' | 'saleDate'>
@@ -2095,4 +2111,815 @@ export function updateDepositTopupRecord(params: {
     },
   };
 }
+
+// --- 7. EDIT LENGKAP TRANSAKSI PENJUALAN POS (ITEM, DISKON, KASIR, PELANGGAN, PEMBAYARAN & GL) ---
+
+export interface UpdatePosSaleLineInput {
+  productId?: string | null;
+  qty: number;
+  discountPerUnit?: number;
+  depositAccountId?: string | null;
+  isDirectDeposit?: boolean;
+  customItemName?: string;
+  customPurchasePrice?: number;
+  customSellingPrice?: number;
+}
+
+export interface UpdatePosSaleInput {
+  cashierId?: string;
+  saleDate?: string;
+  customerId?: string | null;
+  items?: UpdatePosSaleLineInput[];
+  isUnpaidMode?: boolean;
+  cashTendered?: number;
+  qrisAmount?: number;
+  transferAmount?: number;
+  qrisAccountId?: string | null;
+  transferAccountId?: string | null;
+  promoCode?: string | null;
+  rewardRedemptionId?: string | null;
+}
+
+export interface UpdatePosSaleResolvedLine {
+  product: ProductItem;
+  qty: number;
+  discountPerUnit: number;
+  depositAccountId: string | null;
+  depositAccountName?: string;
+  isDirectDeposit: boolean;
+  customItemName?: string;
+  customPurchasePrice?: number;
+  customSellingPrice?: number;
+}
+
+export interface UpdatePosSaleResultData {
+  updatedSale: SalesTransactionRecord;
+  salesTransactions: SalesTransactionRecord[];
+  salesRows: SalesSummaryRecord[];
+  products: ProductItem[];
+  depositAccounts: DepositAccount[];
+  cashAccounts: CashAccount[];
+  customers: CustomerRecord[];
+  rewardRedemptions: RewardRedemptionRecord[];
+  journalEntries: JournalEntryRecord[];
+  resolvedLines: UpdatePosSaleResolvedLine[];
+  paymentBreakdown: SplitPaymentResult;
+  baseDiscount: number;
+  promoDiscount: number;
+  voucherDiscount: number;
+  appliedPromoCode: string | null;
+  resolvedQrisAccountId: string | null;
+  resolvedTransferAccountId: string | null;
+  resolvedCashierId: string;
+  resolvedCustomerId: string | null;
+  resolvedSaleDate: string;
+}
+
+export function updatePosSaleRecord(params: {
+  saleId: string;
+  actorRole: EmuraRole;
+  actorName?: string;
+  input: UpdatePosSaleInput;
+  appUsers: AppUserRecord[];
+  salesTransactions: SalesTransactionRecord[];
+  salesRows: SalesSummaryRecord[];
+  products: ProductItem[];
+  depositAccounts: DepositAccount[];
+  cashAccounts: CashAccount[];
+  customers: CustomerRecord[];
+  discountRules: CustomerDiscountRule[];
+  discountCodes: DiscountCodeRecord[];
+  rewardRedemptions: RewardRedemptionRecord[];
+  journalEntries: JournalEntryRecord[];
+  todayYmd?: string;
+}): ReversalOutcome<UpdatePosSaleResultData> {
+  if (!canEditSalesFromList(params.actorRole)) {
+    return {
+      ok: false,
+      message:
+        'Akses ditolak: edit transaksi penjualan POS hanya diperbolehkan untuk level MASTER dan OWNER.',
+    };
+  }
+
+  const targetSale = params.salesTransactions.find(
+    (s) => s.id === params.saleId && s.paymentStatus !== 'VOID'
+  );
+  if (!targetSale) {
+    return {
+      ok: false,
+      message: 'Transaksi penjualan POS tidak ditemukan atau sudah dihapus.',
+    };
+  }
+
+  const todayYmd = params.todayYmd ?? getJakartaDateParts(new Date()).ymd;
+  const newSaleDate = (
+    params.input.saleDate ??
+    targetSale.saleDate ??
+    resolveSaleTransactionYmd(targetSale)
+  ).trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(newSaleDate)) {
+    return { ok: false, message: 'Format tanggal penjualan tidak valid (YYYY-MM-DD).' };
+  }
+  if (newSaleDate > todayYmd) {
+    return {
+      ok: false,
+      message: `Tanggal penjualan tidak boleh melebihi hari ini (${todayYmd}).`,
+    };
+  }
+
+  const requestedCashierId = (params.input.cashierId ?? targetSale.cashierId).trim();
+  const matchedCashier = params.appUsers.find((u) => u.id === requestedCashierId);
+  if (params.input.cashierId && !matchedCashier && requestedCashierId !== targetSale.cashierId) {
+    return { ok: false, message: 'Data kasir penjualan yang dipilih tidak ditemukan.' };
+  }
+  if (matchedCashier && matchedCashier.role === 'GUDANG') {
+    return {
+      ok: false,
+      message: 'Akun dengan peran GUDANG tidak dapat ditugaskan sebagai kasir penjualan POS.',
+    };
+  }
+  const resolvedCashierId = matchedCashier?.id ?? targetSale.cashierId;
+  const resolvedCashierName = matchedCashier?.fullName ?? targetSale.cashierName;
+  const resolvedCashierUsername = matchedCashier?.username ?? targetSale.cashierUsername;
+  const resolvedCashierRole = matchedCashier?.role ?? targetSale.cashierRole;
+
+  // 1. Rollback atomik nota lama untuk mendapatkan posisi stok, deposit, kas, piutang, poin, & voucher sebelum nota ini
+  const postRollback = rollbackPosSalesBatch({
+    saleIdsToDelete: [targetSale.id],
+    salesTransactions: params.salesTransactions,
+    salesRows: params.salesRows,
+    products: params.products,
+    depositAccounts: params.depositAccounts,
+    cashAccounts: params.cashAccounts,
+    customers: params.customers,
+    rewardRedemptions: params.rewardRedemptions,
+    journalEntries: params.journalEntries,
+  });
+
+  // 2. Bangun daftar item baru (dari input.items atau fallback ke item eksisting)
+  const rawItems: UpdatePosSaleLineInput[] =
+    params.input.items !== undefined
+      ? params.input.items
+      : targetSale.items.map((it) => {
+          const isDirect = it.sku === 'DEP-DIRECT' || !it.productId || it.productId === '__DIRECT_DEPOSIT__';
+          return isDirect
+            ? {
+                productId: null,
+                isDirectDeposit: true,
+                depositAccountId: it.depositAccountId ?? null,
+                customItemName: it.itemName,
+                customPurchasePrice: it.purchasePrice,
+                customSellingPrice: it.unitPrice,
+                qty: it.qty,
+                discountPerUnit: 0,
+              }
+            : {
+                productId: it.productId,
+                qty: it.qty,
+                discountPerUnit: 0,
+                depositAccountId: it.depositAccountId ?? null,
+                isDirectDeposit: false,
+                customSellingPrice: it.unitPrice,
+                customPurchasePrice: it.purchasePrice,
+              };
+        });
+
+  if (!rawItems || rawItems.length === 0) {
+    return {
+      ok: false,
+      message: 'Nota penjualan wajib memiliki minimal 1 item barang fisik atau saldo digital.',
+    };
+  }
+
+  const oldProductIdSet = new Set(
+    targetSale.items.map((it) => it.productId).filter((id): id is string => Boolean(id))
+  );
+  const oldDepositIdSet = new Set(
+    targetSale.items.map((it) => it.depositAccountId).filter((id): id is string => Boolean(id))
+  );
+  const activeDepositAccounts = postRollback.depositAccounts.filter(
+    (d) => d.isActive !== false || oldDepositIdSet.has(d.id)
+  );
+
+  const resolvedLines: UpdatePosSaleResolvedLine[] = [];
+  const depositModalNeededById = new Map<string, number>();
+
+  for (const line of rawItems) {
+    const qty = Math.round((Number(line.qty) || 0) * 1000) / 1000;
+    if (!Number.isFinite(qty) || qty <= 0) {
+      return { ok: false, message: 'Qty setiap item harus lebih dari 0.' };
+    }
+    const discountPerUnit = roundCurrency(Math.max(0, Number(line.discountPerUnit) || 0));
+
+    const isDirect =
+      Boolean(line.isDirectDeposit) ||
+      !line.productId ||
+      line.productId === '__DIRECT_DEPOSIT__';
+
+    if (isDirect) {
+      const depAcc = line.depositAccountId
+        ? activeDepositAccounts.find((d) => d.id === line.depositAccountId)
+        : undefined;
+      if (!depAcc) {
+        return {
+          ok: false,
+          message: 'Pilih Akun Deposit aktif untuk item penjualan saldo deposit langsung.',
+        };
+      }
+      const modal = roundCurrency(Math.max(0, Number(line.customPurchasePrice ?? 0)));
+      const jual = roundCurrency(Math.max(0, Number(line.customSellingPrice ?? 0)));
+      if (modal <= 0 && jual <= 0) {
+        return {
+          ok: false,
+          message: 'Harga Modal dan Harga Jual penjualan saldo deposit tidak boleh keduanya Rp0.',
+        };
+      }
+      const depDisplayName = resolveDepositBalanceName(depAcc);
+      const itemLabel = line.customItemName?.trim() || `Penjualan Saldo ${depDisplayName}`;
+      const syntheticProduct: ProductItem = {
+        id: '__DIRECT_DEPOSIT__',
+        sku: 'DEP-DIRECT',
+        barcode: '',
+        name: itemLabel,
+        jenisProduk: 'Penjualan Deposit',
+        productType: 'SALDO_DIGITAL',
+        categoryCode: 'SLD',
+        categoryName: 'Saldo Digital',
+        depositAccountId: depAcc.id,
+        depositAccountName: depDisplayName,
+        brandName: depAcc.provider,
+        unitName: 'TRX',
+        supplierName: depAcc.provider,
+        purchasePrice: modal,
+        sellingPrice: jual,
+        stockQty: 0,
+        stockGudang: 0,
+        stockToko: 0,
+        minimumStock: 0,
+        rackLocation: 'DEPOSIT',
+        soldQty: 0,
+        soldRevenue: 0,
+        isActive: true,
+      };
+      const lineModal = roundCurrency(modal * qty);
+      depositModalNeededById.set(
+        depAcc.id,
+        roundCurrency((depositModalNeededById.get(depAcc.id) ?? 0) + lineModal)
+      );
+      resolvedLines.push({
+        product: syntheticProduct,
+        qty,
+        discountPerUnit,
+        depositAccountId: depAcc.id,
+        depositAccountName: depDisplayName,
+        isDirectDeposit: true,
+        customItemName: itemLabel,
+        customPurchasePrice: modal,
+        customSellingPrice: jual,
+      });
+      continue;
+    }
+
+    const baseProduct = postRollback.products.find(
+      (p) => p.id === line.productId && (p.isActive || oldProductIdSet.has(p.id))
+    );
+    if (!baseProduct) {
+      return {
+        ok: false,
+        message: 'Salah satu produk yang dipilih tidak ditemukan atau nonaktif di Master Data.',
+      };
+    }
+
+    const effectiveSellingPrice =
+      line.customSellingPrice !== undefined && Number.isFinite(Number(line.customSellingPrice))
+        ? roundCurrency(Math.max(0, Number(line.customSellingPrice)))
+        : baseProduct.sellingPrice;
+    const effectivePurchasePrice =
+      line.customPurchasePrice !== undefined && Number.isFinite(Number(line.customPurchasePrice))
+        ? roundCurrency(Math.max(0, Number(line.customPurchasePrice)))
+        : baseProduct.purchasePrice;
+
+    const product: ProductItem =
+      effectiveSellingPrice !== baseProduct.sellingPrice ||
+      effectivePurchasePrice !== baseProduct.purchasePrice
+        ? {
+            ...baseProduct,
+            sellingPrice: effectiveSellingPrice,
+            purchasePrice: effectivePurchasePrice,
+          }
+        : baseProduct;
+
+    if (product.productType === 'FISIK') {
+      resolvedLines.push({
+        product,
+        qty,
+        discountPerUnit,
+        depositAccountId: null,
+        isDirectDeposit: false,
+        customSellingPrice: effectiveSellingPrice,
+        customPurchasePrice: effectivePurchasePrice,
+      });
+    } else {
+      const preferredDepId =
+        line.depositAccountId ?? product.depositAccountId ?? activeDepositAccounts[0]?.id ?? null;
+      const depAcc = preferredDepId
+        ? activeDepositAccounts.find((d) => d.id === preferredDepId)
+        : undefined;
+      if (!depAcc) {
+        return {
+          ok: false,
+          message: `Produk Saldo Digital "${product.name}" membutuhkan Akun Deposit aktif.`,
+        };
+      }
+      const lineModal = roundCurrency(product.purchasePrice * qty);
+      depositModalNeededById.set(
+        depAcc.id,
+        roundCurrency((depositModalNeededById.get(depAcc.id) ?? 0) + lineModal)
+      );
+      resolvedLines.push({
+        product,
+        qty,
+        discountPerUnit,
+        depositAccountId: depAcc.id,
+        depositAccountName: resolveDepositBalanceName(depAcc),
+        isDirectDeposit: false,
+        customSellingPrice: effectiveSellingPrice,
+        customPurchasePrice: effectivePurchasePrice,
+      });
+    }
+  }
+
+  // 3. Validasi stok toko agregat terhadap posisi post-rollback (sudah termasuk stok nota lama)
+  const physicalValidation = validatePhysicalStoreStockAvailability(
+    resolvedLines.map((l) => ({
+      product: l.product,
+      qty: l.qty,
+      isDirectDeposit: l.isDirectDeposit,
+    })),
+    postRollback.products
+  );
+  if (!physicalValidation.ok) {
+    return { ok: false, message: physicalValidation.message };
+  }
+
+  // 4. Validasi kecukupan saldo deposit digital terhadap posisi post-rollback
+  for (const [depId, neededModal] of depositModalNeededById.entries()) {
+    const depAcc = activeDepositAccounts.find((d) => d.id === depId);
+    if (!depAcc) {
+      return { ok: false, message: 'Akun Deposit sumber tidak ditemukan atau nonaktif.' };
+    }
+    if (depAcc.balance + 0.01 < neededModal) {
+      return {
+        ok: false,
+        message: `Saldo Deposit "${resolveDepositBalanceName(
+          depAcc
+        )}" tidak mencukupi (tersedia Rp${depAcc.balance.toLocaleString(
+          'id-ID'
+        )}, dibutuhkan Harga Modal Rp${neededModal.toLocaleString('id-ID')}).`,
+      };
+    }
+  }
+
+  // 5. Validasi Pelanggan, Mode Piutang, Voucher Reward & Kode Promo
+  const resolvedCustomerId =
+    params.input.customerId !== undefined ? params.input.customerId : targetSale.customerId;
+  const customer = resolvedCustomerId
+    ? postRollback.customers.find((c) => c.id === resolvedCustomerId)
+    : undefined;
+  if (resolvedCustomerId && !customer) {
+    return { ok: false, message: 'Data pelanggan yang dipilih tidak ditemukan.' };
+  }
+
+  const isUnpaidMode =
+    params.input.isUnpaidMode !== undefined
+      ? Boolean(params.input.isUnpaidMode)
+      : targetSale.paymentStatus === 'BELUM_DIBAYAR';
+
+  if (isUnpaidMode && (!customer || customer.code === 'UMUM')) {
+    return {
+      ok: false,
+      message:
+        'Transaksi Belum Dibayar (Piutang) wajib memilih pelanggan terdaftar selain UMUM.',
+    };
+  }
+
+  const resolvedRewardId =
+    params.input.rewardRedemptionId !== undefined
+      ? params.input.rewardRedemptionId
+      : targetSale.rewardRedemptionId ?? null;
+  const rewardVoucher = resolvedRewardId
+    ? postRollback.rewardRedemptions.find(
+        (r) =>
+          r.id === resolvedRewardId &&
+          !r.isUsed &&
+          r.rewardType === 'DISKON_TAGIHAN' &&
+          (!customer || r.customerId === customer.id)
+      )
+    : undefined;
+  if (resolvedRewardId && !rewardVoucher) {
+    return {
+      ok: false,
+      message:
+        'Voucher poin reward tidak valid, sudah digunakan, atau bukan milik pelanggan dipilih.',
+    };
+  }
+
+  const rawPromoInput =
+    params.input.promoCode !== undefined
+      ? (params.input.promoCode ?? '').trim()
+      : (targetSale.promoCode ?? '').trim();
+  const promoReferenceDate = new Date(`${newSaleDate}T12:00:00+07:00`);
+  const promoEval = resolvePromoCodeDiscount({
+    codeInput: rawPromoInput,
+    promoCodes: params.discountCodes,
+    items: resolvedLines as CartItem[],
+    customer,
+    referenceDate: promoReferenceDate,
+  });
+  if (rawPromoInput && !promoEval.valid) {
+    return {
+      ok: false,
+      message: promoEval.reason || `Kode diskon "${rawPromoInput}" tidak dapat digunakan.`,
+    };
+  }
+
+  const cartSummary = calculateCartSummary(resolvedLines as CartItem[]);
+  const customerDisc = resolveCustomerDiscount({
+    customer,
+    rules: params.discountRules,
+    subtotalAfterItemDiscount: cartSummary.grandTotal,
+  });
+  const subtotalAfterLevel = Math.max(0, cartSummary.grandTotal - customerDisc.totalCustomerDiscount);
+  const promoDiscount = promoEval.valid
+    ? roundCurrency(Math.min(promoEval.discountAmount, subtotalAfterLevel))
+    : 0;
+  const subtotalAfterPromo = Math.max(0, subtotalAfterLevel - promoDiscount);
+  const voucherDiscount = rewardVoucher
+    ? roundCurrency(Math.min(rewardVoucher.discountAmount, subtotalAfterPromo))
+    : 0;
+  const netGrandTotal = roundCurrency(Math.max(0, subtotalAfterPromo - voucherDiscount));
+  const baseDiscount = roundCurrency(cartSummary.discountTotal + customerDisc.totalCustomerDiscount);
+  const totalDiscount = roundCurrency(baseDiscount + promoDiscount + voucherDiscount);
+  const cogsTotal = roundCurrency(
+    resolvedLines.reduce((sum, l) => sum + l.product.purchasePrice * l.qty, 0)
+  );
+
+  // 6. Validasi Pembayaran & Rekening Tujuan KAS
+  const fallbackCashTendered =
+    targetSale.cashAllocated > 0
+      ? roundCurrency(targetSale.cashAllocated + (Number(targetSale.changeDue) || 0))
+      : 0;
+  const cashTendered = Math.max(
+    0,
+    params.input.cashTendered !== undefined ? params.input.cashTendered : fallbackCashTendered
+  );
+  const qrisAmount = Math.max(
+    0,
+    params.input.qrisAmount !== undefined ? params.input.qrisAmount : targetSale.qrisAllocated
+  );
+  const transferAmount = Math.max(
+    0,
+    params.input.transferAmount !== undefined
+      ? params.input.transferAmount
+      : targetSale.transferAllocated
+  );
+
+  const paymentBreakdown = calculateSplitPayment({
+    grandTotal: netGrandTotal,
+    cashTendered,
+    qrisAmount,
+    transferAmount,
+    isUnpaidMode,
+  });
+
+  if (!isUnpaidMode && paymentBreakdown.shortfallAmount > 0) {
+    return {
+      ok: false,
+      message: `Nominal pembayaran masih kurang sebesar Rp${paymentBreakdown.shortfallAmount.toLocaleString(
+        'id-ID'
+      )}.`,
+    };
+  }
+
+  const tunaiAccount =
+    paymentBreakdown.cashAllocated > 0
+      ? resolvePosTargetCashAccount(postRollback.cashAccounts, 'TUNAI', targetSale.cashAccountId)
+      : undefined;
+  if (paymentBreakdown.cashAllocated > 0 && !tunaiAccount) {
+    return {
+      ok: false,
+      message: 'Rekening KAS Tunai belum tersedia di Master KAS.',
+    };
+  }
+
+  const requestedQrisAccountId =
+    params.input.qrisAccountId !== undefined ? params.input.qrisAccountId : targetSale.qrisAccountId;
+  const qrisAccount =
+    paymentBreakdown.qrisAllocated > 0 || requestedQrisAccountId
+      ? resolvePosTargetCashAccount(
+          postRollback.cashAccounts,
+          'QRIS',
+          requestedQrisAccountId,
+          targetSale.qrisAccountName
+        )
+      : undefined;
+  if (paymentBreakdown.qrisAllocated > 0 && !qrisAccount) {
+    return {
+      ok: false,
+      message: 'Tujuan rekening QRIS belum tersedia di Master KAS.',
+    };
+  }
+
+  const requestedTransferAccountId =
+    params.input.transferAccountId !== undefined
+      ? params.input.transferAccountId
+      : targetSale.transferAccountId;
+  const transferAccount =
+    paymentBreakdown.transferAllocated > 0 || requestedTransferAccountId
+      ? resolvePosTargetCashAccount(
+          postRollback.cashAccounts,
+          'TRANSFER',
+          requestedTransferAccountId,
+          targetSale.transferAccountName
+        )
+      : undefined;
+  if (paymentBreakdown.transferAllocated > 0 && !transferAccount) {
+    return {
+      ok: false,
+      message: 'Rekening tujuan Transfer Bank / E-Wallet belum tersedia di Master KAS.',
+    };
+  }
+
+  // 7. Re-apply: snapshot item + deposit opening/closing, produk, deposit, kas, pelanggan, voucher, & GL
+  const runningDepBalance = new Map<string, number>(
+    postRollback.depositAccounts.map((d) => [d.id, d.balance])
+  );
+  const saleItems: SaleLineItemRecord[] = resolvedLines.map((l, idx) => {
+    const netUnit = Math.max(0, l.product.sellingPrice - l.discountPerUnit);
+    const lineTotal = roundCurrency(netUnit * l.qty);
+    const lineModal = roundCurrency(l.product.purchasePrice * l.qty);
+    let depositOpeningBalance: number | undefined;
+    let depositClosingBalance: number | undefined;
+
+    if (l.product.productType === 'SALDO_DIGITAL' && l.depositAccountId) {
+      depositOpeningBalance = runningDepBalance.get(l.depositAccountId) ?? 0;
+      depositClosingBalance = roundCurrency(depositOpeningBalance - lineModal);
+      runningDepBalance.set(l.depositAccountId, depositClosingBalance);
+    }
+
+    return {
+      id: `${targetSale.id}-item-ed-${idx + 1}`,
+      productId: l.isDirectDeposit ? null : l.product.id,
+      sku: l.product.sku,
+      itemName: l.product.name,
+      jenisProduk: l.product.jenisProduk?.trim() || l.product.categoryName,
+      productType: l.product.productType,
+      depositAccountId: l.depositAccountId,
+      depositAccountName: l.depositAccountName,
+      depositOpeningBalance,
+      depositClosingBalance,
+      qty: l.qty,
+      unitPrice: netUnit,
+      purchasePrice: l.product.purchasePrice,
+      lineTotal,
+      profitAmount: roundCurrency(lineTotal - lineModal),
+    };
+  });
+
+  const resolvedQrisAccountId =
+    paymentBreakdown.qrisAllocated > 0 ? qrisAccount?.id ?? null : null;
+  const resolvedTransferAccountId =
+    paymentBreakdown.transferAllocated > 0 ? transferAccount?.id ?? null : null;
+
+  const updatedSale: SalesTransactionRecord = {
+    ...targetSale,
+    saleDate: newSaleDate,
+    cashierId: resolvedCashierId,
+    cashierName: resolvedCashierName,
+    cashierUsername: resolvedCashierUsername,
+    cashierRole: resolvedCashierRole,
+    customerId: customer?.id ?? null,
+    customerCode: customer?.code ?? 'UMUM',
+    customerName: customer?.name ?? 'UMUM / CASH',
+    customerLevel: customer?.level ?? 'BARU',
+    paymentStatus: isUnpaidMode ? 'BELUM_DIBAYAR' : 'LUNAS',
+    subtotal: cartSummary.subtotal,
+    discountTotal: totalDiscount,
+    promoCode: promoEval.promo?.code ?? null,
+    promoDiscountAmount: promoDiscount > 0 ? promoDiscount : undefined,
+    grandTotal: netGrandTotal,
+    cogsTotal,
+    cashAllocated: paymentBreakdown.cashAllocated,
+    qrisAllocated: paymentBreakdown.qrisAllocated,
+    transferAllocated: paymentBreakdown.transferAllocated,
+    receivableAmount: paymentBreakdown.receivableAmount,
+    changeDue: paymentBreakdown.changeDue,
+    cashAccountId: paymentBreakdown.cashAllocated > 0 ? tunaiAccount?.id ?? null : null,
+    qrisAccountId: resolvedQrisAccountId,
+    qrisAccountName: paymentBreakdown.qrisAllocated > 0 ? qrisAccount?.name ?? '' : '',
+    transferAccountId: resolvedTransferAccountId,
+    transferAccountName: paymentBreakdown.transferAllocated > 0 ? transferAccount?.name ?? '' : '',
+    rewardRedemptionId: rewardVoucher?.id ?? null,
+    rewardDiscountAmount: voucherDiscount,
+    items: saleItems,
+  };
+
+  const nextSalesTransactions = params.salesTransactions.map((s) =>
+    s.id === targetSale.id ? updatedSale : s
+  );
+
+  const digitalAmount = roundCurrency(
+    saleItems
+      .filter((i) => i.productType === 'SALDO_DIGITAL')
+      .reduce((s, i) => s + i.lineTotal, 0)
+  );
+  const physicalAmount = roundCurrency(
+    saleItems
+      .filter((i) => i.productType === 'FISIK')
+      .reduce((s, i) => s + i.lineTotal, 0)
+  );
+
+  const updatedSalesRow: SalesSummaryRecord = {
+    id: targetSale.id,
+    createdAt: targetSale.createdAt,
+    saleDate: updatedSale.saleDate,
+    grandTotal: netGrandTotal,
+    cogsTotal,
+    hasDigitalItem: saleItems.some((i) => i.productType === 'SALDO_DIGITAL'),
+    digitalAmount,
+    physicalAmount,
+    cashierId: resolvedCashierId,
+    cashierName: resolvedCashierName,
+  };
+
+  const hasSalesRow = params.salesRows.some((r) => r.id === targetSale.id);
+  const nextSalesRows = hasSalesRow
+    ? params.salesRows.map((r) => (r.id === targetSale.id ? updatedSalesRow : r))
+    : [updatedSalesRow, ...postRollback.salesRows];
+
+  const nextProducts = postRollback.products.map((p) => {
+    const matchedSoldLines = saleItems.filter((i) => i.productId === p.id);
+    if (matchedSoldLines.length === 0) return p;
+    const totalSoldQty = Math.round(
+      matchedSoldLines.reduce((s, i) => s + i.qty, 0) * 1000
+    ) / 1000;
+    const totalSoldRev = roundCurrency(
+      matchedSoldLines.reduce((s, i) => s + i.lineTotal, 0)
+    );
+    if (p.productType !== 'FISIK') {
+      return {
+        ...p,
+        soldQty: Math.round((p.soldQty + totalSoldQty) * 1000) / 1000,
+        soldRevenue: roundCurrency(p.soldRevenue + totalSoldRev),
+      };
+    }
+    const stocks = resolveProductStocks(p);
+    const nextToko = Math.max(0, Math.round((stocks.stockToko - totalSoldQty) * 1000) / 1000);
+    const nextTotal = Math.round((stocks.stockGudang + nextToko) * 1000) / 1000;
+    return {
+      ...p,
+      stockGudang: stocks.stockGudang,
+      stockToko: nextToko,
+      stockQty: nextTotal,
+      soldQty: Math.round((p.soldQty + totalSoldQty) * 1000) / 1000,
+      soldRevenue: roundCurrency(p.soldRevenue + totalSoldRev),
+    };
+  });
+
+  const nextDepositAccounts =
+    depositModalNeededById.size > 0
+      ? postRollback.depositAccounts.map((d) => {
+          const modalUsed = depositModalNeededById.get(d.id) ?? 0;
+          return modalUsed > 0
+            ? { ...d, balance: roundCurrency(Math.max(0, d.balance - modalUsed)) }
+            : d;
+        })
+      : postRollback.depositAccounts;
+
+  const nextRewardRedemptions = rewardVoucher
+    ? postRollback.rewardRedemptions.map((r) =>
+        r.id === rewardVoucher.id ? { ...r, isUsed: true } : r
+      )
+    : postRollback.rewardRedemptions;
+
+  const nextCashAccounts = postRollback.cashAccounts.map((acc) => {
+    let delta = 0;
+    if (tunaiAccount && acc.id === tunaiAccount.id) {
+      delta += paymentBreakdown.cashAllocated;
+    }
+    if (qrisAccount && acc.id === qrisAccount.id) {
+      delta += paymentBreakdown.qrisAllocated;
+    }
+    if (transferAccount && acc.id === transferAccount.id) {
+      delta += paymentBreakdown.transferAllocated;
+    }
+    return delta > 0 ? { ...acc, balance: roundCurrency(acc.balance + delta) } : acc;
+  });
+
+  const paidNow = roundCurrency(
+    paymentBreakdown.cashAllocated +
+      paymentBreakdown.qrisAllocated +
+      paymentBreakdown.transferAllocated
+  );
+  const nextCustomers = customer
+    ? postRollback.customers.map((c) =>
+        c.id === customer.id
+          ? {
+              ...c,
+              invoiceCount: c.invoiceCount + 1,
+              totalBilled: roundCurrency(c.totalBilled + netGrandTotal),
+              totalPaid: roundCurrency(c.totalPaid + paidNow),
+              receivableBalance: roundCurrency(
+                c.receivableBalance + paymentBreakdown.receivableAmount
+              ),
+              pointsBalance: c.pointsBalance + Math.floor(paidNow / 10_000),
+            }
+          : c
+      )
+    : postRollback.customers;
+
+  const physicalCogs = roundCurrency(
+    saleItems
+      .filter((i) => i.productType === 'FISIK')
+      .reduce((s, i) => s + i.purchasePrice * i.qty, 0)
+  );
+  const digitalCogs = roundCurrency(
+    saleItems
+      .filter((i) => i.productType === 'SALDO_DIGITAL')
+      .reduce((s, i) => s + i.purchasePrice * i.qty, 0)
+  );
+  const usedDepositNames = Array.from(
+    new Set(
+      saleItems
+        .filter((i) => i.productType === 'SALDO_DIGITAL' && i.depositAccountName)
+        .map((i) => i.depositAccountName!)
+    )
+  ).join(', ');
+  const journalBuilt = buildPosSaleJournalLines({
+    idPrefix: `${targetSale.id}-ed`,
+    cashAllocated: paymentBreakdown.cashAllocated,
+    qrisAllocated: paymentBreakdown.qrisAllocated,
+    transferAllocated: paymentBreakdown.transferAllocated,
+    receivableAmount: paymentBreakdown.receivableAmount,
+    qrisAccount: qrisAccount ?? null,
+    transferAccount: transferAccount ?? null,
+    grandTotal: netGrandTotal,
+    physicalCogs,
+    digitalCogs,
+    digitalDepositLabel: usedDepositNames || undefined,
+  });
+
+  const existingJournal = params.journalEntries.find(
+    (j) => j.referenceType === 'POS_SALE' && j.referenceId === targetSale.id
+  );
+  const newJournalEntry: JournalEntryRecord = {
+    id: existingJournal?.id ?? `je-sale-${targetSale.id}`,
+    entryDate: newSaleDate,
+    referenceType: 'POS_SALE',
+    referenceId: targetSale.id,
+    referenceNumber: targetSale.invoiceNumber,
+    description: `Penjualan POS ${targetSale.invoiceNumber} (${updatedSale.paymentStatus})${
+      promoEval.promo ? ` [Promo ${promoEval.promo.code}]` : ''
+    }`,
+    totalDebit: journalBuilt.totalDebit,
+    totalCredit: journalBuilt.totalCredit,
+    lines: journalBuilt.lines,
+    createdBy: params.actorName || existingJournal?.createdBy || resolvedCashierName,
+    createdAt: existingJournal?.createdAt ?? targetSale.createdAt,
+  };
+
+  const nextJournalEntries = existingJournal
+    ? params.journalEntries.map((j) =>
+        j.referenceType === 'POS_SALE' && j.referenceId === targetSale.id ? newJournalEntry : j
+      )
+    : [newJournalEntry, ...postRollback.journalEntries];
+
+  return {
+    ok: true,
+    message: `Nota ${targetSale.invoiceNumber} berhasil diperbarui & seluruh stok, saldo deposit, rekening KAS, piutang, poin, serta GL disinkronkan.`,
+    data: {
+      updatedSale,
+      salesTransactions: nextSalesTransactions,
+      salesRows: nextSalesRows,
+      products: nextProducts,
+      depositAccounts: nextDepositAccounts,
+      cashAccounts: nextCashAccounts,
+      customers: nextCustomers,
+      rewardRedemptions: nextRewardRedemptions,
+      journalEntries: nextJournalEntries,
+      resolvedLines,
+      paymentBreakdown,
+      baseDiscount,
+      promoDiscount,
+      voucherDiscount,
+      appliedPromoCode: promoEval.promo?.code ?? null,
+      resolvedQrisAccountId,
+      resolvedTransferAccountId,
+      resolvedCashierId,
+      resolvedCustomerId: customer?.id ?? null,
+      resolvedSaleDate: newSaleDate,
+    },
+  };
+}
+
 

@@ -2,10 +2,12 @@ import React, { useEffect, useState } from 'react';
 import {
   AlertTriangle,
   Check,
+  CheckCircle2,
   Copy,
   DatabaseBackup,
   Download,
   FileCode2,
+  RefreshCw,
   RotateCcw,
   Trash2,
   Upload,
@@ -16,54 +18,8 @@ import { AccessChecklistSection } from '../components/settings/AccessChecklistSe
 import { useAuth } from '../context/AuthContext';
 import { useEmuraData } from '../context/EmuraDataContext';
 import {
-  downloadMigration0008Sql,
-  downloadMigration0009Sql,
-  downloadMigration0010Sql,
-  downloadMigration0011Sql,
-  downloadMigration0012Sql,
-  downloadMigration0013Sql,
-  downloadMigration0014Sql,
-  downloadMigration0015Sql,
-  downloadMigration0016Sql,
-  downloadMigration0017Sql,
-  downloadMigration0018Sql,
-  downloadMigration0019Sql,
-  downloadMigration0020Sql,
-  downloadMigration0021Sql,
-  downloadMigration0022Sql,
-  downloadMigration0023Sql,
-  SQL_MIGRATION_0008_CONTENT,
-  SQL_MIGRATION_0008_FILENAME,
-  SQL_MIGRATION_0009_CONTENT,
-  SQL_MIGRATION_0009_FILENAME,
-  SQL_MIGRATION_0010_CONTENT,
-  SQL_MIGRATION_0010_FILENAME,
-  SQL_MIGRATION_0011_CONTENT,
-  SQL_MIGRATION_0011_FILENAME,
-  SQL_MIGRATION_0012_CONTENT,
-  SQL_MIGRATION_0012_FILENAME,
-  SQL_MIGRATION_0013_CONTENT,
-  SQL_MIGRATION_0013_FILENAME,
-  SQL_MIGRATION_0014_CONTENT,
-  SQL_MIGRATION_0014_FILENAME,
-  SQL_MIGRATION_0015_CONTENT,
-  SQL_MIGRATION_0015_FILENAME,
-  SQL_MIGRATION_0016_CONTENT,
-  SQL_MIGRATION_0016_FILENAME,
-  SQL_MIGRATION_0017_CONTENT,
-  SQL_MIGRATION_0017_FILENAME,
-  SQL_MIGRATION_0018_CONTENT,
-  SQL_MIGRATION_0018_FILENAME,
-  SQL_MIGRATION_0019_CONTENT,
-  SQL_MIGRATION_0019_FILENAME,
-  SQL_MIGRATION_0020_CONTENT,
-  SQL_MIGRATION_0020_FILENAME,
-  SQL_MIGRATION_0021_CONTENT,
-  SQL_MIGRATION_0021_FILENAME,
-  SQL_MIGRATION_0022_CONTENT,
-  SQL_MIGRATION_0022_FILENAME,
-  SQL_MIGRATION_0023_CONTENT,
-  SQL_MIGRATION_0023_FILENAME,
+  downloadSqlMigration,
+  getPendingSqlMigrations,
 } from '../data/sqlMigrations';
 import type { EmuraBackupPayload, EmuraRole, ModuleId } from '../types/emura';
 import { downloadBackupJsonFile, parseAndValidateBackupJson } from '../utils/backupSerializer';
@@ -96,7 +52,11 @@ export function PengaturanPage({ initialTab = 'akses' }: { initialTab?: Pengatur
   const { user, isDemoMode } = useAuth();
   const {
     auditLogs,
+    schemaVersion,
+    executedMigrationIds,
+    isLoading,
     isResetV2Ready,
+    refreshAll,
     canAccessModule,
     exportFullBackup,
     restoreFullBackupJson,
@@ -129,26 +89,29 @@ export function PengaturanPage({ initialTab = 'akses' }: { initialTab?: Pengatur
   const [zeroConfirmInput, setZeroConfirmInput] = useState('');
   const [resetting, setResetting] = useState(false);
 
-  // SQL Copy feedback
-  const [selectedMigration, setSelectedMigration] = useState<
-    | '0023'
-    | '0022'
-    | '0021'
-    | '0020'
-    | '0019'
-    | '0018'
-    | '0017'
-    | '0016'
-    | '0015'
-    | '0014'
-    | '0013'
-    | '0012'
-    | '0011'
-    | '0010'
-    | '0009'
-    | '0008'
-  >('0023');
+  // SQL Copy & auto-filtered pending migrations state
+  const pendingMigrations = getPendingSqlMigrations(executedMigrationIds);
+  const [selectedMigration, setSelectedMigration] = useState<string>(
+    () => pendingMigrations[0]?.id ?? ''
+  );
   const [sqlCopied, setSqlCopied] = useState(false);
+  const [checkingSqlStatus, setCheckingSqlStatus] = useState(false);
+
+  useEffect(() => {
+    if (pendingMigrations.length === 0) {
+      if (selectedMigration !== '') setSelectedMigration('');
+      return;
+    }
+    if (!pendingMigrations.some((m) => m.id === selectedMigration)) {
+      setSelectedMigration(pendingMigrations[0].id);
+    }
+  }, [pendingMigrations, selectedMigration]);
+
+  useEffect(() => {
+    if (tab === 'sql' && !isDemoMode) {
+      void refreshAll();
+    }
+  }, [tab, isDemoMode, refreshAll]);
 
   if (!user || !canAccessModule('pengaturan')) {
     return (
@@ -240,91 +203,25 @@ export function PengaturanPage({ initialTab = 'akses' }: { initialTab?: Pengatur
     if (res.ok) setZeroConfirmInput('');
   };
 
-  const activeSqlFilename =
-    selectedMigration === '0023'
-      ? SQL_MIGRATION_0023_FILENAME
-      : selectedMigration === '0022'
-      ? SQL_MIGRATION_0022_FILENAME
-      : selectedMigration === '0021'
-      ? SQL_MIGRATION_0021_FILENAME
-      : selectedMigration === '0020'
-      ? SQL_MIGRATION_0020_FILENAME
-      : selectedMigration === '0019'
-      ? SQL_MIGRATION_0019_FILENAME
-      : selectedMigration === '0018'
-      ? SQL_MIGRATION_0018_FILENAME
-      : selectedMigration === '0017'
-      ? SQL_MIGRATION_0017_FILENAME
-      : selectedMigration === '0016'
-      ? SQL_MIGRATION_0016_FILENAME
-      : selectedMigration === '0015'
-      ? SQL_MIGRATION_0015_FILENAME
-      : selectedMigration === '0014'
-      ? SQL_MIGRATION_0014_FILENAME
-      : selectedMigration === '0013'
-      ? SQL_MIGRATION_0013_FILENAME
-      : selectedMigration === '0012'
-      ? SQL_MIGRATION_0012_FILENAME
-      : selectedMigration === '0011'
-      ? SQL_MIGRATION_0011_FILENAME
-      : selectedMigration === '0010'
-      ? SQL_MIGRATION_0010_FILENAME
-      : selectedMigration === '0009'
-      ? SQL_MIGRATION_0009_FILENAME
-      : SQL_MIGRATION_0008_FILENAME;
-  const activeSqlContent =
-    selectedMigration === '0023'
-      ? SQL_MIGRATION_0023_CONTENT
-      : selectedMigration === '0022'
-      ? SQL_MIGRATION_0022_CONTENT
-      : selectedMigration === '0021'
-      ? SQL_MIGRATION_0021_CONTENT
-      : selectedMigration === '0020'
-      ? SQL_MIGRATION_0020_CONTENT
-      : selectedMigration === '0019'
-      ? SQL_MIGRATION_0019_CONTENT
-      : selectedMigration === '0018'
-      ? SQL_MIGRATION_0018_CONTENT
-      : selectedMigration === '0017'
-      ? SQL_MIGRATION_0017_CONTENT
-      : selectedMigration === '0016'
-      ? SQL_MIGRATION_0016_CONTENT
-      : selectedMigration === '0015'
-      ? SQL_MIGRATION_0015_CONTENT
-      : selectedMigration === '0014'
-      ? SQL_MIGRATION_0014_CONTENT
-      : selectedMigration === '0013'
-      ? SQL_MIGRATION_0013_CONTENT
-      : selectedMigration === '0012'
-      ? SQL_MIGRATION_0012_CONTENT
-      : selectedMigration === '0011'
-      ? SQL_MIGRATION_0011_CONTENT
-      : selectedMigration === '0010'
-      ? SQL_MIGRATION_0010_CONTENT
-      : selectedMigration === '0009'
-      ? SQL_MIGRATION_0009_CONTENT
-      : SQL_MIGRATION_0008_CONTENT;
+  const activeMigration =
+    pendingMigrations.find((m) => m.id === selectedMigration) ?? pendingMigrations[0] ?? null;
+  const activeSqlFilename = activeMigration?.filename ?? '';
+  const activeSqlContent = activeMigration?.content ?? '';
 
   const handleDownloadActiveSql = () => {
-    if (selectedMigration === '0023') downloadMigration0023Sql();
-    else if (selectedMigration === '0022') downloadMigration0022Sql();
-    else if (selectedMigration === '0021') downloadMigration0021Sql();
-    else if (selectedMigration === '0020') downloadMigration0020Sql();
-    else if (selectedMigration === '0019') downloadMigration0019Sql();
-    else if (selectedMigration === '0018') downloadMigration0018Sql();
-    else if (selectedMigration === '0017') downloadMigration0017Sql();
-    else if (selectedMigration === '0016') downloadMigration0016Sql();
-    else if (selectedMigration === '0015') downloadMigration0015Sql();
-    else if (selectedMigration === '0014') downloadMigration0014Sql();
-    else if (selectedMigration === '0013') downloadMigration0013Sql();
-    else if (selectedMigration === '0012') downloadMigration0012Sql();
-    else if (selectedMigration === '0011') downloadMigration0011Sql();
-    else if (selectedMigration === '0010') downloadMigration0010Sql();
-    else if (selectedMigration === '0009') downloadMigration0009Sql();
-    else downloadMigration0008Sql();
+    if (!activeMigration) return;
+    downloadSqlMigration(activeMigration.filename, activeMigration.content);
+  };
+
+  const handleCheckSqlStatus = async () => {
+    setCheckingSqlStatus(true);
+    setFeedback(null);
+    await refreshAll();
+    setCheckingSqlStatus(false);
   };
 
   const handleCopySql = async () => {
+    if (!activeSqlContent) return;
     try {
       await navigator.clipboard.writeText(activeSqlContent);
       setSqlCopied(true);
@@ -350,7 +247,7 @@ export function PengaturanPage({ initialTab = 'akses' }: { initialTab?: Pengatur
             Pengaturan, Hak Akses &amp; Backup Data
           </h1>
           <p className="mt-1 text-sm text-slate-600">
-            Atur ceklist hak akses per akun, backup/restore file JSON lokal (hemat storage Supabase), reset data, dan unduh migrasi SQL terbaru (0023).
+            Atur ceklist hak akses per akun, backup/restore file JSON lokal (hemat storage Supabase), reset data, dan jalankan migrasi SQL tertunda.
           </p>
         </div>
 
@@ -506,12 +403,11 @@ export function PengaturanPage({ initialTab = 'akses' }: { initialTab?: Pengatur
                   type="button"
                   onClick={() => {
                     setTab('sql');
-                    setSelectedMigration('0019');
                     setSearchParams({ tab: 'sql' }, { replace: true });
                   }}
                   className="inline-flex h-8 items-center rounded-md bg-rose-700 px-3 text-[11px] font-semibold text-white hover:bg-rose-800 whitespace-nowrap shrink-0"
                 >
-                  Buka SQL Migrasi 0019
+                  Buka SQL Migrasi
                 </button>
               </div>
             )}
@@ -580,310 +476,118 @@ export function PengaturanPage({ initialTab = 'akses' }: { initialTab?: Pengatur
         </div>
       )}
 
-      {/* TAB 4: SQL MIGRASI 0010, 0009 & 0008 SIAP DOWNLOAD & COPY */}
+      {/* TAB 4: SQL MIGRASI TERTUNDA (OTOMATIS MENGHAPUS MIGRASI YANG SUDAH DIJALANKAN) */}
       {tab === 'sql' && (
         <section className="rounded-xl border border-slate-200 bg-white p-6 space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-100 pb-4">
             <div className="flex items-start gap-2.5">
               <FileCode2 className="mt-0.5 h-5 w-5 text-[#0B5B43]" aria-hidden="true" />
               <div>
                 <h2 className="text-base font-bold text-slate-900">
-                  Migrasi Supabase: {activeSqlFilename}
+                  {activeMigration
+                    ? `Migrasi Supabase: ${activeSqlFilename}`
+                    : 'SQL Migrasi Supabase'}
                 </h2>
                 <p className="mt-0.5 text-xs text-slate-600">
-                  {selectedMigration === '0023'
-                    ? 'Terbaru (0023): Perbaikan error v_cash pada Pembelian Kredit & column s.cash_account_id pada HAPUS TRANSAKSI, penegakan tanggal pembelian manual khusus MASTER/OWNER/ADMIN, serta dukungan Tanggal Pembelian Manual + Edit & Hapus terintegrasi pada Top Up Saldo Deposit.'
-                    : selectedMigration === '0022'
-                    ? 'Migrasi 0022: Pemisahan Menu Mutasi Stok (Gudang -> Toko), Stok Opname (Gudang & Toko), dan Saldo Digital; siklus Draft/Proses/Approval/Batal aman non-destruktif; proteksi konflik stok sistem; serta integrasi penuh Reset & Pergerakan Harian.'
-                    : selectedMigration === '0021'
-                    ? 'Migrasi 0021: Laporan Pendapatan Harian Operasional (Pemeriksaan Saldo Digital Aktual, Stok Barang Fisik Aktual, Biaya Pengeluaran dengan Soft-Delete & Kunci Shift, Perhitungan Uang Laci, serta RPC Agregasi Pergerakan aman RBAC & >1.000 produk).'
-                    : selectedMigration === '0020'
-                    ? 'Migrasi 0020: Fitur Edit & Hapus terintegrasi penuh untuk Mutasi Internal (Antar Rekening KAS & Transfer Antar Saldo Digital), Biaya & Modal (Operasional, Custom, Admin Bank, Prive, Modal), serta Utang Supplier (Edit/Batal Pelunasan AP & Edit/Hapus Faktur Pembelian) otomatis memperbarui saldo KAS, Saldo Digital, Stok Gudang/Toko, Jurnal GL, Buku Kas, Laba/Rugi & Neraca.'
-                    : selectedMigration === '0019'
-                    ? 'Migrasi 0019: Perbaikan error record "v_cat" is not assigned yet saat Setoran Modal / Saldo Awal / Biaya Operasional & Prive, serta fitur baru Transfer Antar Saldo Digital (misal Seabank (25) → Shopeepay) lengkap dengan Jurnal GL & Reset 2 Mode.'
-                    : selectedMigration === '0018'
-                    ? 'Migrasi 0018: Modul Daftar Penjualan (/penjualan) dengan filter Harian/Bulanan/Range serta otorisasi hapus nota POS terintegrasi penuh (Stok, Deposit, KAS, Piutang, Poin, Voucher & GL) untuk Master, Owner & Admin.'
-                    : selectedMigration === '0017'
-                    ? 'Migrasi 0017: Penjaga versi skema & pemblokiran HAPUS TRANSAKSI versi lama, penguatan rollback Saldo Digital (fallback produk & selisih saldo awal-akhir) pada reset & hapus POS Admin, serta RPC Koreksi Saldo Deposit beraudit.'
-                    : selectedMigration === '0016'
-                    ? 'Migrasi 0016: Tanggal entry POS mundur (khusus Owner/Admin/Master), integrasi rekening Transfer & QRIS di POS untuk semua level (termasuk Kasir), hapus nota POS per tanggal khusus Admin, dan perbaikan HAPUS TRANSAKSI mengembalikan Saldo KAS Konsolidasi & Saldo Digital ke saldo awal.'
-                    : selectedMigration === '0015'
-                    ? 'Migrasi 0015: Tabel Rekap Pendapatan Harian (Non-GL) & Laporan Kekurangan Kasir, penegakan blokir akses Kekurangan Kasir bagi Kasir dan Gudang, serta integrasi Reset 2 Mode.'
-                    : selectedMigration === '0014'
-                    ? 'Migrasi 0014: Fitur Penyesuaian Stok (Stok Opname) pada menu Mutasi Stok dengan pembaruan stok Gudang/Toko, integrasi Jurnal GL otomatis (5102 Beban Selisih / 4109 Pendapatan Selisih / 1301 Persediaan), Laba/Rugi & Neraca.'
-                    : selectedMigration === '0013'
-                    ? 'Migrasi 0013: Nama Saldo Deposit di POS (prioritas nama provider), RBAC Mutasi Gudang → Toko (semua level kecuali Kasir & Keuangan), dan Ketentuan Promo Umum vs Bersyarat.'
-                    : selectedMigration === '0012'
-                    ? 'Migrasi 0012: Audit lengkap Mutasi Barang Gudang → Toko (kapan, berapa, stok sebelum/sesudah, dan akun pelaksana) serta penegakan penjualan fisik wajib dari Stok Toko saja.'
-                    : selectedMigration === '0011'
-                    ? 'Hotfix (0011): Memperbaiki error "record v_customer is not assigned yet" pada transaksi Kasir POS Pelanggan UMUM / tanpa promo / tanpa voucher.'
-                    : selectedMigration === '0010'
-                    ? 'Migrasi 0010: Jenis Produk custom bebas isi, penjualan Akun Deposit langsung di Kasir POS (Saldo Awal − Modal = Saldo Akhir & Laba/Rugi + GL), serta Kode Diskon Promo barang/hari tertentu.'
-                    : selectedMigration === '0009'
-                    ? 'Migrasi 0009: Kategori Produk Custom terpusat (anti-duplikasi), Produk Saldo Digital terhubung ke Akun Deposit, serta nota campuran POS Fisik + Digital.'
-                    : 'Migrasi V2 dasar (0008): Gudang/Toko, Mutasi Stok, Biaya Custom, Terima Piutang, Tukar Poin, Restore Backup JSON, Reset Transaksi, dan Ceklist Hak Akses.'}
+                  {activeMigration
+                    ? activeMigration.description
+                    : 'Seluruh migrasi SQL yang telah dijalankan otomatis dihapus dari daftar ini agar tetap ringkas.'}
+                </p>
+                <p className="mt-1 text-[11px] text-slate-500">
+                  Versi skema terdeteksi:{' '}
+                  <span className="font-mono font-semibold text-slate-700">
+                    {schemaVersion ?? '0023'}
+                  </span>{' '}
+                  · Migrasi yang sudah dijalankan di database otomatis dihapus dari daftar.
                 </p>
               </div>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2 shrink-0">
-              <div className="inline-flex flex-wrap rounded-lg border border-slate-200 bg-slate-50 p-0.5 text-xs font-semibold">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSelectedMigration('0023');
-                    setSqlCopied(false);
-                  }}
-                  className={`rounded-md px-2.5 py-1 ${
-                    selectedMigration === '0023'
-                      ? 'bg-[#0B5B43] text-white'
-                      : 'text-slate-600 hover:text-slate-900'
-                  }`}
-                >
-                  0023 (Terbaru)
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSelectedMigration('0022');
-                    setSqlCopied(false);
-                  }}
-                  className={`rounded-md px-2.5 py-1 ${
-                    selectedMigration === '0022'
-                      ? 'bg-[#0B5B43] text-white'
-                      : 'text-slate-600 hover:text-slate-900'
-                  }`}
-                >
-                  0022
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSelectedMigration('0021');
-                    setSqlCopied(false);
-                  }}
-                  className={`rounded-md px-2.5 py-1 ${
-                    selectedMigration === '0021'
-                      ? 'bg-[#0B5B43] text-white'
-                      : 'text-slate-600 hover:text-slate-900'
-                  }`}
-                >
-                  0021
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSelectedMigration('0020');
-                    setSqlCopied(false);
-                  }}
-                  className={`rounded-md px-2.5 py-1 ${
-                    selectedMigration === '0020'
-                      ? 'bg-[#0B5B43] text-white'
-                      : 'text-slate-600 hover:text-slate-900'
-                  }`}
-                >
-                  0020
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSelectedMigration('0019');
-                    setSqlCopied(false);
-                  }}
-                  className={`rounded-md px-2.5 py-1 ${
-                    selectedMigration === '0019'
-                      ? 'bg-[#0B5B43] text-white'
-                      : 'text-slate-600 hover:text-slate-900'
-                  }`}
-                >
-                  0019
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSelectedMigration('0018');
-                    setSqlCopied(false);
-                  }}
-                  className={`rounded-md px-2.5 py-1 ${
-                    selectedMigration === '0018'
-                      ? 'bg-[#0B5B43] text-white'
-                      : 'text-slate-600 hover:text-slate-900'
-                  }`}
-                >
-                  0018
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSelectedMigration('0017');
-                    setSqlCopied(false);
-                  }}
-                  className={`rounded-md px-2.5 py-1 ${
-                    selectedMigration === '0017'
-                      ? 'bg-[#0B5B43] text-white'
-                      : 'text-slate-600 hover:text-slate-900'
-                  }`}
-                >
-                  0017
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSelectedMigration('0016');
-                    setSqlCopied(false);
-                  }}
-                  className={`rounded-md px-2.5 py-1 ${
-                    selectedMigration === '0016'
-                      ? 'bg-[#0B5B43] text-white'
-                      : 'text-slate-600 hover:text-slate-900'
-                  }`}
-                >
-                  0016
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSelectedMigration('0015');
-                    setSqlCopied(false);
-                  }}
-                  className={`rounded-md px-2.5 py-1 ${
-                    selectedMigration === '0015'
-                      ? 'bg-[#0B5B43] text-white'
-                      : 'text-slate-600 hover:text-slate-900'
-                  }`}
-                >
-                  0015
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSelectedMigration('0014');
-                    setSqlCopied(false);
-                  }}
-                  className={`rounded-md px-2.5 py-1 ${
-                    selectedMigration === '0014'
-                      ? 'bg-[#0B5B43] text-white'
-                      : 'text-slate-600 hover:text-slate-900'
-                  }`}
-                >
-                  0014
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSelectedMigration('0013');
-                    setSqlCopied(false);
-                  }}
-                  className={`rounded-md px-2.5 py-1 ${
-                    selectedMigration === '0013'
-                      ? 'bg-[#0B5B43] text-white'
-                      : 'text-slate-600 hover:text-slate-900'
-                  }`}
-                >
-                  0013
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSelectedMigration('0012');
-                    setSqlCopied(false);
-                  }}
-                  className={`rounded-md px-2.5 py-1 ${
-                    selectedMigration === '0012'
-                      ? 'bg-[#0B5B43] text-white'
-                      : 'text-slate-600 hover:text-slate-900'
-                  }`}
-                >
-                  0012
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSelectedMigration('0011');
-                    setSqlCopied(false);
-                  }}
-                  className={`rounded-md px-2.5 py-1 ${
-                    selectedMigration === '0011'
-                      ? 'bg-[#0B5B43] text-white'
-                      : 'text-slate-600 hover:text-slate-900'
-                  }`}
-                >
-                  0011
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSelectedMigration('0010');
-                    setSqlCopied(false);
-                  }}
-                  className={`rounded-md px-2.5 py-1 ${
-                    selectedMigration === '0010'
-                      ? 'bg-[#0B5B43] text-white'
-                      : 'text-slate-600 hover:text-slate-900'
-                  }`}
-                >
-                  0010
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSelectedMigration('0009');
-                    setSqlCopied(false);
-                  }}
-                  className={`rounded-md px-2.5 py-1 ${
-                    selectedMigration === '0009'
-                      ? 'bg-[#0B5B43] text-white'
-                      : 'text-slate-600 hover:text-slate-900'
-                  }`}
-                >
-                  0009
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSelectedMigration('0008');
-                    setSqlCopied(false);
-                  }}
-                  className={`rounded-md px-2.5 py-1 ${
-                    selectedMigration === '0008'
-                      ? 'bg-[#0B5B43] text-white'
-                      : 'text-slate-600 hover:text-slate-900'
-                  }`}
-                >
-                  0008 (V2)
-                </button>
-              </div>
-              <button
-                type="button"
-                onClick={handleDownloadActiveSql}
-                className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#0B5B43] px-3.5 text-xs font-bold text-white hover:bg-[#084432]"
-              >
-                <Download className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>Download File .sql</span>
-              </button>
-              <button
-                type="button"
-                onClick={handleCopySql}
-                className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
-              >
-                {sqlCopied ? (
-                  <>
-                    <Check className="h-3.5 w-3.5 text-[#0B5B43]" aria-hidden="true" />
-                    <span>Tersalin!</span>
-                  </>
-                ) : (
-                  <>
-                    <Copy className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>Salin Kode SQL</span>
-                  </>
-                )}
-              </button>
-            </div>
+            <button
+              type="button"
+              onClick={handleCheckSqlStatus}
+              disabled={checkingSqlStatus || isLoading}
+              className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50 shrink-0"
+            >
+              <RefreshCw
+                className={`h-3.5 w-3.5 ${checkingSqlStatus || isLoading ? 'animate-spin' : ''}`}
+                aria-hidden="true"
+              />
+              <span>
+                {checkingSqlStatus || isLoading ? 'Memeriksa DB...' : 'Cek Status Database'}
+              </span>
+            </button>
           </div>
 
-          <pre className="max-h-[460px] overflow-auto rounded-lg border border-slate-200 bg-slate-950 p-4 font-mono text-[11px] leading-relaxed text-emerald-200">
-            {activeSqlContent}
-          </pre>
+          {activeMigration ? (
+            <>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="inline-flex flex-wrap rounded-lg border border-slate-200 bg-slate-50 p-0.5 text-xs font-semibold">
+                  {pendingMigrations.map((mig, idx) => (
+                    <button
+                      key={mig.id}
+                      type="button"
+                      onClick={() => {
+                        setSelectedMigration(mig.id);
+                        setSqlCopied(false);
+                      }}
+                      className={`rounded-md px-2.5 py-1 ${
+                        activeMigration.id === mig.id
+                          ? 'bg-[#0B5B43] text-white'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      {mig.id}
+                      {idx === 0 ? ' (Terbaru)' : ''}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handleDownloadActiveSql}
+                    className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#0B5B43] px-3.5 text-xs font-bold text-white hover:bg-[#084432]"
+                  >
+                    <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Download File .sql</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleCopySql}
+                    className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                  >
+                    {sqlCopied ? (
+                      <>
+                        <Check className="h-3.5 w-3.5 text-[#0B5B43]" aria-hidden="true" />
+                        <span>Tersalin!</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Salin Kode SQL</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+              </div>
+
+              <pre className="max-h-[460px] overflow-auto rounded-lg border border-slate-200 bg-slate-950 p-4 font-mono text-[11px] leading-relaxed text-emerald-200">
+                {activeSqlContent}
+              </pre>
+            </>
+          ) : (
+            <div className="rounded-lg border border-emerald-200 bg-emerald-50 p-5 flex items-start gap-3">
+              <CheckCircle2 className="h-5 w-5 text-emerald-700 shrink-0 mt-0.5" aria-hidden="true" />
+              <div className="space-y-1 text-xs text-emerald-950">
+                <p className="font-bold text-sm">Semua Migrasi SQL Sudah Dijalankan</p>
+                <p className="text-emerald-900">
+                  Database Supabase Anda sudah sesuai dengan skema aplikasi terbaru. File migrasi
+                  yang telah dijalankan otomatis dihapus dari daftar agar tidak menumpuk.
+                </p>
+              </div>
+            </div>
+          )}
         </section>
       )}
 

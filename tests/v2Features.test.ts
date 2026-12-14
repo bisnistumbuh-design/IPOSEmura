@@ -45,6 +45,7 @@ import {
   canCancelProcessedStockOpname,
   canDeletePosTransactions,
   canDeleteSalesFromList,
+  canEditSalesFromList,
   canManageStockTransfer,
   canProcessStockOpname,
   canSelectManualPurchaseDate,
@@ -81,6 +82,7 @@ import {
   updateDepositTransferRecord,
   updateExpenseRecord,
   updateInternalCashTransfer,
+  updatePosSaleRecord,
   updatePurchaseApPaymentRecord,
   updatePurchaseRecord,
 } from '../src/utils/transactionReversal';
@@ -116,12 +118,15 @@ import {
   searchPosProductsPaged,
 } from '../src/utils/posCalculator';
 import type {
+  AppUserRecord,
   CartItem,
   DailyCashExpenseRecord,
   DailyCashierRecapRecord,
   DailyDepositCheckRecord,
   DailyStockCheckRecord,
   DiscountCodeRecord,
+  JournalEntryRecord,
+  SalesSummaryRecord,
   SalesTransactionRecord,
 } from '../src/types/emura';
 import {
@@ -6319,6 +6324,539 @@ test('Kasir Penjualan (POS): Nama Kasir untuk Master & Owner terintegrasi ke Lap
   assert.equal(sql0024.includes('sales_select_policy'), true);
   assert.equal(sql0024.includes('OR cashier_id = auth.uid()'), true);
 });
+
+test('Form Daftar Penjualan (Kasir POS): Fitur edit transaksi penjualan khusus untuk level MASTER dan OWNER', () => {
+  assert.equal(canEditSalesFromList('MASTER'), true);
+  assert.equal(canEditSalesFromList('OWNER'), true);
+  assert.equal(canEditSalesFromList('ADMIN'), false);
+  assert.equal(canEditSalesFromList('KEUANGAN'), false);
+  assert.equal(canEditSalesFromList('KASIR'), false);
+  assert.equal(canEditSalesFromList('GUDANG'), false);
+
+  const penjualanPageCode = fs.readFileSync(
+    path.resolve(process.cwd(), 'src', 'pages', 'PenjualanPage.tsx'),
+    'utf8'
+  );
+  assert.equal(penjualanPageCode.includes('canEditSalesFromList'), true);
+  assert.equal(penjualanPageCode.includes('edit-cashier-select'), true);
+  assert.equal(penjualanPageCode.includes('edit-sale-date'), true);
+  assert.equal(penjualanPageCode.includes('updatePosSale'), true);
+
+  const sql0025 = fs.readFileSync(
+    path.resolve(process.cwd(), 'supabase', 'migrations', '0025_pos_sale_update_rpc.sql'),
+    'utf8'
+  );
+  assert.equal(sql0025.includes('emura_update_pos_sale'), true);
+  assert.equal(sql0025.includes('MASTER'), true);
+  assert.equal(sql0025.includes('OWNER'), true);
+});
+
+test('Edit lengkap nota Daftar Penjualan POS: rincian item, pembayaran, RBAC, rollback-reapply & sinkronisasi semua modul', () => {
+  const basePhysical = {
+    ...DEMO_PRODUCTS.find((p) => p.productType === 'FISIK')!,
+    id: 'PRD-EDIT-FISIK-1',
+    name: 'Kartu Perdana Edit Test',
+    purchasePrice: 8_000,
+    sellingPrice: 10_000,
+    stockGudang: 5,
+    stockToko: 0, // seluruh stok toko sudah terpakai oleh nota yang akan diedit
+    stockQty: 5,
+    soldQty: 2,
+    soldRevenue: 20_000,
+    isActive: true,
+  };
+
+  const baseDeposit = {
+    ...DEMO_DEPOSIT_ACCOUNTS[0],
+    id: 'DEP-EDIT-1',
+    provider: 'DIGIPOS',
+    accountName: 'Digipos Utama',
+    balance: 500_000, // saldo setelah modal 48.000 dipotong oleh nota lama
+    isActive: true,
+  };
+
+  const tunaiAcc = {
+    ...DEMO_CASH_ACCOUNTS.find((c) => c.type === 'TUNAI')!,
+    id: 'CASH-TUNAI-1',
+    name: 'KAS Tunai Kasir',
+    type: 'TUNAI' as const,
+    balance: 1_070_000, // termasuk Rp70.000 dari nota lama
+    isActive: true,
+  };
+  const qrisAcc = {
+    ...DEMO_CASH_ACCOUNTS.find((c) => c.type === 'QRIS')!,
+    id: 'CASH-QRIS-1',
+    name: 'QRIS Toko Utama',
+    type: 'QRIS' as const,
+    balance: 200_000,
+    isActive: true,
+  };
+  const bankAcc = {
+    ...DEMO_CASH_ACCOUNTS.find((c) => c.type === 'BANK')!,
+    id: 'CASH-BANK-1',
+    name: 'Transfer BCA Utama',
+    type: 'BANK' as const,
+    balance: 300_000,
+    isActive: true,
+  };
+
+  const umumCust = {
+    ...DEMO_CUSTOMERS[0],
+    id: 'CUST-UMUM-1',
+    code: 'UMUM',
+    name: 'UMUM / CASH',
+    level: 'BARU' as const,
+    customDiscountPercent: 0,
+    invoiceCount: 1,
+    totalBilled: 70_000,
+    totalPaid: 70_000,
+    receivableBalance: 0,
+    pointsBalance: 7,
+  };
+  const memberCust = {
+    ...DEMO_CUSTOMERS[1],
+    id: 'CUST-VIP-1',
+    code: 'PLG-002',
+    name: 'Toko Sinar Baru',
+    level: 'BARU' as const,
+    customDiscountPercent: 0,
+    invoiceCount: 0,
+    totalBilled: 0,
+    totalPaid: 0,
+    receivableBalance: 0,
+    pointsBalance: 0,
+  };
+
+  const appUsers: AppUserRecord[] = [
+    {
+      id: 'USR-OWNER',
+      email: 'owner@emura.id',
+      username: 'owner',
+      fullName: 'Owner Emura',
+      role: 'OWNER',
+      storeName: 'Toko Utama',
+      isActive: true,
+      createdAt: '2026-12-01T00:00:00.000Z',
+    },
+    {
+      id: 'USR-KASIR-SITI',
+      email: 'siti@emura.id',
+      username: 'siti_kasir',
+      fullName: 'Siti Kasir',
+      role: 'KASIR',
+      storeName: 'Toko Utama',
+      isActive: true,
+      createdAt: '2026-12-01T00:00:00.000Z',
+    },
+  ];
+
+  const originalSale: SalesTransactionRecord = {
+    id: 'sale-edit-001',
+    invoiceNumber: 'INV-20261212-0099',
+    createdAt: '2026-12-12T04:30:00.000Z',
+    saleDate: '2026-12-12',
+    cashierId: 'USR-OWNER',
+    cashierName: 'Owner Emura',
+    cashierUsername: 'owner',
+    cashierRole: 'OWNER',
+    customerId: umumCust.id,
+    customerCode: umumCust.code,
+    customerName: umumCust.name,
+    customerLevel: umumCust.level,
+    paymentStatus: 'LUNAS',
+    subtotal: 70_000,
+    discountTotal: 0,
+    promoCode: null,
+    grandTotal: 70_000,
+    cogsTotal: 64_000, // 2*8.000 + 1*48.000
+    cashAllocated: 70_000,
+    qrisAllocated: 0,
+    transferAllocated: 0,
+    receivableAmount: 0,
+    changeDue: 0,
+    cashAccountId: tunaiAcc.id,
+    qrisAccountId: null,
+    qrisAccountName: '',
+    transferAccountId: null,
+    transferAccountName: '',
+    rewardRedemptionId: null,
+    rewardDiscountAmount: 0,
+    items: [
+      {
+        id: 'line-old-1',
+        productId: basePhysical.id,
+        sku: basePhysical.sku,
+        itemName: basePhysical.name,
+        productType: 'FISIK',
+        qty: 2,
+        purchasePrice: 8_000,
+        unitPrice: 10_000,
+        lineTotal: 20_000,
+      },
+      {
+        id: 'line-old-2',
+        productId: null,
+        sku: 'DEP-DIRECT',
+        itemName: 'Topup Dana 50K',
+        productType: 'SALDO_DIGITAL',
+        depositAccountId: baseDeposit.id,
+        depositAccountName: 'DIGIPOS · Digipos Utama',
+        depositOpeningBalance: 548_000,
+        depositClosingBalance: 500_000,
+        qty: 1,
+        purchasePrice: 48_000,
+        unitPrice: 50_000,
+        lineTotal: 50_000,
+      },
+    ],
+  };
+
+  const initialSalesRows: SalesSummaryRecord[] = [
+    {
+      id: originalSale.id,
+      createdAt: originalSale.createdAt,
+      saleDate: originalSale.saleDate,
+      grandTotal: 70_000,
+      cogsTotal: 64_000,
+      hasDigitalItem: true,
+      digitalAmount: 50_000,
+      physicalAmount: 20_000,
+      cashierId: originalSale.cashierId,
+      cashierName: originalSale.cashierName,
+    },
+  ];
+
+  const initialJournals: JournalEntryRecord[] = [
+    {
+      id: 'je-sale-edit-001',
+      entryDate: '2026-12-12',
+      referenceType: 'POS_SALE',
+      referenceId: originalSale.id,
+      referenceNumber: originalSale.invoiceNumber,
+      description: 'Penjualan POS lama',
+      totalDebit: 134_000,
+      totalCredit: 134_000,
+      lines: [],
+      createdBy: 'Owner Emura',
+      createdAt: originalSale.createdAt,
+    },
+  ];
+
+  // 1. RBAC: role non-MASTER/OWNER ditolak tanpa mengubah state
+  for (const blockedRole of ['ADMIN', 'KEUANGAN', 'KASIR', 'GUDANG'] as const) {
+    const denied = updatePosSaleRecord({
+      saleId: originalSale.id,
+      actorRole: blockedRole,
+      actorName: 'Tester',
+      input: { cashierId: 'USR-KASIR-SITI' },
+      appUsers,
+      salesTransactions: [originalSale],
+      salesRows: initialSalesRows,
+      products: [basePhysical],
+      depositAccounts: [baseDeposit],
+      cashAccounts: [tunaiAcc, qrisAcc, bankAcc],
+      customers: [umumCust, memberCust],
+      discountRules: [],
+      discountCodes: [],
+      rewardRedemptions: [],
+      journalEntries: initialJournals,
+      todayYmd: '2026-12-14',
+    });
+    assert.equal(denied.ok, false);
+  }
+
+  // 2. Edit lengkap: ganti kasir, tanggal, pelanggan terdaftar, ubah qty fisik (1 dari stok 2 hasil rollback)
+  //    + ubah saldo digital (modal 95.000, jual 100.000) + ubah bayar ke CAMPUR (QRIS 60.000 + Transfer 50.000)
+  const edited = updatePosSaleRecord({
+    saleId: originalSale.id,
+    actorRole: 'OWNER',
+    actorName: 'Owner Emura',
+    input: {
+      cashierId: 'USR-KASIR-SITI',
+      saleDate: '2026-12-13',
+      customerId: memberCust.id,
+      isUnpaidMode: false,
+      cashTendered: 0,
+      qrisAmount: 60_000,
+      transferAmount: 50_000,
+      qrisAccountId: qrisAcc.id,
+      transferAccountId: bankAcc.id,
+      items: [
+        {
+          productId: basePhysical.id,
+          qty: 1,
+          customSellingPrice: 10_000,
+          customPurchasePrice: 8_000,
+          discountPerUnit: 0,
+        },
+        {
+          productId: null,
+          isDirectDeposit: true,
+          depositAccountId: baseDeposit.id,
+          customItemName: 'Transfer Saldo 100K',
+          customPurchasePrice: 95_000,
+          customSellingPrice: 100_000,
+          qty: 1,
+          discountPerUnit: 0,
+        },
+      ],
+    },
+    appUsers,
+    salesTransactions: [originalSale],
+    salesRows: initialSalesRows,
+    products: [basePhysical],
+    depositAccounts: [baseDeposit],
+    cashAccounts: [tunaiAcc, qrisAcc, bankAcc],
+    customers: [umumCust, memberCust],
+    discountRules: [],
+    discountCodes: [],
+    rewardRedemptions: [],
+    journalEntries: initialJournals,
+    todayYmd: '2026-12-14',
+  });
+
+  assert.equal(edited.ok, true);
+  if (!edited.ok || !edited.data) throw new Error(edited.message);
+
+  // Nomor nota, id, & createdAt asli wajib tetap dipertahankan
+  assert.equal(edited.data.updatedSale.id, originalSale.id);
+  assert.equal(edited.data.updatedSale.invoiceNumber, originalSale.invoiceNumber);
+  assert.equal(edited.data.updatedSale.createdAt, originalSale.createdAt);
+  assert.equal(edited.data.updatedSale.saleDate, '2026-12-13');
+  assert.equal(edited.data.updatedSale.cashierId, 'USR-KASIR-SITI');
+  assert.equal(edited.data.updatedSale.cashierName, 'Siti Kasir');
+  assert.equal(edited.data.updatedSale.grandTotal, 110_000);
+  assert.equal(edited.data.updatedSale.cogsTotal, 103_000); // 8.000 + 95.000
+  assert.equal(edited.data.updatedSale.cashAllocated, 0);
+  assert.equal(edited.data.updatedSale.qrisAllocated, 60_000);
+  assert.equal(edited.data.updatedSale.transferAllocated, 50_000);
+  assert.equal(edited.data.updatedSale.qrisAccountId, qrisAcc.id);
+  assert.equal(edited.data.updatedSale.transferAccountId, bankAcc.id);
+
+  // Stok fisik: rollback +2 (jadi 2), kurangi 1 => sisa 1; terjual 1, omzet 10.000
+  const updatedProd = edited.data.products.find((p) => p.id === basePhysical.id)!;
+  assert.equal(updatedProd.stockToko, 1);
+  assert.equal(updatedProd.stockGudang, 5);
+  assert.equal(updatedProd.stockQty, 6);
+  assert.equal(updatedProd.soldQty, 1);
+  assert.equal(updatedProd.soldRevenue, 10_000);
+
+  // Saldo deposit: 500.000 + 48.000 (rollback) - 95.000 (baru) = 453.000
+  const updatedDep = edited.data.depositAccounts.find((d) => d.id === baseDeposit.id)!;
+  assert.equal(updatedDep.balance, 453_000);
+  const digitalItem = edited.data.updatedSale.items.find((i) => i.productType === 'SALDO_DIGITAL')!;
+  assert.equal(digitalItem.depositOpeningBalance, 548_000);
+  assert.equal(digitalItem.depositClosingBalance, 453_000);
+
+  // Rekening KAS: Tunai kembali ke 1.000.000; QRIS +60.000 = 260.000; Bank +50.000 = 350.000
+  assert.equal(edited.data.cashAccounts.find((c) => c.id === tunaiAcc.id)!.balance, 1_000_000);
+  assert.equal(edited.data.cashAccounts.find((c) => c.id === qrisAcc.id)!.balance, 260_000);
+  assert.equal(edited.data.cashAccounts.find((c) => c.id === bankAcc.id)!.balance, 350_000);
+
+  // Pelanggan lama (UMUM) ter-rollback ke 0, pelanggan baru menerima tagihan, lunas & 11 poin
+  const nextUmum = edited.data.customers.find((c) => c.id === umumCust.id)!;
+  assert.equal(nextUmum.invoiceCount, 0);
+  assert.equal(nextUmum.totalBilled, 0);
+  assert.equal(nextUmum.totalPaid, 0);
+  assert.equal(nextUmum.pointsBalance, 0);
+  const nextMember = edited.data.customers.find((c) => c.id === memberCust.id)!;
+  assert.equal(nextMember.invoiceCount, 1);
+  assert.equal(nextMember.totalBilled, 110_000);
+  assert.equal(nextMember.totalPaid, 110_000);
+  assert.equal(nextMember.pointsBalance, 11);
+
+  // Jurnal GL seimbang & salesRows tersinkronisasi
+  assert.equal(edited.data.salesRows.length, 1);
+  assert.equal(edited.data.salesRows[0].grandTotal, 110_000);
+  assert.equal(edited.data.salesRows[0].cashierId, 'USR-KASIR-SITI');
+  const updatedJournal = edited.data.journalEntries.find(
+    (j) => j.referenceType === 'POS_SALE' && j.referenceId === originalSale.id
+  )!;
+  assert.equal(updatedJournal.entryDate, '2026-12-13');
+  assert.equal(updatedJournal.totalDebit, updatedJournal.totalCredit);
+  assert.equal(updatedJournal.totalDebit, 213_000); // 110.000 + 103.000 COGS
+
+  // 3. Ubah dari LUNAS -> PIUTANG (Belum Dibayar) pada pelanggan terdaftar
+  const editedPiutang = updatePosSaleRecord({
+    saleId: originalSale.id,
+    actorRole: 'MASTER',
+    actorName: 'Master Sistem',
+    input: {
+      customerId: memberCust.id,
+      isUnpaidMode: true,
+      cashTendered: 0,
+      qrisAmount: 0,
+      transferAmount: 0,
+    },
+    appUsers,
+    salesTransactions: edited.data.salesTransactions,
+    salesRows: edited.data.salesRows,
+    products: edited.data.products,
+    depositAccounts: edited.data.depositAccounts,
+    cashAccounts: edited.data.cashAccounts,
+    customers: edited.data.customers,
+    discountRules: [],
+    discountCodes: [],
+    rewardRedemptions: edited.data.rewardRedemptions,
+    journalEntries: edited.data.journalEntries,
+    todayYmd: '2026-12-14',
+  });
+  assert.equal(editedPiutang.ok, true);
+  if (!editedPiutang.ok || !editedPiutang.data) throw new Error(editedPiutang.message);
+  assert.equal(editedPiutang.data.updatedSale.paymentStatus, 'BELUM_DIBAYAR');
+  assert.equal(editedPiutang.data.updatedSale.receivableAmount, 110_000);
+  // Saldo QRIS dan Bank sebelumnya otomatis kembali ke 200.000 & 300.000
+  assert.equal(editedPiutang.data.cashAccounts.find((c) => c.id === qrisAcc.id)!.balance, 200_000);
+  assert.equal(editedPiutang.data.cashAccounts.find((c) => c.id === bankAcc.id)!.balance, 300_000);
+  const memberWithAr = editedPiutang.data.customers.find((c) => c.id === memberCust.id)!;
+  assert.equal(memberWithAr.receivableBalance, 110_000);
+  assert.equal(memberWithAr.totalPaid, 0);
+  const piutangJournal = editedPiutang.data.journalEntries.find(
+    (j) => j.referenceType === 'POS_SALE' && j.referenceId === originalSale.id
+  )!;
+  assert.equal(
+    piutangJournal.lines.some((l) => l.accountCode === '1201' && l.debit === 110_000),
+    true
+  );
+
+  // 4. Validasi gagal: Piutang untuk UMUM, stok toko kurang, atau saldo deposit kurang
+  const umumPiutangRejected = updatePosSaleRecord({
+    saleId: originalSale.id,
+    actorRole: 'MASTER',
+    input: {
+      customerId: umumCust.id,
+      isUnpaidMode: true,
+    },
+    appUsers,
+    salesTransactions: editedPiutang.data.salesTransactions,
+    salesRows: editedPiutang.data.salesRows,
+    products: editedPiutang.data.products,
+    depositAccounts: editedPiutang.data.depositAccounts,
+    cashAccounts: editedPiutang.data.cashAccounts,
+    customers: editedPiutang.data.customers,
+    discountRules: [],
+    discountCodes: [],
+    rewardRedemptions: [],
+    journalEntries: editedPiutang.data.journalEntries,
+    todayYmd: '2026-12-14',
+  });
+  assert.equal(umumPiutangRejected.ok, false);
+
+  const stockExceeded = updatePosSaleRecord({
+    saleId: originalSale.id,
+    actorRole: 'OWNER',
+    input: {
+      items: [{ productId: basePhysical.id, qty: 99 }],
+    },
+    appUsers,
+    salesTransactions: editedPiutang.data.salesTransactions,
+    salesRows: editedPiutang.data.salesRows,
+    products: editedPiutang.data.products,
+    depositAccounts: editedPiutang.data.depositAccounts,
+    cashAccounts: editedPiutang.data.cashAccounts,
+    customers: editedPiutang.data.customers,
+    discountRules: [],
+    discountCodes: [],
+    rewardRedemptions: [],
+    journalEntries: editedPiutang.data.journalEntries,
+    todayYmd: '2026-12-14',
+  });
+  assert.equal(stockExceeded.ok, false);
+
+  const depositExceeded = updatePosSaleRecord({
+    saleId: originalSale.id,
+    actorRole: 'OWNER',
+    input: {
+      items: [
+        {
+          productId: null,
+          isDirectDeposit: true,
+          depositAccountId: baseDeposit.id,
+          customItemName: 'Over Deposit',
+          customPurchasePrice: 1_500_000,
+          customSellingPrice: 1_600_000,
+          qty: 1,
+        },
+      ],
+    },
+    appUsers,
+    salesTransactions: editedPiutang.data.salesTransactions,
+    salesRows: editedPiutang.data.salesRows,
+    products: editedPiutang.data.products,
+    depositAccounts: editedPiutang.data.depositAccounts,
+    cashAccounts: editedPiutang.data.cashAccounts,
+    customers: editedPiutang.data.customers,
+    discountRules: [],
+    discountCodes: [],
+    rewardRedemptions: [],
+    journalEntries: editedPiutang.data.journalEntries,
+    todayYmd: '2026-12-14',
+  });
+  assert.equal(depositExceeded.ok, false);
+
+  // 5. Verifikasi kontrol UI lengkap di PenjualanPage.tsx & RPC 0025
+  const penjualanPageCode = fs.readFileSync(
+    path.resolve(process.cwd(), 'src', 'pages', 'PenjualanPage.tsx'),
+    'utf8'
+  );
+  assert.equal(penjualanPageCode.includes('Tambah Barang Fisik'), true);
+  assert.equal(penjualanPageCode.includes('Tambah Saldo Digital'), true);
+  assert.equal(penjualanPageCode.includes('edit-cash-tendered'), true);
+  assert.equal(penjualanPageCode.includes('edit-qris-account'), true);
+  assert.equal(penjualanPageCode.includes('edit-transfer-account'), true);
+
+  const sql0025 = fs.readFileSync(
+    path.resolve(process.cwd(), 'supabase', 'migrations', '0025_pos_sale_update_rpc.sql'),
+    'utf8'
+  );
+  assert.equal(sql0025.includes('DELETE FROM public.sale_items'), true);
+  assert.equal(sql0025.includes('UPDATE public.deposit_accounts'), true);
+  assert.equal(sql0025.includes('UPDATE public.cash_accounts'), true);
+  assert.equal(sql0025.includes('INSERT INTO public.journal_lines'), true);
+  assert.equal(sql0025.includes('NOTIFY pgrst'), true);
+});
+
+test('Tab SQL Migrasi menampilkan 0025_pos_sale_update_rpc.sql & otomatis menghapus migrasi yang sudah dijalankan', () => {
+  const sqlMigrationsCode = fs.readFileSync(
+    path.resolve(process.cwd(), 'src', 'data', 'sqlMigrations.ts'),
+    'utf8'
+  );
+  assert.equal(sqlMigrationsCode.includes('0025_pos_sale_update_rpc.sql'), true);
+  assert.equal(sqlMigrationsCode.includes('0024_pos_cashier_assignment.sql'), true);
+  assert.equal(sqlMigrationsCode.includes('BASELINE_EXECUTED_MIGRATION_IDS'), true);
+  assert.equal(sqlMigrationsCode.includes('getPendingSqlMigrations'), true);
+
+  const pengaturanCode = fs.readFileSync(
+    path.resolve(process.cwd(), 'src', 'pages', 'PengaturanPage.tsx'),
+    'utf8'
+  );
+  assert.equal(pengaturanCode.includes('getPendingSqlMigrations(executedMigrationIds)'), true);
+  assert.equal(pengaturanCode.includes('Cek Status Database'), true);
+  assert.equal(pengaturanCode.includes('Semua Migrasi SQL Sudah Dijalankan'), true);
+
+  const contextCode = fs.readFileSync(
+    path.resolve(process.cwd(), 'src', 'context', 'EmuraDataContext.tsx'),
+    'utf8'
+  );
+  assert.equal(contextCode.includes('detected0024Ready'), true);
+  assert.equal(contextCode.includes('detected0025Ready'), true);
+  assert.equal(contextCode.includes('executedMigrationIds'), true);
+
+  const sql0025 = fs.readFileSync(
+    path.resolve(process.cwd(), 'supabase', 'migrations', '0025_pos_sale_update_rpc.sql'),
+    'utf8'
+  );
+  assert.equal(sql0025.includes('emura_get_schema_version'), true);
+  assert.equal(sql0025.includes("'version', '0025'"), true);
+  assert.equal(sql0025.includes("'pos_sale_update_ready', TRUE"), true);
+  assert.equal(sql0025.includes("'pos_sale_update_v2_ready', TRUE"), true);
+  assert.equal(sql0025.includes('v_promo RECORD'), false);
+  assert.equal(sql0025.includes('v_customer RECORD'), false);
+  assert.equal(sql0025.includes('v_reward RECORD'), false);
+});
+
+
+
 
 
 

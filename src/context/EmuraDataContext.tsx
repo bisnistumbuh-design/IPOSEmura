@@ -4,6 +4,7 @@ import {
   DEMO_CUSTOM_EXPENSE_CATEGORIES,
   DEMO_PRODUCT_CATEGORIES,
 } from '../data/demoData';
+import { BASELINE_EXECUTED_MIGRATION_IDS } from '../data/sqlMigrations';
 import { createEphemeralSupabaseClient, isSupabaseConfigured, supabaseClient } from '../lib/supabase';
 import type {
   AppUserRecord,
@@ -113,6 +114,7 @@ import {
   canCancelProcessedStockOpname,
   canDeletePosTransactions,
   canDeleteSalesFromList,
+  canEditSalesFromList,
   canManageAppUsers,
   canManageCatalogAndSuppliers,
   canManageCustomersAndDiscounts,
@@ -149,9 +151,14 @@ import {
   updateDepositTransferRecord,
   updateExpenseRecord,
   updateInternalCashTransfer,
+  updatePosSaleRecord,
   updatePurchaseApPaymentRecord,
   updatePurchaseRecord,
+  type UpdatePosSaleInput,
+  type UpdatePosSaleLineInput,
 } from '../utils/transactionReversal';
+
+export type { UpdatePosSaleInput, UpdatePosSaleLineInput };
 import type { ParsedImportResult } from '../utils/spreadsheetImporter';
 import { useAuth } from './AuthContext';
 
@@ -521,6 +528,7 @@ interface EmuraDataContextValue {
   isLoading: boolean;
   syncNotice: string | null;
   schemaVersion: string | null;
+  executedMigrationIds: string[];
   isResetV2Ready: boolean;
   refreshAll: () => Promise<void>;
 
@@ -587,6 +595,7 @@ interface EmuraDataContextValue {
   submitPosSale: (input: PosSaleInput) => Promise<PosSaleResult>;
   deletePosSalesByIds: (saleIds: string[], reason?: string) => Promise<MutationResult>;
   deletePosSalesByDate: (targetDate: string, reason?: string) => Promise<MutationResult>;
+  updatePosSale: (saleId: string, input: UpdatePosSaleInput) => Promise<MutationResult>;
   submitPurchase: (input: PurchaseInput) => Promise<PurchaseResult>;
   updatePurchase: (purchaseId: string, input: PurchaseInput) => Promise<PurchaseResult>;
   deletePurchase: (purchaseId: string) => Promise<MutationResult>;
@@ -747,6 +756,9 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
   const [schemaVersion, setSchemaVersion] = useState<string | null>(() =>
     isDemoMode ? '0023' : null
   );
+  const [executedMigrationIds, setExecutedMigrationIds] = useState<string[]>(() => [
+    ...BASELINE_EXECUTED_MIGRATION_IDS,
+  ]);
   const [isResetV2Ready, setIsResetV2Ready] = useState<boolean>(() => isDemoMode);
   const productMetaRef = React.useRef<{
     catMap: Map<string, { code: string; name: string; jenisProduk?: string }>;
@@ -1001,6 +1013,7 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
     if (isDemoMode || !isSupabaseConfigured || !supabaseClient) {
       setSyncNotice(null);
       setSchemaVersion('0023');
+      setExecutedMigrationIds([...BASELINE_EXECUTED_MIGRATION_IDS]);
       setIsResetV2Ready(true);
       return;
     }
@@ -1066,6 +1079,7 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
         cashExpRes,
         depTransferRes,
         schemaProbeRes,
+        salesCashierProbeRes,
       ] = await Promise.all([
         fetchAllProductsPaged(),
         supabaseClient.from('categories').select('*').order('code'),
@@ -1120,6 +1134,7 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
           .order('created_at', { ascending: false }),
         supabaseClient.from('deposit_transfers').select('*').order('created_at', { ascending: false }),
         supabaseClient.rpc('emura_get_schema_version'),
+        supabaseClient.from('sales').select('cashier_id').limit(1),
       ]);
 
       const schemaData =
@@ -1146,7 +1161,19 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
         detectedVersionNum >= 23 ||
         (Boolean(schemaData?.purchase_reset_fixes_ready) &&
           Boolean(schemaData?.deposit_topup_edit_delete_ready));
+      const detected0024Ready =
+        detectedVersionNum >= 24 ||
+        Boolean(schemaData?.pos_cashier_assignment_ready) ||
+        !salesCashierProbeRes.error;
+      const detected0025Ready =
+        detectedVersionNum >= 26 || Boolean(schemaData?.pos_sale_update_v2_ready);
+
+      const detectedExecutedSet = new Set<string>(BASELINE_EXECUTED_MIGRATION_IDS);
+      if (detected0024Ready) detectedExecutedSet.add('0024');
+      if (detected0025Ready) detectedExecutedSet.add('0025');
+
       setSchemaVersion(detectedSchemaVersion);
+      setExecutedMigrationIds(Array.from(detectedExecutedSet));
       setIsResetV2Ready(detectedResetV2Ready);
 
       const loadedDepositList: DepositAccount[] = (depRes.data ?? []).map((d) => ({
@@ -1492,7 +1519,9 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
         !detected0020Ready ||
         !detected0021Ready ||
         !detected0022Ready ||
-        !detected0023Ready
+        !detected0023Ready ||
+        !detected0024Ready ||
+        !detected0025Ready
       ) {
         setSyncNotice(
           recapRes.error
@@ -1513,7 +1542,11 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
                           ? 'Pemisahan Menu Mutasi Stok & Stok Opname (Workflow Draft, Approval & Batal Aman) belum dimigrasi di Supabase. Jalankan SQL Migrasi 0023 di Pengaturan → SQL Migrasi.'
                           : !detected0023Ready
                             ? 'Perbaikan Pembelian Kredit, HAPUS TRANSAKSI, serta Tanggal Manual + Edit & Hapus Top Up Saldo Deposit belum dimigrasi di Supabase. Jalankan SQL Migrasi 0023_purchase_and_reset_fixes.sql di Pengaturan → SQL Migrasi.'
-                            : 'Sebagian tabel/RPC terbaru belum dimigrasi di Supabase. Jalankan migrasi SQL terbaru melalui tab SQL Migrasi di Pengaturan.'
+                            : !detected0024Ready
+                              ? 'Fitur Penugasan Nama Kasir Penjualan (POS) belum dimigrasi di Supabase. Jalankan SQL Migrasi 0024 di Pengaturan → SQL Migrasi.'
+                              : !detected0025Ready
+                                ? 'Fitur Edit Lengkap Nota Penjualan POS (Item, Pembayaran & Sinkronisasi Sistem) belum dimigrasi di Supabase. Jalankan SQL Migrasi 0025_pos_sale_update_rpc.sql di Pengaturan → SQL Migrasi.'
+                                : 'Sebagian tabel/RPC terbaru belum dimigrasi di Supabase. Jalankan migrasi SQL terbaru melalui tab SQL Migrasi di Pengaturan.'
         );
       }
 
@@ -2178,6 +2211,7 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
       setAppUsers((prev) => (prev.length > 0 ? prev : DEMO_APP_USERS));
       setSyncNotice(null);
       setSchemaVersion('0023');
+      setExecutedMigrationIds([...BASELINE_EXECUTED_MIGRATION_IDS]);
       setIsResetV2Ready(true);
       return;
     }
@@ -4183,6 +4217,132 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
     return {
       ok: true,
       message: `Seluruh ${deletedCount} transaksi POS tanggal ${cleanDate} berhasil dihapus dan semua saldo/stok/jurnal telah dikembalikan.`,
+    };
+  };
+
+  const updatePosSale = async (
+    saleId: string,
+    input: UpdatePosSaleInput
+  ): Promise<MutationResult> => {
+    if (!user || !canEditSalesFromList(user.role)) {
+      return {
+        ok: false,
+        message:
+          'Akses ditolak: edit transaksi penjualan POS hanya diperbolehkan untuk level MASTER dan OWNER.',
+      };
+    }
+
+    const outcome = updatePosSaleRecord({
+      saleId,
+      actorRole: user.role,
+      actorName: user.fullName,
+      input,
+      appUsers,
+      salesTransactions,
+      salesRows,
+      products,
+      depositAccounts,
+      cashAccounts,
+      customers,
+      discountRules,
+      discountCodes,
+      rewardRedemptions,
+      journalEntries,
+      todayYmd: toJakartaYmd(new Date().toISOString()),
+    });
+
+    if (!outcome.ok || !outcome.data) {
+      return { ok: false, message: outcome.message };
+    }
+
+    const res = outcome.data;
+
+    if (isDemoMode || !supabaseClient) {
+      setSalesTransactions(res.salesTransactions);
+      setSalesRows(res.salesRows);
+      setProducts(res.products);
+      setDepositAccounts(res.depositAccounts);
+      setCashAccounts(res.cashAccounts);
+      setCustomers(res.customers);
+      setRewardRedemptions(res.rewardRedemptions);
+      setJournalEntries(res.journalEntries);
+
+      appendLocalAudit(
+        'Penjualan',
+        'EDIT_POS_SALE',
+        `${user.role} mengedit lengkap nota ${res.updatedSale.invoiceNumber} (Kasir: ${res.updatedSale.cashierName}, Tanggal: ${res.resolvedSaleDate}, Total: Rp${res.updatedSale.grandTotal.toLocaleString(
+          'id-ID'
+        )})`
+      );
+
+      return {
+        ok: true,
+        message: outcome.message,
+      };
+    }
+
+    const rpcPayloadItems = res.resolvedLines.map((l) =>
+      l.isDirectDeposit
+        ? {
+            product_id: null,
+            is_direct_deposit: true,
+            custom_item_name: l.customItemName ?? l.product.name,
+            unit_price: l.customSellingPrice ?? l.product.sellingPrice,
+            purchase_price: l.customPurchasePrice ?? l.product.purchasePrice,
+            qty: l.qty,
+            discount_per_unit: l.discountPerUnit,
+            deposit_account_id: l.depositAccountId,
+          }
+        : {
+            product_id: l.product.id,
+            is_direct_deposit: false,
+            unit_price: l.customSellingPrice ?? l.product.sellingPrice,
+            purchase_price: l.customPurchasePrice ?? l.product.purchasePrice,
+            qty: l.qty,
+            discount_per_unit: l.discountPerUnit,
+            deposit_account_id: l.depositAccountId,
+          }
+    );
+
+    const { error } = await supabaseClient.rpc('emura_update_pos_sale', {
+      p_sale_id: saleId,
+      p_cashier_id: res.resolvedCashierId,
+      p_sale_date: res.resolvedSaleDate,
+      p_customer_id: res.resolvedCustomerId,
+      p_is_unpaid: res.updatedSale.paymentStatus === 'BELUM_DIBAYAR',
+      p_cash_allocated: res.paymentBreakdown.cashAllocated,
+      p_qris_allocated: res.paymentBreakdown.qrisAllocated,
+      p_transfer_allocated: res.paymentBreakdown.transferAllocated,
+      p_qris_account_id: res.resolvedQrisAccountId,
+      p_transfer_account_id: res.resolvedTransferAccountId,
+      p_change_due: res.paymentBreakdown.changeDue,
+      p_discount_total: res.baseDiscount,
+      p_promo_code: res.appliedPromoCode,
+      p_reward_redemption_id: res.updatedSale.rewardRedemptionId ?? null,
+      p_reward_discount: res.voucherDiscount,
+      p_items: rpcPayloadItems,
+    });
+
+    if (error) {
+      return {
+        ok: false,
+        message: `Gagal memperbarui nota ${res.updatedSale.invoiceNumber} di database: ${error.message}. Pastikan SQL Migrasi 0025 versi terbaru sudah dijalankan.`,
+      };
+    }
+
+    await refreshAll();
+
+    appendLocalAudit(
+      'Penjualan',
+      'EDIT_POS_SALE',
+      `${user.role} mengedit lengkap nota ${res.updatedSale.invoiceNumber} (Kasir: ${res.updatedSale.cashierName}, Tanggal: ${res.resolvedSaleDate}, Total: Rp${res.updatedSale.grandTotal.toLocaleString(
+        'id-ID'
+      )})`
+    );
+
+    return {
+      ok: true,
+      message: `Nota ${res.updatedSale.invoiceNumber} berhasil diperbarui dan disinkronkan ke seluruh sistem.`,
     };
   };
 
@@ -9542,6 +9702,7 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
       isLoading,
       syncNotice,
       schemaVersion,
+      executedMigrationIds,
       isResetV2Ready,
       refreshAll,
       canAccessModule,
@@ -9584,6 +9745,7 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
       submitPosSale,
       deletePosSalesByIds,
       deletePosSalesByDate,
+      updatePosSale,
       submitPurchase,
       updatePurchase,
       deletePurchase,
@@ -9663,6 +9825,7 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
       isLoading,
       syncNotice,
       schemaVersion,
+      executedMigrationIds,
       isResetV2Ready,
       refreshAll,
       canAccessModule,
