@@ -16,6 +16,7 @@ import migration0022Raw from '../../supabase/migrations/0022_separate_mutasi_sto
 import migration0023Raw from '../../supabase/migrations/0023_purchase_and_reset_fixes.sql?raw';
 import migration0024Raw from '../../supabase/migrations/0024_pos_cashier_assignment.sql?raw';
 import migration0025Raw from '../../supabase/migrations/0025_pos_sale_update_rpc.sql?raw';
+import migration0026Raw from '../../supabase/migrations/0026_pos_cash_account_selection.sql?raw';
 
 export interface SqlMigrationDescriptor {
   id: string;
@@ -108,13 +109,25 @@ export const SQL_MIGRATION_0025_FILENAME =
   '0025_pos_sale_update_rpc.sql';
 export const SQL_MIGRATION_0025_CONTENT = migration0025Raw;
 
+export const SQL_MIGRATION_0026_FILENAME =
+  '0026_pos_cash_account_selection.sql';
+export const SQL_MIGRATION_0026_CONTENT = migration0026Raw;
+
 export const SQL_MIGRATION_REGISTRY: SqlMigrationDescriptor[] = [
+  {
+    id: '0026',
+    versionNum: 26,
+    filename: SQL_MIGRATION_0026_FILENAME,
+    description:
+      'Terbaru (0026): Pemilihan rekening KAS TUNAI pada checkout POS (Tunai/Campur) & Edit Nota, penegakan pembayaran Tunai khusus tipe TUNAI (default KAS TUNAI), sinkronisasi kolom sales.cash_account_id, hapus nota, reset, serta perbaikan skalar aman emura_post_pos_sale.',
+    content: SQL_MIGRATION_0026_CONTENT,
+  },
   {
     id: '0025',
     versionNum: 25,
     filename: SQL_MIGRATION_0025_FILENAME,
     description:
-      'Terbaru (0025): RPC Edit Lengkap Nota Penjualan POS (item Fisik & Saldo Digital, harga, diskon/promo/voucher, kasir, tanggal, pelanggan, metode & rekening pembayaran, serta sinkronisasi atomik stok, deposit, KAS, piutang, poin & GL) khusus Master & Owner.',
+      'Migrasi 0025: RPC Edit Lengkap Nota Penjualan POS (item Fisik & Saldo Digital, harga, diskon/promo/voucher, kasir, tanggal, pelanggan, metode & rekening pembayaran, serta sinkronisasi atomik stok, deposit, KAS, piutang, poin & GL) khusus Master & Owner.',
     content: SQL_MIGRATION_0025_CONTENT,
   },
   {
@@ -357,4 +370,8 @@ export function downloadMigration0024Sql(): void {
 
 export function downloadMigration0025Sql(): void {
   triggerSqlDownload(SQL_MIGRATION_0025_FILENAME, SQL_MIGRATION_0025_CONTENT);
+}
+
+export function downloadMigration0026Sql(): void {
+  triggerSqlDownload(SQL_MIGRATION_0026_FILENAME, SQL_MIGRATION_0026_CONTENT);
 }

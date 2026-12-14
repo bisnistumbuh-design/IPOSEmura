@@ -275,6 +275,7 @@ export interface SalesTransactionRecord {
   receivableAmount: number;
   changeDue: number;
   cashAccountId?: string | null;
+  cashAccountName?: string;
   qrisAccountId?: string | null;
   qrisAccountName?: string;
   transferAccountId?: string | null;

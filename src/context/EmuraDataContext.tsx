@@ -301,6 +301,7 @@ export interface PosSaleInput {
   cashTendered: number;
   qrisAmount: number;
   transferAmount: number;
+  cashAccountId?: string | null;
   qrisAccountId?: string | null;
   transferAccountId: string | null;
   saleDate?: string;
@@ -1167,10 +1168,13 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
         !salesCashierProbeRes.error;
       const detected0025Ready =
         detectedVersionNum >= 26 || Boolean(schemaData?.pos_sale_update_v2_ready);
+      const detected0026Ready =
+        detectedVersionNum >= 26 || Boolean(schemaData?.pos_cash_account_selection_ready);
 
       const detectedExecutedSet = new Set<string>(BASELINE_EXECUTED_MIGRATION_IDS);
       if (detected0024Ready) detectedExecutedSet.add('0024');
       if (detected0025Ready) detectedExecutedSet.add('0025');
+      if (detected0026Ready) detectedExecutedSet.add('0026');
 
       setSchemaVersion(detectedSchemaVersion);
       setExecutedMigrationIds(Array.from(detectedExecutedSet));
@@ -1521,7 +1525,8 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
         !detected0022Ready ||
         !detected0023Ready ||
         !detected0024Ready ||
-        !detected0025Ready
+        !detected0025Ready ||
+        !detected0026Ready
       ) {
         setSyncNotice(
           recapRes.error
@@ -1546,7 +1551,9 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
                               ? 'Fitur Penugasan Nama Kasir Penjualan (POS) belum dimigrasi di Supabase. Jalankan SQL Migrasi 0024 di Pengaturan → SQL Migrasi.'
                               : !detected0025Ready
                                 ? 'Fitur Edit Lengkap Nota Penjualan POS (Item, Pembayaran & Sinkronisasi Sistem) belum dimigrasi di Supabase. Jalankan SQL Migrasi 0025_pos_sale_update_rpc.sql di Pengaturan → SQL Migrasi.'
-                                : 'Sebagian tabel/RPC terbaru belum dimigrasi di Supabase. Jalankan migrasi SQL terbaru melalui tab SQL Migrasi di Pengaturan.'
+                                : !detected0026Ready
+                                  ? 'Pemilihan rekening KAS TUNAI pada Kasir POS & Edit Nota belum dimigrasi di Supabase. Jalankan SQL Migrasi 0026_pos_cash_account_selection.sql di Pengaturan → SQL Migrasi.'
+                                  : 'Sebagian tabel/RPC terbaru belum dimigrasi di Supabase. Jalankan migrasi SQL terbaru melalui tab SQL Migrasi di Pengaturan.'
         );
       }
 
@@ -1621,6 +1628,12 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
             transferAllocated: Number(s.transfer_allocated ?? 0),
             receivableAmount: Number(s.receivable_amount ?? 0),
             changeDue: Number(s.change_due ?? 0),
+            cashAccountId: (s as Record<string, unknown>).cash_account_id
+              ? String((s as Record<string, unknown>).cash_account_id)
+              : null,
+            cashAccountName: (s as Record<string, unknown>).cash_account_id
+              ? cashNameMap.get(String((s as Record<string, unknown>).cash_account_id)) ?? ''
+              : '',
             qrisAccountId: s.qris_account_id ?? null,
             qrisAccountName: s.qris_account_id ? cashNameMap.get(s.qris_account_id) ?? '' : '',
             transferAccountId: s.transfer_account_id ?? null,
@@ -4321,12 +4334,13 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
       p_reward_redemption_id: res.updatedSale.rewardRedemptionId ?? null,
       p_reward_discount: res.voucherDiscount,
       p_items: rpcPayloadItems,
+      p_cash_account_id: res.resolvedCashAccountId,
     });
 
     if (error) {
       return {
         ok: false,
-        message: `Gagal memperbarui nota ${res.updatedSale.invoiceNumber} di database: ${error.message}. Pastikan SQL Migrasi 0025 versi terbaru sudah dijalankan.`,
+        message: `Gagal memperbarui nota ${res.updatedSale.invoiceNumber} di database: ${error.message}. Pastikan SQL Migrasi 0026 versi terbaru sudah dijalankan.`,
       };
     }
 
@@ -4844,9 +4858,20 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
       resolvedLines.reduce((sum, l) => sum + l.product.purchasePrice * l.qty, 0)
     );
 
+    if (input.cashAccountId && paymentBreakdown.cashAllocated > 0) {
+      const explicitCash = cashAccounts.find((a) => a.id === input.cashAccountId);
+      if (!explicitCash || explicitCash.type !== 'TUNAI' || explicitCash.isActive === false) {
+        return {
+          ok: false,
+          message:
+            'Rekening pembayaran Tunai POS hanya diperbolehkan menggunakan rekening aktif bertipe TUNAI (KAS TUNAI).',
+        };
+      }
+    }
+
     const tunaiAccount =
-      paymentBreakdown.cashAllocated > 0
-        ? resolvePosTargetCashAccount(cashAccounts, 'TUNAI')
+      paymentBreakdown.cashAllocated > 0 || input.cashAccountId
+        ? resolvePosTargetCashAccount(cashAccounts, 'TUNAI', input.cashAccountId)
         : undefined;
     const qrisAccount =
       paymentBreakdown.qrisAllocated > 0 || input.qrisAccountId
@@ -4857,6 +4882,13 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
         ? resolvePosTargetCashAccount(cashAccounts, 'TRANSFER', input.transferAccountId)
         : undefined;
 
+    if (paymentBreakdown.cashAllocated > 0 && !tunaiAccount) {
+      return {
+        ok: false,
+        message:
+          'Rekening KAS Tunai belum tersedia di Master KAS. Hubungi Owner/Admin untuk menambahkan rekening bertipe TUNAI.',
+      };
+    }
     if (paymentBreakdown.qrisAllocated > 0 && !qrisAccount) {
       return {
         ok: false,
@@ -4945,6 +4977,7 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
         receivableAmount: paymentBreakdown.receivableAmount,
         changeDue: paymentBreakdown.changeDue,
         cashAccountId: paymentBreakdown.cashAllocated > 0 ? tunaiAccount?.id ?? null : null,
+        cashAccountName: paymentBreakdown.cashAllocated > 0 ? tunaiAccount?.name ?? '' : '',
         qrisAccountId: paymentBreakdown.qrisAllocated > 0 ? qrisAccount?.id ?? null : null,
         qrisAccountName: paymentBreakdown.qrisAllocated > 0 ? qrisAccount?.name ?? '' : '',
         transferAccountId: paymentBreakdown.transferAllocated > 0 ? transferAccount?.id ?? null : null,
@@ -5090,6 +5123,7 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
         qrisAllocated: paymentBreakdown.qrisAllocated,
         transferAllocated: paymentBreakdown.transferAllocated,
         receivableAmount: paymentBreakdown.receivableAmount,
+        cashAccount: tunaiAccount ?? null,
         qrisAccount: qrisAccount ?? null,
         transferAccount: transferAccount ?? null,
         grandTotal: netGrandTotal,
@@ -5167,13 +5201,39 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
       p_promo_code: promoEval.promo?.code ?? null,
       p_sale_date: requestedSaleDate,
       p_qris_account_id: qrisAccount?.id ?? null,
+      p_cash_account_id: paymentBreakdown.cashAllocated > 0 ? tunaiAccount?.id ?? null : null,
     });
+
+    if (
+      rpcErr &&
+      rpcErr.message.includes('p_cash_account_id') &&
+      !input.cashAccountId
+    ) {
+      ({ data: rpcData, error: rpcErr } = await supabaseClient.rpc('emura_post_pos_sale', {
+        p_customer_id: customer?.id ?? null,
+        p_is_unpaid: input.isUnpaidMode,
+        p_cash_allocated: paymentBreakdown.cashAllocated,
+        p_qris_allocated: paymentBreakdown.qrisAllocated,
+        p_transfer_allocated: paymentBreakdown.transferAllocated,
+        p_transfer_account_id: transferAccount?.id ?? null,
+        p_change_due: paymentBreakdown.changeDue,
+        p_discount_total: baseDiscount,
+        p_idempotency_key: input.idempotencyKey,
+        p_items: rpcPayloadItems,
+        p_reward_redemption_id: rewardVoucher?.id ?? null,
+        p_reward_discount: voucherDiscount,
+        p_promo_code: promoEval.promo?.code ?? null,
+        p_sale_date: requestedSaleDate,
+        p_qris_account_id: qrisAccount?.id ?? null,
+      }));
+    }
 
     if (
       rpcErr &&
       (rpcErr.message.includes('p_sale_date') || rpcErr.message.includes('p_qris_account_id')) &&
       !isBackdatedSale &&
-      !input.qrisAccountId
+      !input.qrisAccountId &&
+      !input.cashAccountId
     ) {
       ({ data: rpcData, error: rpcErr } = await supabaseClient.rpc('emura_post_pos_sale', {
         p_customer_id: customer?.id ?? null,
@@ -5192,7 +5252,13 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
       }));
     }
 
-    if (rpcErr && rpcErr.message.includes('p_promo_code') && !promoEval.promo && !hasDirectDeposit) {
+    if (
+      rpcErr &&
+      rpcErr.message.includes('p_promo_code') &&
+      !promoEval.promo &&
+      !hasDirectDeposit &&
+      !input.cashAccountId
+    ) {
       ({ data: rpcData, error: rpcErr } = await supabaseClient.rpc('emura_post_pos_sale', {
         p_customer_id: customer?.id ?? null,
         p_is_unpaid: input.isUnpaidMode,
@@ -5212,9 +5278,11 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
     if (rpcErr) {
       return {
         ok: false,
-        message: rpcErr.message.includes('not assigned yet')
-          ? `Gagal menyimpan transaksi ke database: ${rpcErr.message}. Jalankan SQL Migrasi 0016 di Pengaturan → SQL Migrasi.`
-          : `Gagal menyimpan transaksi ke database: ${rpcErr.message}. Pastikan migrasi 0016 sudah dijalankan di Supabase.`,
+        message: rpcErr.message.includes('p_cash_account_id')
+          ? `Gagal menyimpan pilihan rekening KAS Tunai ke database: ${rpcErr.message}. Jalankan SQL Migrasi 0026_pos_cash_account_selection.sql di Pengaturan → SQL Migrasi.`
+          : rpcErr.message.includes('not assigned yet')
+            ? `Gagal menyimpan transaksi ke database: ${rpcErr.message}. Jalankan SQL Migrasi 0026 di Pengaturan → SQL Migrasi.`
+            : `Gagal menyimpan transaksi ke database: ${rpcErr.message}. Pastikan migrasi 0026 sudah dijalankan di Supabase.`,
       };
     }
 
@@ -5269,6 +5337,7 @@ export function EmuraDataProvider({ children }: { children: React.ReactNode }) {
         receivableAmount: paymentBreakdown.receivableAmount,
         changeDue: paymentBreakdown.changeDue,
         cashAccountId: paymentBreakdown.cashAllocated > 0 ? tunaiAccount?.id ?? null : null,
+        cashAccountName: paymentBreakdown.cashAllocated > 0 ? tunaiAccount?.name ?? '' : '',
         qrisAccountId: paymentBreakdown.qrisAllocated > 0 ? qrisAccount?.id ?? null : null,
         qrisAccountName: paymentBreakdown.qrisAllocated > 0 ? qrisAccount?.name ?? '' : '',
         transferAccountId: paymentBreakdown.transferAllocated > 0 ? transferAccount?.id ?? null : null,

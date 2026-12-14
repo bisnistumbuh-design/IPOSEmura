@@ -52,6 +52,7 @@ import {
   resolveDepositBalanceName,
   resolveProductLifecycleType,
   resolveProductStocks,
+  sortTunaiCashAccounts,
   validatePhysicalStoreStockAvailability,
 } from './purchaseAndAccounting';
 import { canEditSalesFromList } from './rbac';
@@ -77,11 +78,13 @@ export function resolvePosTargetCashAccount(
 ): CashAccount | undefined {
   if (explicitId) {
     const byId = cashAccounts.find((a) => a.id === explicitId);
-    if (byId) return byId;
+    if (byId && (channel !== 'TUNAI' || byId.type === 'TUNAI')) return byId;
   }
   if (explicitName) {
     const byName = cashAccounts.find(
-      (a) => a.name.trim().toLowerCase() === explicitName.trim().toLowerCase()
+      (a) =>
+        a.name.trim().toLowerCase() === explicitName.trim().toLowerCase() &&
+        (channel !== 'TUNAI' || a.type === 'TUNAI')
     );
     if (byName) return byName;
   }
@@ -89,7 +92,7 @@ export function resolvePosTargetCashAccount(
   const pool = active.length > 0 ? active : cashAccounts;
 
   if (channel === 'TUNAI') {
-    return pool.find((a) => a.type === 'TUNAI');
+    return sortTunaiCashAccounts(pool)[0] ?? sortTunaiCashAccounts(cashAccounts)[0];
   }
   if (channel === 'QRIS') {
     return (
@@ -249,7 +252,8 @@ export function rollbackPosSalesBatch(params: {
       const cashAcc = resolvePosTargetCashAccount(
         params.cashAccounts,
         'TUNAI',
-        sale.cashAccountId
+        sale.cashAccountId,
+        sale.cashAccountName
       );
       if (cashAcc) {
         cashRevertById.set(
@@ -451,7 +455,8 @@ export function rollbackAllTransactionsForReset(params: {
       const cashAcc = resolvePosTargetCashAccount(
         params.cashAccounts,
         'TUNAI',
-        sale.cashAccountId
+        sale.cashAccountId,
+        sale.cashAccountName
       );
       addCashDelta(cashAcc?.id, -cashAmt);
     }
@@ -2134,6 +2139,7 @@ export interface UpdatePosSaleInput {
   cashTendered?: number;
   qrisAmount?: number;
   transferAmount?: number;
+  cashAccountId?: string | null;
   qrisAccountId?: string | null;
   transferAccountId?: string | null;
   promoCode?: string | null;
@@ -2168,6 +2174,7 @@ export interface UpdatePosSaleResultData {
   promoDiscount: number;
   voucherDiscount: number;
   appliedPromoCode: string | null;
+  resolvedCashAccountId: string | null;
   resolvedQrisAccountId: string | null;
   resolvedTransferAccountId: string | null;
   resolvedCashierId: string;
@@ -2601,9 +2608,27 @@ export function updatePosSaleRecord(params: {
     };
   }
 
+  const requestedCashAccountId =
+    params.input.cashAccountId !== undefined ? params.input.cashAccountId : targetSale.cashAccountId;
+  if (params.input.cashAccountId && paymentBreakdown.cashAllocated > 0) {
+    const explicitCash = postRollback.cashAccounts.find(
+      (a) => a.id === params.input.cashAccountId
+    );
+    if (!explicitCash || explicitCash.type !== 'TUNAI') {
+      return {
+        ok: false,
+        message: 'Rekening pembayaran Tunai hanya diperbolehkan menggunakan akun tipe TUNAI (KAS TUNAI).',
+      };
+    }
+  }
   const tunaiAccount =
-    paymentBreakdown.cashAllocated > 0
-      ? resolvePosTargetCashAccount(postRollback.cashAccounts, 'TUNAI', targetSale.cashAccountId)
+    paymentBreakdown.cashAllocated > 0 || requestedCashAccountId
+      ? resolvePosTargetCashAccount(
+          postRollback.cashAccounts,
+          'TUNAI',
+          requestedCashAccountId,
+          targetSale.cashAccountName
+        )
       : undefined;
   if (paymentBreakdown.cashAllocated > 0 && !tunaiAccount) {
     return {
@@ -2686,6 +2711,8 @@ export function updatePosSaleRecord(params: {
     };
   });
 
+  const resolvedCashAccountId =
+    paymentBreakdown.cashAllocated > 0 ? tunaiAccount?.id ?? null : null;
   const resolvedQrisAccountId =
     paymentBreakdown.qrisAllocated > 0 ? qrisAccount?.id ?? null : null;
   const resolvedTransferAccountId =
@@ -2714,7 +2741,8 @@ export function updatePosSaleRecord(params: {
     transferAllocated: paymentBreakdown.transferAllocated,
     receivableAmount: paymentBreakdown.receivableAmount,
     changeDue: paymentBreakdown.changeDue,
-    cashAccountId: paymentBreakdown.cashAllocated > 0 ? tunaiAccount?.id ?? null : null,
+    cashAccountId: resolvedCashAccountId,
+    cashAccountName: paymentBreakdown.cashAllocated > 0 ? tunaiAccount?.name ?? '' : '',
     qrisAccountId: resolvedQrisAccountId,
     qrisAccountName: paymentBreakdown.qrisAllocated > 0 ? qrisAccount?.name ?? '' : '',
     transferAccountId: resolvedTransferAccountId,
@@ -2861,6 +2889,7 @@ export function updatePosSaleRecord(params: {
     qrisAllocated: paymentBreakdown.qrisAllocated,
     transferAllocated: paymentBreakdown.transferAllocated,
     receivableAmount: paymentBreakdown.receivableAmount,
+    cashAccount: tunaiAccount ?? null,
     qrisAccount: qrisAccount ?? null,
     transferAccount: transferAccount ?? null,
     grandTotal: netGrandTotal,
@@ -2913,6 +2942,7 @@ export function updatePosSaleRecord(params: {
       promoDiscount,
       voucherDiscount,
       appliedPromoCode: promoEval.promo?.code ?? null,
+      resolvedCashAccountId,
       resolvedQrisAccountId,
       resolvedTransferAccountId,
       resolvedCashierId,

@@ -43,6 +43,7 @@ import {
   formatDepositDropdownLabel,
   resolveDepositBalanceName,
   resolveProductStocks,
+  sortTunaiCashAccounts,
 } from '../utils/purchaseAndAccounting';
 import {
   canAssignCashierInPos,
@@ -185,6 +186,7 @@ export function PosPage() {
 
   const [payMode, setPayMode] = useState<SimplePayMode>('TUNAI');
   const [cashTendered, setCashTendered] = useState('0');
+  const [cashAccountId, setCashAccountId] = useState('');
   const [qrisAmount, setQrisAmount] = useState('0');
   const [qrisAccountId, setQrisAccountId] = useState('');
   const [transferAmount, setTransferAmount] = useState('0');
@@ -293,6 +295,10 @@ export function PosPage() {
     () => new Map(depositAccounts.map((d) => [d.id, d])),
     [depositAccounts]
   );
+  const tunaiDestinationAccounts = useMemo(
+    () => sortTunaiCashAccounts(cashAccounts.filter((a) => a.isActive !== false)),
+    [cashAccounts]
+  );
   const qrisDestinationAccounts = useMemo(() => {
     const rank: Record<string, number> = { QRIS: 0, EWALLET: 1, BANK: 2 };
     return cashAccounts
@@ -342,6 +348,17 @@ export function PosPage() {
       if (umum) setSelectedCustomerId(umum.id);
     }
   }, [customers, selectedCustomerId]);
+
+  useEffect(() => {
+    if (!cashAccountId && tunaiDestinationAccounts.length > 0) {
+      setCashAccountId(tunaiDestinationAccounts[0].id);
+    } else if (
+      cashAccountId &&
+      !tunaiDestinationAccounts.some((a) => a.id === cashAccountId)
+    ) {
+      setCashAccountId(tunaiDestinationAccounts[0]?.id ?? '');
+    }
+  }, [tunaiDestinationAccounts, cashAccountId]);
 
   useEffect(() => {
     if (!qrisAccountId && qrisDestinationAccounts.length > 0) {
@@ -1089,6 +1106,13 @@ export function PosPage() {
       });
       return;
     }
+    if (!isUnpaidMode && paymentBreakdown.cashAllocated > 0 && !cashAccountId) {
+      setFeedback({
+        ok: false,
+        text: 'Rekening KAS Tunai belum tersedia atau belum dipilih. Pastikan akun bertipe TUNAI (KAS TUNAI) aktif di Master KAS.',
+      });
+      return;
+    }
     if (!isUnpaidMode && paymentBreakdown.qrisAllocated > 0 && !qrisAccountId) {
       setFeedback({
         ok: false,
@@ -1128,6 +1152,7 @@ export function PosPage() {
         cashTendered: Number(cashTendered) || 0,
         qrisAmount: Number(qrisAmount) || 0,
         transferAmount: Number(transferAmount) || 0,
+        cashAccountId: cashAccountId || null,
         qrisAccountId: qrisAccountId || null,
         transferAccountId: transferAccountId || null,
         rewardRedemptionId: selectedVoucher?.id ?? null,
@@ -2232,6 +2257,30 @@ export function PosPage() {
                   </button>
                 ))}
               </div>
+              <div>
+                <label
+                  htmlFor="pay-cash-acc"
+                  className="block text-xs font-semibold text-slate-700"
+                >
+                  Rekening KAS Tunai Tujuan
+                </label>
+                <select
+                  id="pay-cash-acc"
+                  value={cashAccountId}
+                  onChange={(e) => setCashAccountId(e.target.value)}
+                  className="mt-1.5 h-10 w-full rounded-lg border border-slate-200 bg-white px-3 text-xs text-slate-800 focus:border-[#0B5B43] focus:outline-none"
+                >
+                  {tunaiDestinationAccounts.length === 0 ? (
+                    <option value="">Belum ada rekening KAS Tunai aktif</option>
+                  ) : (
+                    tunaiDestinationAccounts.map((acc) => (
+                      <option key={acc.id} value={acc.id}>
+                        {acc.name} ({acc.type})
+                      </option>
+                    ))
+                  )}
+                </select>
+              </div>
             </div>
           )}
 
@@ -2381,7 +2430,31 @@ export function PosPage() {
                   />
                 </div>
               </div>
-              <div className="grid gap-2.5 sm:grid-cols-2">
+              <div className="grid gap-2.5 sm:grid-cols-3">
+                <div>
+                  <label
+                    htmlFor="pay-cash-acc-mix"
+                    className="block text-[11px] font-semibold text-slate-600"
+                  >
+                    Rekening KAS Tunai Tujuan
+                  </label>
+                  <select
+                    id="pay-cash-acc-mix"
+                    value={cashAccountId}
+                    onChange={(e) => setCashAccountId(e.target.value)}
+                    className="mt-1 h-9 w-full rounded-lg border border-slate-200 bg-white px-2.5 text-xs"
+                  >
+                    {tunaiDestinationAccounts.length === 0 ? (
+                      <option value="">Belum ada rekening KAS Tunai aktif</option>
+                    ) : (
+                      tunaiDestinationAccounts.map((acc) => (
+                        <option key={acc.id} value={acc.id}>
+                          {acc.name} ({acc.type})
+                        </option>
+                      ))
+                    )}
+                  </select>
+                </div>
                 <div>
                   <label
                     htmlFor="pay-qris-acc-mix"

@@ -37,7 +37,7 @@ import {
 } from '../utils/stockWorkflow';
 import { resolveSaleTransactionYmd } from '../utils/transactionReversal';
 
-type LaporanTab = 'kasir' | 'neraca' | 'labarugi' | 'bukukas' | 'utangpiutang' | 'stok';
+type LaporanTab = 'kasir' | 'kas' | 'neraca' | 'labarugi' | 'bukukas' | 'utangpiutang' | 'stok';
 
 const PERIOD_OPTIONS: { id: PeriodFilter; label: string }[] = [
   { id: 'harian', label: 'Harian' },
@@ -108,7 +108,10 @@ export function LaporanPage() {
   const allowAdminDeletePos = user ? canDeletePosTransactions(user.role) : false;
 
   useEffect(() => {
-    if (!allowSensitiveFinance && (tab === 'neraca' || tab === 'labarugi' || tab === 'bukukas')) {
+    if (
+      !allowSensitiveFinance &&
+      (tab === 'kas' || tab === 'neraca' || tab === 'labarugi' || tab === 'bukukas')
+    ) {
       setTab('kasir');
     }
   }, [allowSensitiveFinance, tab]);
@@ -329,6 +332,54 @@ export function LaporanPage() {
     [cashLedgerEntries]
   );
 
+  const laporanKasSummary = useMemo(() => {
+    const typeRank: Record<string, number> = {
+      TUNAI: 0,
+      BANK: 1,
+      EWALLET: 2,
+      QRIS: 3,
+    };
+    const sorted = [...cashAccounts].sort((a, b) => {
+      const aActive = a.isActive !== false ? 0 : 1;
+      const bActive = b.isActive !== false ? 0 : 1;
+      if (aActive !== bActive) return aActive - bActive;
+      const aRank = typeRank[a.type] ?? 9;
+      const bRank = typeRank[b.type] ?? 9;
+      if (aRank !== bRank) return aRank - bRank;
+      return a.name.localeCompare(b.name, 'id-ID');
+    });
+
+    let totalBalance = 0;
+    let activeBalance = 0;
+    let activeCount = 0;
+    let tunaiBalance = 0;
+    let nonTunaiBalance = 0;
+
+    for (const acc of sorted) {
+      const bal = Number(acc.balance) || 0;
+      totalBalance += bal;
+      if (acc.isActive !== false) {
+        activeCount += 1;
+        activeBalance += bal;
+      }
+      if (acc.type === 'TUNAI') {
+        tunaiBalance += bal;
+      } else {
+        nonTunaiBalance += bal;
+      }
+    }
+
+    return {
+      accounts: sorted,
+      totalBalance,
+      activeBalance,
+      activeCount,
+      inactiveCount: sorted.length - activeCount,
+      tunaiBalance,
+      nonTunaiBalance,
+    };
+  }, [cashAccounts]);
+
   const unpaidPurchases = useMemo(
     () => purchases.filter((p) => p.remainingDebt > 0),
     [purchases]
@@ -502,6 +553,31 @@ export function LaporanPage() {
         ]);
       }
       setExportNotice(`Ekspor ${format.toUpperCase()} Laporan Kasir berhasil diunduh.`);
+      return;
+    }
+
+    if (tab === 'kas' && allowSensitiveFinance) {
+      const headers = ['Kode Rekening', 'Nama Rekening KAS', 'Tipe', 'Status', 'Nominal (Rp)'];
+      const rows: SpreadsheetCell[][] = [
+        ...laporanKasSummary.accounts.map((acc) => [
+          acc.code,
+          acc.name,
+          acc.type,
+          acc.isActive !== false ? 'Aktif' : 'Nonaktif',
+          Number(acc.balance) || 0,
+        ]),
+        [
+          'TOTAL',
+          'Total Semua Uang Dalam Rekening Kas',
+          '-',
+          '-',
+          laporanKasSummary.totalBalance,
+        ],
+      ];
+      const base = `emura_laporan_kas_${getTodayLocalYmd()}`;
+      if (format === 'csv') downloadCsvFile(`${base}.csv`, headers, rows);
+      else downloadXlsxFile(`${base}.xlsx`, [{ name: 'Laporan Kas', headers, rows }]);
+      setExportNotice(`Ekspor ${format.toUpperCase()} Laporan Kas berhasil diunduh.`);
       return;
     }
 
@@ -767,7 +843,7 @@ export function LaporanPage() {
             Pusat Laporan Keuangan &amp; Operasional
           </h1>
           <p className="mt-1 text-sm text-slate-600">
-            Laporan Kasir, Neraca, Laba/Rugi, Buku Kas, Utang &amp; Piutang, serta Stok Gudang &amp; Toko dengan ekspor XLSX / CSV.
+            Laporan Kasir, Laporan Kas, Neraca, Laba/Rugi, Buku Kas, Utang &amp; Piutang, serta Stok Gudang &amp; Toko dengan ekspor XLSX / CSV.
           </p>
         </div>
 
@@ -784,6 +860,17 @@ export function LaporanPage() {
             </button>
             {allowSensitiveFinance && (
               <>
+                <button
+                  type="button"
+                  onClick={() => setTab('kas')}
+                  className={`rounded-md px-3 py-1.5 text-xs font-semibold whitespace-nowrap ${
+                    tab === 'kas'
+                      ? 'bg-[#0B5B43] text-white'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Laporan Kas
+                </button>
                 <button
                   type="button"
                   onClick={() => setTab('neraca')}
@@ -1534,6 +1621,119 @@ export function LaporanPage() {
               </div>
             </section>
           )}
+        </div>
+      )}
+
+      {/* TAB 1B: LAPORAN KAS (NOMINAL SEMUA REKENING KAS) */}
+      {allowSensitiveFinance && tab === 'kas' && (
+        <div className="space-y-4">
+          <div className="grid gap-4 sm:grid-cols-3">
+            <div className="rounded-xl border border-emerald-200 bg-emerald-50/40 p-4">
+              <span className="text-xs font-semibold text-slate-600">
+                Total Semua Uang Dalam Rekening Kas
+              </span>
+              <div className="mt-2 font-mono text-xl font-bold text-[#0B5B43] tabular-nums">
+                {formatRupiah(laporanKasSummary.totalBalance)}
+              </div>
+              <span className="mt-1 block text-[11px] text-slate-500">
+                {formatNumberId(laporanKasSummary.accounts.length)} rekening KAS terdaftar
+                {laporanKasSummary.inactiveCount > 0
+                  ? ` (${formatNumberId(laporanKasSummary.activeCount)} aktif · ${formatNumberId(
+                      laporanKasSummary.inactiveCount
+                    )} nonaktif)`
+                  : ' (semua aktif)'}
+              </span>
+            </div>
+
+            <div className="rounded-xl border border-slate-200 bg-white p-4">
+              <span className="text-xs font-semibold text-slate-500">Saldo Rekening KAS Tunai</span>
+              <div className="mt-2 font-mono text-xl font-bold text-slate-900 tabular-nums">
+                {formatRupiah(laporanKasSummary.tunaiBalance)}
+              </div>
+              <span className="mt-1 block text-[11px] text-slate-500">
+                Rekening bertipe TUNAI (KAS TUNAI &amp; laci tunai)
+              </span>
+            </div>
+
+            <div className="rounded-xl border border-slate-200 bg-white p-4">
+              <span className="text-xs font-semibold text-slate-500">
+                Saldo Bank, QRIS &amp; E-Wallet
+              </span>
+              <div className="mt-2 font-mono text-xl font-bold text-slate-900 tabular-nums">
+                {formatRupiah(laporanKasSummary.nonTunaiBalance)}
+              </div>
+              <span className="mt-1 block text-[11px] text-slate-500">
+                Rekening non-tunai (Bank, E-Wallet, Settlement QRIS)
+              </span>
+            </div>
+          </div>
+
+          <section className="rounded-xl border border-slate-200 bg-white">
+            <div className="border-b border-slate-200 p-4">
+              <h2 className="text-base font-bold text-slate-900">
+                Daftar Semua Uang Dalam Rekening Kas ({formatNumberId(laporanKasSummary.accounts.length)}{' '}
+                rekening)
+              </h2>
+              <p className="mt-0.5 text-xs text-slate-500">
+                Menampilkan nominal saldo seluruh rekening KAS yang tercatat saat ini khusus Master, Owner, dan akun izin Keuangan.
+              </p>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="border-b border-slate-200 bg-slate-50 text-slate-600">
+                  <tr>
+                    <th className="px-4 py-3 font-semibold">Kode</th>
+                    <th className="px-4 py-3 font-semibold">Nama Rekening KAS</th>
+                    <th className="px-4 py-3 font-semibold">Tipe</th>
+                    <th className="px-4 py-3 font-semibold">Status</th>
+                    <th className="px-4 py-3 font-semibold text-right">Nominal (Rp)</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {laporanKasSummary.accounts.length === 0 ? (
+                    <tr>
+                      <td colSpan={5} className="px-4 py-8 text-center text-slate-500">
+                        Belum ada rekening KAS yang terdaftar di Master Data.
+                      </td>
+                    </tr>
+                  ) : (
+                    laporanKasSummary.accounts.map((acc) => {
+                      const active = acc.isActive !== false;
+                      return (
+                        <tr key={acc.id} className={active ? undefined : 'bg-slate-50/60 text-slate-500'}>
+                          <td className="px-4 py-3 font-mono font-semibold text-slate-700 whitespace-nowrap">
+                            {acc.code}
+                          </td>
+                          <td className="px-4 py-3 font-semibold text-slate-900">{acc.name}</td>
+                          <td className="px-4 py-3 font-mono text-slate-600 whitespace-nowrap">
+                            {acc.type}
+                          </td>
+                          <td className="px-4 py-3 text-slate-600 whitespace-nowrap">
+                            {active ? 'Aktif' : 'Nonaktif'}
+                          </td>
+                          <td className="px-4 py-3 text-right font-mono text-sm font-bold text-[#0B5B43] tabular-nums whitespace-nowrap">
+                            {formatRupiah(Number(acc.balance) || 0)}
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+                {laporanKasSummary.accounts.length > 0 && (
+                  <tfoot className="border-t-2 border-slate-200 bg-slate-50">
+                    <tr>
+                      <td colSpan={4} className="px-4 py-3.5 text-xs font-bold uppercase tracking-wide text-slate-900">
+                        Total Semua Uang Dalam Rekening Kas
+                      </td>
+                      <td className="px-4 py-3.5 text-right font-mono text-base font-bold text-[#0B5B43] tabular-nums whitespace-nowrap">
+                        {formatRupiah(laporanKasSummary.totalBalance)}
+                      </td>
+                    </tr>
+                  </tfoot>
+                )}
+              </table>
+            </div>
+          </section>
         </div>
       )}
 

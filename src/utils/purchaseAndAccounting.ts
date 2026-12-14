@@ -386,6 +386,34 @@ export function buildPurchaseJournalLines(params: {
   return finalizeJournalLines(params.idPrefix, raw);
 }
 
+export function isDefaultKasTunaiAccount(
+  acc: Pick<CashAccount, 'code' | 'name' | 'type'>
+): boolean {
+  if (acc.type !== 'TUNAI') return false;
+  const codeNorm = (acc.code || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+  const nameNorm = (acc.name || '').trim().toUpperCase().replace(/\s+/g, ' ');
+  return (
+    codeNorm === 'KASTUNAI' ||
+    nameNorm === 'KAS TUNAI' ||
+    nameNorm.includes('KAS TUNAI') ||
+    nameNorm.includes('KAS-TUNAI')
+  );
+}
+
+export function sortTunaiCashAccounts(cashAccounts: CashAccount[]): CashAccount[] {
+  const active = cashAccounts.filter((a) => a.type === 'TUNAI' && a.isActive !== false);
+  const pool = active.length > 0 ? active : cashAccounts.filter((a) => a.type === 'TUNAI');
+  return [...pool].sort((a, b) => {
+    const aActive = a.isActive !== false ? 0 : 1;
+    const bActive = b.isActive !== false ? 0 : 1;
+    if (aActive !== bActive) return aActive - bActive;
+    const aDefault = isDefaultKasTunaiAccount(a) ? 0 : 1;
+    const bDefault = isDefaultKasTunaiAccount(b) ? 0 : 1;
+    if (aDefault !== bDefault) return aDefault - bDefault;
+    return a.name.localeCompare(b.name);
+  });
+}
+
 export function buildApPaymentJournalLines(params: {
   idPrefix: string;
   amount: number;
@@ -483,6 +511,7 @@ export function buildPosSaleJournalLines(params: {
   qrisAllocated: number;
   transferAllocated: number;
   receivableAmount: number;
+  cashAccount?: Pick<CashAccount, 'code' | 'name' | 'type'> | null;
   qrisAccount?: Pick<CashAccount, 'code' | 'name' | 'type'> | null;
   transferAccount?: Pick<CashAccount, 'code' | 'name' | 'type'> | null;
   grandTotal: number;
@@ -495,7 +524,7 @@ export function buildPosSaleJournalLines(params: {
   if (params.cashAllocated > 0) {
     raw.push({
       accountCode: '1101',
-      accountName: 'Kas Laci Tunai Toko',
+      accountName: params.cashAccount?.name || 'Kas Laci Tunai Toko',
       debit: params.cashAllocated,
       credit: 0,
     });
@@ -958,7 +987,7 @@ export function buildCashLedgerReport(params: {
   const entries: CashLedgerEntry[] = [];
   const cashById = new Map(params.cashAccounts.map((a) => [a.id, a]));
   const tunaiAcc =
-    params.cashAccounts.find((a) => a.type === 'TUNAI') ?? params.cashAccounts[0] ?? null;
+    sortTunaiCashAccounts(params.cashAccounts)[0] ?? params.cashAccounts[0] ?? null;
   const fallbackQrisAcc =
     params.cashAccounts.find((a) => a.type === 'QRIS') ??
     params.cashAccounts.find((a) => a.type === 'EWALLET') ??
@@ -970,19 +999,27 @@ export function buildCashLedgerReport(params: {
       sale.saleDate && /^\d{4}-\d{2}-\d{2}$/.test(sale.saleDate)
         ? sale.saleDate
         : sale.createdAt.slice(0, 10);
-    if (sale.cashAllocated > 0 && tunaiAcc) {
-      entries.push({
-        id: `cl-sale-cash-${sale.id}`,
-        entryDate: ymd,
-        referenceNumber: sale.invoiceNumber,
-        sourceType: 'POS_TUNAI',
-        cashAccountId: tunaiAcc.id,
-        cashAccountName: tunaiAcc.name,
-        description: `Penjualan POS (${sale.customerName}) - Tunai`,
-        inflow: sale.cashAllocated,
-        outflow: 0,
-        createdBy: sale.cashierName,
-      });
+    if (sale.cashAllocated > 0) {
+      const cashAcc =
+        (sale.cashAccountId ? cashById.get(sale.cashAccountId) : undefined) ??
+        (sale.cashAccountName
+          ? params.cashAccounts.find((a) => a.name === sale.cashAccountName)
+          : undefined) ??
+        tunaiAcc;
+      if (cashAcc) {
+        entries.push({
+          id: `cl-sale-cash-${sale.id}`,
+          entryDate: ymd,
+          referenceNumber: sale.invoiceNumber,
+          sourceType: 'POS_TUNAI',
+          cashAccountId: cashAcc.id,
+          cashAccountName: cashAcc.name,
+          description: `Penjualan POS (${sale.customerName}) - Tunai`,
+          inflow: sale.cashAllocated,
+          outflow: 0,
+          createdBy: sale.cashierName,
+        });
+      }
     }
     if (sale.qrisAllocated > 0) {
       const qrisAcc =

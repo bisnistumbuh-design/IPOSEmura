@@ -22,6 +22,7 @@ import {
   resolveDepositBalanceName,
   resolveProductLifecycleType,
   resolveProductStocks,
+  sortTunaiCashAccounts,
   summarizeStockTransfersByProduct,
   validatePhysicalStoreStockAvailability,
 } from '../src/utils/purchaseAndAccounting';
@@ -76,6 +77,7 @@ import {
   deleteInternalCashTransfer,
   deletePurchaseRecord,
   isSyntheticTopupExpense,
+  resolvePosTargetCashAccount,
   rollbackAllTransactionsForReset,
   rollbackPosSalesBatch,
   updateDepositTopupRecord,
@@ -120,12 +122,15 @@ import {
 import type {
   AppUserRecord,
   CartItem,
+  CashAccount,
+  CustomerRecord,
   DailyCashExpenseRecord,
   DailyCashierRecapRecord,
   DailyDepositCheckRecord,
   DailyStockCheckRecord,
   DiscountCodeRecord,
   JournalEntryRecord,
+  ProductItem,
   SalesSummaryRecord,
   SalesTransactionRecord,
 } from '../src/types/emura';
@@ -6854,6 +6859,315 @@ test('Tab SQL Migrasi menampilkan 0025_pos_sale_update_rpc.sql & otomatis mengha
   assert.equal(sql0025.includes('v_customer RECORD'), false);
   assert.equal(sql0025.includes('v_reward RECORD'), false);
 });
+
+test('Pemilihan rekening KAS TUNAI pada POS & Edit Nota menegakkan tipe TUNAI dengan default KAS TUNAI dan terintegrasi ke Buku Kas, GL, Hapus & Reset', () => {
+  const cashAccounts: CashAccount[] = [
+    {
+      id: 'kas-brankas',
+      code: 'TUNAI-BRANKAS',
+      name: 'Brankas Cadangan',
+      type: 'TUNAI',
+      balance: 500_000,
+      isActive: true,
+    },
+    {
+      id: 'kas-tunai-main',
+      code: 'KAS-TUNAI',
+      name: 'KAS TUNAI',
+      type: 'TUNAI',
+      balance: 1_000_000,
+      isActive: true,
+    },
+    {
+      id: 'bank-bca',
+      code: 'BCA',
+      name: 'Bank BCA',
+      type: 'BANK',
+      balance: 2_500_000,
+      isActive: true,
+    },
+    {
+      id: 'qris-main',
+      code: 'QRIS-01',
+      name: 'QRIS Utama',
+      type: 'QRIS',
+      balance: 400_000,
+      isActive: true,
+    },
+  ];
+
+  // 1. Default TUNAI wajib memilih KAS TUNAI meski muncul di urutan kedua
+  const sortedTunai = sortTunaiCashAccounts(cashAccounts);
+  assert.equal(sortedTunai.length, 2);
+  assert.equal(sortedTunai[0].id, 'kas-tunai-main');
+  assert.equal(resolvePosTargetCashAccount(cashAccounts, 'TUNAI')?.id, 'kas-tunai-main');
+
+  // 2. Jika explicitId bukan tipe TUNAI (misal Bank BCA), channel TUNAI menolak dan fallback ke KAS TUNAI
+  assert.equal(resolvePosTargetCashAccount(cashAccounts, 'TUNAI', 'bank-bca')?.id, 'kas-tunai-main');
+  assert.equal(resolvePosTargetCashAccount(cashAccounts, 'TUNAI', 'kas-brankas')?.id, 'kas-brankas');
+
+  // 3. Edit Nota: menolak non-TUNAI untuk cashAccountId, berhasil memindahkan saldo & GL antar rekening TUNAI
+  const appUsers: AppUserRecord[] = [
+    {
+      id: 'u-master',
+      email: 'master@emura.id',
+      username: 'master',
+      fullName: 'Master Sistem',
+      role: 'MASTER',
+      storeName: 'EMURA',
+      isActive: true,
+      createdAt: '2026-01-01T00:00:00Z',
+    },
+  ];
+  const product: ProductItem = {
+    id: 'prod-1',
+    sku: 'ACC-01',
+    barcode: '8991',
+    name: 'Kabel Data USB-C',
+    productType: 'FISIK',
+    categoryCode: 'AKS',
+    categoryName: 'Aksesoris',
+    brandName: 'EMURA',
+    unitName: 'PCS',
+    supplierName: 'Supp',
+    purchasePrice: 15_000,
+    sellingPrice: 30_000,
+    stockQty: 20,
+    stockGudang: 10,
+    stockToko: 10,
+    minimumStock: 2,
+    rackLocation: 'A1',
+    soldQty: 2,
+    soldRevenue: 60_000,
+    isActive: true,
+  };
+  const customers: CustomerRecord[] = [
+    {
+      id: 'cust-umum',
+      code: 'UMUM',
+      name: 'UMUM / CASH',
+      phone: '-',
+      level: 'BARU',
+      customDiscountPercent: 0,
+      invoiceCount: 1,
+      totalBilled: 60_000,
+      totalPaid: 60_000,
+      receivableBalance: 0,
+      pointsBalance: 0,
+      consentGranted: false,
+      isActive: true,
+    },
+  ];
+  const sale: SalesTransactionRecord = {
+    id: 'sale-tunai-1',
+    invoiceNumber: 'INV-20261214-TUNAI',
+    saleDate: '2026-12-14',
+    createdAt: '2026-12-14T10:00:00Z',
+    cashierId: 'u-master',
+    cashierName: 'Master Sistem',
+    cashierUsername: 'master',
+    cashierRole: 'MASTER',
+    customerId: 'cust-umum',
+    customerCode: 'UMUM',
+    customerName: 'UMUM / CASH',
+    customerLevel: 'BARU',
+    paymentStatus: 'LUNAS',
+    subtotal: 60_000,
+    discountTotal: 0,
+    grandTotal: 60_000,
+    cogsTotal: 30_000,
+    cashAllocated: 60_000,
+    qrisAllocated: 0,
+    transferAllocated: 0,
+    receivableAmount: 0,
+    changeDue: 0,
+    cashAccountId: 'kas-tunai-main',
+    cashAccountName: 'KAS TUNAI',
+    qrisAccountId: null,
+    qrisAccountName: '',
+    transferAccountId: null,
+    transferAccountName: '',
+    items: [
+      {
+        id: 'si-1',
+        productId: 'prod-1',
+        sku: 'ACC-01',
+        itemName: 'Kabel Data USB-C',
+        productType: 'FISIK',
+        qty: 2,
+        unitPrice: 30_000,
+        purchasePrice: 15_000,
+        lineTotal: 60_000,
+        profitAmount: 30_000,
+      },
+    ],
+  };
+
+  const invalidCashChoice = updatePosSaleRecord({
+    saleId: sale.id,
+    actorRole: 'MASTER',
+    input: { cashAccountId: 'bank-bca', cashTendered: 60_000 },
+    appUsers,
+    salesTransactions: [sale],
+    salesRows: [],
+    products: [product],
+    depositAccounts: [],
+    cashAccounts,
+    customers,
+    discountRules: [],
+    discountCodes: [],
+    rewardRedemptions: [],
+    journalEntries: [],
+    todayYmd: '2026-12-14',
+  });
+  assert.equal(invalidCashChoice.ok, false);
+
+  const movedToBrankas = updatePosSaleRecord({
+    saleId: sale.id,
+    actorRole: 'OWNER',
+    input: { cashAccountId: 'kas-brankas', cashTendered: 60_000 },
+    appUsers,
+    salesTransactions: [sale],
+    salesRows: [],
+    products: [product],
+    depositAccounts: [],
+    cashAccounts,
+    customers,
+    discountRules: [],
+    discountCodes: [],
+    rewardRedemptions: [],
+    journalEntries: [],
+    todayYmd: '2026-12-14',
+  });
+  assert.equal(movedToBrankas.ok, true);
+  if (!movedToBrankas.ok || !movedToBrankas.data) throw new Error(movedToBrankas.message);
+
+  // KAS TUNAI berkurang 60rb (1.000.000 -> 940.000) dan Brankas Cadangan bertambah 60rb (500.000 -> 560.000)
+  assert.equal(movedToBrankas.data.cashAccounts.find((c) => c.id === 'kas-tunai-main')!.balance, 940_000);
+  assert.equal(movedToBrankas.data.cashAccounts.find((c) => c.id === 'kas-brankas')!.balance, 560_000);
+  assert.equal(movedToBrankas.data.updatedSale.cashAccountId, 'kas-brankas');
+  assert.equal(movedToBrankas.data.updatedSale.cashAccountName, 'Brankas Cadangan');
+
+  // GL & Buku Kas mencatat nama & ID rekening KAS TUNAI terpilih
+  const editedJournal = movedToBrankas.data.journalEntries[0];
+  assert.equal(
+    editedJournal.lines.some((l) => l.accountCode === '1101' && l.accountName === 'Brankas Cadangan' && l.debit === 60_000),
+    true
+  );
+  assert.equal(describePaymentSummary(movedToBrankas.data.updatedSale).includes('Brankas Cadangan'), true);
+
+  const ledgerBrankas = buildCashLedgerReport({
+    cashAccounts: movedToBrankas.data.cashAccounts,
+    sales: movedToBrankas.data.salesTransactions,
+    purchases: [],
+    expenses: [],
+    depositTopups: [],
+    customerPayments: [],
+    journals: [],
+    cashAccountFilterId: 'kas-brankas',
+  });
+  assert.equal(ledgerBrankas.length, 1);
+  assert.equal(ledgerBrankas[0].cashAccountId, 'kas-brankas');
+  assert.equal(ledgerBrankas[0].inflow, 60_000);
+
+  // Hapus & Reset mengembalikan saldo rekening Brankas Cadangan persis ke 500.000
+  const afterDelete = rollbackPosSalesBatch({
+    saleIdsToDelete: [sale.id],
+    salesTransactions: movedToBrankas.data.salesTransactions,
+    salesRows: movedToBrankas.data.salesRows,
+    products: movedToBrankas.data.products,
+    depositAccounts: movedToBrankas.data.depositAccounts,
+    cashAccounts: movedToBrankas.data.cashAccounts,
+    customers: movedToBrankas.data.customers,
+    rewardRedemptions: movedToBrankas.data.rewardRedemptions,
+    journalEntries: movedToBrankas.data.journalEntries,
+  });
+  assert.equal(afterDelete.cashAccounts.find((c) => c.id === 'kas-brankas')!.balance, 500_000);
+  assert.equal(afterDelete.cashAccounts.find((c) => c.id === 'kas-tunai-main')!.balance, 940_000);
+
+  const afterReset = rollbackAllTransactionsForReset({
+    salesTransactions: movedToBrankas.data.salesTransactions,
+    purchases: [],
+    expenses: [],
+    depositTopups: [],
+    depositTransfers: [],
+    customerPayments: [],
+    stockTransfers: [],
+    stockAdjustments: [],
+    rewardRedemptions: [],
+    journalEntries: [],
+    cashAccounts: movedToBrankas.data.cashAccounts,
+    depositAccounts: movedToBrankas.data.depositAccounts,
+    products: movedToBrankas.data.products,
+    customers: movedToBrankas.data.customers,
+  });
+  assert.equal(afterReset.cashAccounts.find((c) => c.id === 'kas-brankas')!.balance, 500_000);
+
+  // Verifikasi UI PosPage, PenjualanPage, Context & Migrasi 0026
+  const posCode = fs.readFileSync(path.resolve(process.cwd(), 'src', 'pages', 'PosPage.tsx'), 'utf8');
+  assert.equal(posCode.includes('pay-cash-acc'), true);
+  assert.equal(posCode.includes('pay-cash-acc-mix'), true);
+  assert.equal(posCode.includes('sortTunaiCashAccounts'), true);
+
+  const penjualanCode = fs.readFileSync(path.resolve(process.cwd(), 'src', 'pages', 'PenjualanPage.tsx'), 'utf8');
+  assert.equal(penjualanCode.includes('edit-cash-account'), true);
+  assert.equal(penjualanCode.includes('sortTunaiCashAccounts'), true);
+
+  const sqlMigrationsCode = fs.readFileSync(path.resolve(process.cwd(), 'src', 'data', 'sqlMigrations.ts'), 'utf8');
+  assert.equal(sqlMigrationsCode.includes('0026_pos_cash_account_selection.sql'), true);
+
+  const contextCode = fs.readFileSync(path.resolve(process.cwd(), 'src', 'context', 'EmuraDataContext.tsx'), 'utf8');
+  assert.equal(contextCode.includes('detected0026Ready'), true);
+  assert.equal(contextCode.includes('p_cash_account_id'), true);
+
+  const sql0026 = fs.readFileSync(
+    path.resolve(process.cwd(), 'supabase', 'migrations', '0026_pos_cash_account_selection.sql'),
+    'utf8'
+  );
+  assert.equal(sql0026.includes('emura_resolve_default_tunai_account_id'), true);
+  assert.equal(sql0026.includes('ADD COLUMN IF NOT EXISTS cash_account_id'), true);
+  assert.equal(sql0026.includes("'version', '0026'"), true);
+  assert.equal(sql0026.includes("'pos_cash_account_selection_ready', TRUE"), true);
+  assert.equal(sql0026.includes("'pos_sale_update_v2_ready', TRUE"), true);
+  assert.equal(sql0026.includes('v_promo RECORD'), false);
+  assert.equal(sql0026.includes('v_customer RECORD'), false);
+  assert.equal(sql0026.includes('v_reward RECORD'), false);
+  assert.equal(sql0026.includes('NOTIFY pgrst'), true);
+});
+
+test('Menu Laporan Kas menampilkan semua uang dalam rekening KAS dan dibatasi khusus Master, Owner, dan akun izin Keuangan', () => {
+  // 1. Verifikasi RBAC izin Keuangan (Master, Owner, Keuangan = ya; Kasir, Admin, Gudang = tidak kecuali override)
+  assert.equal(resolveEffectiveSensitiveFinance('MASTER'), true);
+  assert.equal(resolveEffectiveSensitiveFinance('OWNER'), true);
+  assert.equal(resolveEffectiveSensitiveFinance('KEUANGAN'), true);
+  assert.equal(resolveEffectiveSensitiveFinance('ADMIN'), false);
+  assert.equal(resolveEffectiveSensitiveFinance('KASIR'), false);
+  assert.equal(resolveEffectiveSensitiveFinance('GUDANG'), false);
+  assert.equal(
+    resolveEffectiveSensitiveFinance('ADMIN', {
+      userId: 'u-adm',
+      moduleAccess: {},
+      sensitiveFinanceAllowed: true,
+      updatedAt: '2026-12-14T00:00:00Z',
+      updatedBy: 'Master Sistem',
+    }),
+    true
+  );
+
+  // 2. Verifikasi tab Laporan Kas, guard akses, ringkasan, tabel & ekspor di LaporanPage.tsx
+  const laporanCode = fs.readFileSync(
+    path.resolve(process.cwd(), 'src', 'pages', 'LaporanPage.tsx'),
+    'utf8'
+  );
+  assert.equal(laporanCode.includes("'kas'"), true);
+  assert.equal(laporanCode.includes("setTab('kas')"), true);
+  assert.equal(laporanCode.includes('Laporan Kas'), true);
+  assert.equal(laporanCode.includes('Total Semua Uang Dalam Rekening Kas'), true);
+  assert.equal(laporanCode.includes('Daftar Semua Uang Dalam Rekening Kas'), true);
+  assert.equal(laporanCode.includes('allowSensitiveFinance && tab === \'kas\''), true);
+  assert.equal(laporanCode.includes('emura_laporan_kas'), true);
+});
+
 
 
 

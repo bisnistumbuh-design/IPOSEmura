@@ -41,6 +41,7 @@ import {
   formatDepositDropdownLabel,
   resolveDepositBalanceName,
   resolveProductStocks,
+  sortTunaiCashAccounts,
 } from '../utils/purchaseAndAccounting';
 import { canDeleteSalesFromList, canEditSalesFromList } from '../utils/rbac';
 import { downloadCsvFile, downloadXlsxFile, type SpreadsheetCell } from '../utils/reportExporter';
@@ -145,6 +146,7 @@ export function PenjualanPage() {
   const [editCashTendered, setEditCashTendered] = useState<string>('0');
   const [editQrisAmount, setEditQrisAmount] = useState<string>('0');
   const [editTransferAmount, setEditTransferAmount] = useState<string>('0');
+  const [editCashAccountId, setEditCashAccountId] = useState<string>('');
   const [editQrisAccountId, setEditQrisAccountId] = useState<string>('');
   const [editTransferAccountId, setEditTransferAccountId] = useState<string>('');
   const [isUpdatingSale, setIsUpdatingSale] = useState<boolean>(false);
@@ -170,6 +172,11 @@ export function PenjualanPage() {
   const digitalCatalogProducts = useMemo(
     () => products.filter((p) => p.isActive && p.productType === 'SALDO_DIGITAL'),
     [products]
+  );
+
+  const tunaiCashAccounts = useMemo(
+    () => sortTunaiCashAccounts(cashAccounts.filter((a) => a.isActive !== false)),
+    [cashAccounts]
   );
 
   const qrisCashAccounts = useMemo(() => {
@@ -247,6 +254,12 @@ export function PenjualanPage() {
     });
 
     const initialPayMode = detectInitialPayMode(tx);
+    const defaultCashId =
+      (tx.cashAccountId && tunaiCashAccounts.some((a) => a.id === tx.cashAccountId)
+        ? tx.cashAccountId
+        : undefined) ??
+      tunaiCashAccounts[0]?.id ??
+      '';
     const defaultQrisId = tx.qrisAccountId ?? qrisCashAccounts[0]?.id ?? '';
     const defaultTrfId = tx.transferAccountId ?? transferCashAccounts[0]?.id ?? '';
 
@@ -265,6 +278,7 @@ export function PenjualanPage() {
     );
     setEditQrisAmount(String(tx.qrisAllocated || 0));
     setEditTransferAmount(String(tx.transferAllocated || 0));
+    setEditCashAccountId(defaultCashId);
     setEditQrisAccountId(defaultQrisId);
     setEditTransferAccountId(defaultTrfId);
     setEditFeedback(null);
@@ -485,6 +499,9 @@ export function PenjualanPage() {
       setEditCashTendered(totalStr);
       setEditQrisAmount('0');
       setEditTransferAmount('0');
+      if (!editCashAccountId && tunaiCashAccounts[0]) {
+        setEditCashAccountId(tunaiCashAccounts[0].id);
+      }
     } else if (mode === 'QRIS') {
       setEditCashTendered('0');
       setEditQrisAmount(totalStr);
@@ -496,6 +513,16 @@ export function PenjualanPage() {
       setEditCashTendered('0');
       setEditQrisAmount('0');
       setEditTransferAmount(totalStr);
+      if (!editTransferAccountId && transferCashAccounts[0]) {
+        setEditTransferAccountId(transferCashAccounts[0].id);
+      }
+    } else if (mode === 'CAMPUR') {
+      if (!editCashAccountId && tunaiCashAccounts[0]) {
+        setEditCashAccountId(tunaiCashAccounts[0].id);
+      }
+      if (!editQrisAccountId && qrisCashAccounts[0]) {
+        setEditQrisAccountId(qrisCashAccounts[0].id);
+      }
       if (!editTransferAccountId && transferCashAccounts[0]) {
         setEditTransferAccountId(transferCashAccounts[0].id);
       }
@@ -587,6 +614,8 @@ export function PenjualanPage() {
         cashTendered: editPreview.cashNum,
         qrisAmount: editPreview.qrisNum,
         transferAmount: editPreview.trfNum,
+        cashAccountId:
+          editPreview.paymentBreakdown.cashAllocated > 0 ? editCashAccountId || null : null,
         qrisAccountId: editPreview.qrisNum > 0 ? editQrisAccountId || null : null,
         transferAccountId: editPreview.trfNum > 0 ? editTransferAccountId || null : null,
         promoCode: editPromoCode.trim() || null,
@@ -2099,21 +2128,47 @@ export function PenjualanPage() {
                   </div>
 
                   {(editPayMode === 'TUNAI' || editPayMode === 'CAMPUR') && (
-                    <div>
-                      <label
-                        htmlFor="edit-cash-tendered"
-                        className="mb-1 block text-[11px] font-semibold text-slate-600"
-                      >
-                        Nominal Tunai Diterima (Rp)
-                      </label>
-                      <input
-                        id="edit-cash-tendered"
-                        type="number"
-                        min="0"
-                        value={editCashTendered}
-                        onChange={(e) => setEditCashTendered(e.target.value)}
-                        className="h-9 w-full rounded-lg border border-slate-200 px-3 font-mono text-xs font-bold text-slate-900 tabular-nums focus:border-[#0B5B43] focus:outline-none"
-                      />
+                    <div className="grid gap-2 sm:grid-cols-2">
+                      <div>
+                        <label
+                          htmlFor="edit-cash-account"
+                          className="mb-1 block text-[11px] font-semibold text-slate-600"
+                        >
+                          Rekening KAS Tunai Tujuan
+                        </label>
+                        <select
+                          id="edit-cash-account"
+                          value={editCashAccountId}
+                          onChange={(e) => setEditCashAccountId(e.target.value)}
+                          className="h-9 w-full rounded-lg border border-slate-200 bg-white px-2.5 text-xs font-semibold text-slate-900 focus:border-[#0B5B43] focus:outline-none"
+                        >
+                          {tunaiCashAccounts.length === 0 ? (
+                            <option value="">Belum ada rekening KAS Tunai aktif</option>
+                          ) : (
+                            tunaiCashAccounts.map((acc) => (
+                              <option key={acc.id} value={acc.id}>
+                                {acc.name} ({acc.type})
+                              </option>
+                            ))
+                          )}
+                        </select>
+                      </div>
+                      <div>
+                        <label
+                          htmlFor="edit-cash-tendered"
+                          className="mb-1 block text-[11px] font-semibold text-slate-600"
+                        >
+                          Nominal Tunai Diterima (Rp)
+                        </label>
+                        <input
+                          id="edit-cash-tendered"
+                          type="number"
+                          min="0"
+                          value={editCashTendered}
+                          onChange={(e) => setEditCashTendered(e.target.value)}
+                          className="h-9 w-full rounded-lg border border-slate-200 px-3 font-mono text-xs font-bold text-slate-900 tabular-nums focus:border-[#0B5B43] focus:outline-none"
+                        />
+                      </div>
                     </div>
                   )}
 

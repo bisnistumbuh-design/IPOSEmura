@@ -75,7 +75,9 @@ function resolveSaleYmd(tx: Pick<SalesTransactionRecord, 'createdAt' | 'saleDate
 export function describePaymentSummary(tx: SalesTransactionRecord): string {
   if (tx.paymentStatus === 'BELUM_DIBAYAR') return 'Piutang (Belum Dibayar)';
   const parts: string[] = [];
-  if (tx.cashAllocated > 0) parts.push('Tunai');
+  if (tx.cashAllocated > 0) {
+    parts.push(tx.cashAccountName ? `Tunai (${tx.cashAccountName})` : 'Tunai');
+  }
   if (tx.qrisAllocated > 0) {
     parts.push(tx.qrisAccountName ? `QRIS (${tx.qrisAccountName})` : 'QRIS');
   }
